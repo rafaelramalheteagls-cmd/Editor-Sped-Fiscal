@@ -113,12 +113,28 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
     } else if (reg === 'D500') {
       currentParentId = id;
       currentParentDoc = fields[7] || `D500 #${id}`;
-    } else if (['C001', 'D001', 'E001', 'H001', '0001', '1001', '9001'].includes(reg)) {
+    } else if (reg === 'D700') {
+      currentParentId = id;
+      const chvNum = fields[20] && fields[20].length === 44
+        ? String(parseInt(fields[20].substring(25, 34), 10) || '')
+        : '';
+      currentParentDoc = fields[6] || chvNum || `D700 #${id}`;
+    } else if (reg === 'D750') {
+      currentParentId = id;
+      currentParentDoc = fields[1] ? `Sér.${fields[1]} (${fields[2] || ''})` : `D750 #${id}`;
+    } else if (['C001', 'D001', 'E001', 'H001', '0001', '1001', '9001', 'B001', 'G001', 'K001'].includes(reg)) {
       currentParentId = undefined;
       currentParentDoc = undefined;
     }
 
-    const isChild = ['C170', 'C190', 'C110', 'C113', 'C120', 'C195', 'C197', 'C510', 'C590', 'D110', 'D190', 'D510', 'D590'].includes(reg);
+    const isChild = [
+      'C170', 'C190', 'C110', 'C113', 'C120', 'C195', 'C197',
+      'C510', 'C590',
+      'D110', 'D190',
+      'D510', 'D590',
+      'D730', 'D731', 'D735', 'D737',
+      'D760', 'D761',
+    ].includes(reg);
 
     lines.push({
       id,
@@ -173,7 +189,7 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
 }
 
 /**
- * Consolida registros analíticos (C190, C590, D190, D590) por CFOP em Entradas e Saídas
+ * Consolida registros analíticos (C190, C590, D190, D590, D730, D760) por CFOP em Entradas e Saídas
  */
 export function computeCfopSummary(lines: SpedLine[]): {
   entradas: CfopSummaryItem[];
@@ -192,10 +208,19 @@ export function computeCfopSummary(lines: SpedLine[]): {
     valorIcmsSaidas: 0,
   };
 
-  for (const line of lines) {
-    if (!['C190', 'C590', 'D190', 'D590'].includes(line.reg)) continue;
+  const parentRegByAnalytic: Record<string, string> = {
+    C190: 'C100',
+    C590: 'C500',
+    D190: 'D100',
+    D590: 'D500',
+    D730: 'D700',
+    D760: 'D750',
+  };
 
-    // No C190/C590/D190/D590:
+  for (const line of lines) {
+    if (!['C190', 'C590', 'D190', 'D590', 'D730', 'D760'].includes(line.reg)) continue;
+
+    // No C190/C590/D190/D590/D730/D760:
     // fields[0]: CST_ICMS
     // fields[1]: CFOP
     // fields[2]: ALIQ_ICMS
@@ -225,7 +250,8 @@ export function computeCfopSummary(lines: SpedLine[]): {
 
     const recordDetail: CfopRecordDetail = {
       lineNumber: line.lineNumber,
-      parentType: line.reg.substring(0, 1) + '100',
+      parentType: parentRegByAnalytic[line.reg] || `${line.reg.substring(0, 1)}100`,
+      sourceReg: line.reg,
       parentDoc: line.parentDoc || '-',
       cfop,
       aliquota: aliq,

@@ -17,7 +17,8 @@ import {
   HelpCircle,
   Binary,
   Layers,
-  Calculator
+  Calculator,
+  Zap
 } from 'lucide-react';
 import { ValidationIssue } from '../types';
 import { CST_ICMS_CATALOG } from '../lib/cstDatabase';
@@ -39,7 +40,15 @@ interface ValidationTabProps {
   onFixC190VlOprBalance?: () => void;
   onConsolidateDuplicateC190?: () => void;
   onConsolidateDuplicateD190?: () => void;
+  onConsolidateDuplicateD730?: () => void;
+  onSyncC100Totals?: (lineId?: number) => void;
+  onSyncD700Totals?: (lineId?: number) => void;
+  onFixFieldLengths?: () => void;
+  onHealMojibake?: () => void;
+  onFixInvalid0150Ie?: () => void;
+  onFixInvalid0200Cest?: () => void;
   onFixAllPvaReportErrors?: () => void;
+  onOpenUtilityModal?: () => void;
   onNavigateToRecord: (reg: string, lineId?: number) => void;
 }
 
@@ -58,7 +67,15 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   onFixC190VlOprBalance,
   onConsolidateDuplicateC190,
   onConsolidateDuplicateD190,
+  onConsolidateDuplicateD730,
+  onSyncC100Totals,
+  onSyncD700Totals,
+  onFixFieldLengths,
+  onHealMojibake,
+  onFixInvalid0150Ie,
+  onFixInvalid0200Cest,
   onFixAllPvaReportErrors,
+  onOpenUtilityModal,
   onNavigateToRecord,
 }) => {
   const [filterSeverity, setFilterSeverity] = useState<'ALL' | 'ERRO' | 'ADVERTENCIA' | 'INFO'>('ALL');
@@ -86,6 +103,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   const fixableStats = useMemo(() => {
     const c190Dup = issues.filter(i => i.fixAction === 'consolidate_c190_duplicates').length;
     const d190Dup = issues.filter(i => i.fixAction === 'consolidate_d190_duplicates').length;
+    const d730Dup = issues.filter(i => i.fixAction === 'consolidate_d730_duplicates').length;
     const c190Opr = issues.filter(i => i.fixAction === 'fix_c190_vl_opr_balance').length;
     const d100Part = issues.filter(i => i.fixAction === 'fix_d100_participant_mismatch').length;
     const d100Mun = issues.filter(i => i.fixAction === 'fix_missing_d100_municipios').length;
@@ -95,11 +113,21 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
     const cst102 = issues.filter(i => i.fixAction === 'normalize_simples_cst102').length;
     const whitespace0200 = issues.filter(i => i.fixAction === 'fix_whitespace_0200').length;
     const c100Struct = issues.filter(i => i.fixAction === 'fix_c100_structure').length;
+    const syncC100 = issues.filter(i => i.fixAction === 'sync_c100_totals').length;
+    const syncD700 = issues.filter(i => i.fixAction === 'sync_d700_totals').length;
     const unused0200 = issues.filter(i => i.fixAction === 'clean_0200').length;
+    const fieldLengths = issues.filter(i => i.fixAction === 'fix_field_lengths').length;
+    const mojibake = issues.filter(i => i.fixAction === 'heal_mojibake_encoding').length;
+    const invalid0150Ie = issues.filter(i => i.fixAction === 'fix_invalid_0150_ie').length;
+    const invalid0200Cest = issues.filter(i => i.fixAction === 'fix_invalid_0200_cest').length;
+    const utilityToC500 = issues.filter(i => i.fixAction === 'convert_utility_to_c500').length;
     const total =
       c190Dup +
       d190Dup +
+      d730Dup +
       c190Opr +
+      syncC100 +
+      syncD700 +
       d100Part +
       d100Mun +
       tipoItem0200 +
@@ -108,11 +136,19 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
       cst102 +
       whitespace0200 +
       c100Struct +
-      unused0200;
+      unused0200 +
+      fieldLengths +
+      mojibake +
+      invalid0150Ie +
+      invalid0200Cest +
+      utilityToC500;
     return {
       c190Dup,
       d190Dup,
+      d730Dup,
       c190Opr,
+      syncC100,
+      syncD700,
       d100Part,
       d100Mun,
       tipoItem0200,
@@ -122,6 +158,11 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
       whitespace0200,
       c100Struct,
       unused0200,
+      fieldLengths,
+      mojibake,
+      invalid0150Ie,
+      invalid0200Cest,
+      utilityToC500,
       total,
     };
   }, [issues]);
@@ -259,6 +300,39 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
             </button>
           )}
 
+          {onSyncC100Totals && fixableStats.syncC100 > 0 && (
+            <button
+              onClick={() => onSyncC100Totals()}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition cursor-pointer"
+              title="Sincroniza os totais e bases fiscais do cabeçalho C100 com itens C170 e analíticos C190"
+            >
+              <Calculator className="w-3.5 h-3.5" />
+              <span>Sincronizar Totais C100 ({fixableStats.syncC100})</span>
+            </button>
+          )}
+
+          {onConsolidateDuplicateD730 && fixableStats.d730Dup > 0 && (
+            <button
+              onClick={onConsolidateDuplicateD730}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition cursor-pointer"
+              title="Unifica registros D730 duplicados com mesma chave (CST, CFOP, Alíquota) sob o mesmo D700"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Unificar D730 ({fixableStats.d730Dup})</span>
+            </button>
+          )}
+
+          {onSyncD700Totals && fixableStats.syncD700 > 0 && (
+            <button
+              onClick={() => onSyncD700Totals()}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition cursor-pointer"
+              title="Sincroniza as bases e valores de ICMS do cabeçalho D700 (NFCom) com seus analíticos D730"
+            >
+              <Calculator className="w-3.5 h-3.5" />
+              <span>Sincronizar Totais D700 ({fixableStats.syncD700})</span>
+            </button>
+          )}
+
           {onFixMissingTipoItem0200 && issues.some(i => i.fixAction === 'fix_missing_tipo_item_0200') && (
             <button
               onClick={onFixMissingTipoItem0200}
@@ -328,10 +402,10 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
             <button
               onClick={onNormalizeSimplesCst102}
               className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white shadow-sm transition cursor-pointer"
-              title="Ajusta CST 102 para 900 nas entradas com alíquota zero para eliminar advertência do Simples no PVA"
+              title="Ajusta CSTs 102/202 (terminados em 02 ou 15) para 900 nas entradas com alíquota zero para eliminar advertência do Simples no PVA"
             >
               <Wand2 className="w-3.5 h-3.5" />
-              <span>Ajustar CST 102 Simples</span>
+              <span>Ajustar CSTs 102/202 Simples</span>
             </button>
           )}
 
@@ -355,6 +429,61 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
               <span>Corrigir Estrutura das Notas (C170/C190)</span>
             </button>
           )}
+
+          {onFixInvalid0150Ie && fixableStats.invalid0150Ie > 0 && (
+            <button
+              onClick={onFixInvalid0150Ie}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-red-600 hover:bg-red-500 text-white shadow-sm transition cursor-pointer"
+              title="Limpa Inscrição Estadual inválida de participante não contribuinte (0150) conforme exigência do PVA"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>Corrigir IE Inválida (0150) [{fixableStats.invalid0150Ie}]</span>
+            </button>
+          )}
+
+          {onFixInvalid0200Cest && fixableStats.invalid0200Cest > 0 && (
+            <button
+              onClick={onFixInvalid0200Cest}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white shadow-sm transition cursor-pointer"
+              title="Limpa códigos CEST fictícios ou inexistentes (1111111, 1500100) no registro 0200"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>Corrigir CESTs Inválidos (0200) [{fixableStats.invalid0200Cest}]</span>
+            </button>
+          )}
+
+          {onFixFieldLengths && fixableStats.fieldLengths > 0 && (
+            <button
+              onClick={onFixFieldLengths}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-red-600 hover:bg-red-500 text-white shadow-sm transition cursor-pointer"
+              title="Trunca campos que ultrapassam o tamanho máximo permitido pelo layout oficial do PVA (ex: 0500.NOME_CTA <= 60)"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>Ajustar Tamanho de Campos ({fixableStats.fieldLengths})</span>
+            </button>
+          )}
+
+          {onHealMojibake && fixableStats.mojibake > 0 && (
+            <button
+              onClick={onHealMojibake}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white shadow-sm transition cursor-pointer"
+              title="Repara caracteres corrompidos, mojibake (ï¿½) e erros de acentuação UTF-8/Windows-1252"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Reparar Caracteres ({fixableStats.mojibake})</span>
+            </button>
+          )}
+
+          {onOpenUtilityModal && fixableStats.utilityToC500 > 0 && (
+            <button
+              onClick={onOpenUtilityModal}
+              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white shadow-sm transition cursor-pointer"
+              title="Abre o assistente para converter contas de energia elétrica e água de C100 para C500/C590"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-200" />
+              <span>Converter Energia/Água C500 ({fixableStats.utilityToC500})</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -375,14 +504,21 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
               <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
                 Identificadas as pendências que podem ser regularizadas automaticamente:
                 {[
+                  fixableStats.invalid0150Ie > 0 ? ` ${fixableStats.invalid0150Ie} IE inválida no 0150 (não contribuinte)` : '',
+                  fixableStats.invalid0200Cest > 0 ? ` ${fixableStats.invalid0200Cest} CEST inexistente na tabela ST no 0200` : '',
                   fixableStats.c190Opr > 0 ? ` ${fixableStats.c190Opr} no C190 (VL_OPR divergente de VL_DOC)` : '',
+                  fixableStats.syncC100 > 0 ? ` ${fixableStats.syncC100} no C100 (totais/bases divergentes de C170/C190)` : '',
+                  fixableStats.d730Dup > 0 ? ` ${fixableStats.d730Dup} no D730 (chave duplicada no mesmo D700)` : '',
+                  fixableStats.syncD700 > 0 ? ` ${fixableStats.syncD700} no D700 (bases/ICMS divergentes de D730)` : '',
                   fixableStats.d100Part > 0 ? ` ${fixableStats.d100Part} no D100 (CNPJ emitente da chave divergente)` : '',
                   fixableStats.tipoItem0200 > 0 ? ` ${fixableStats.tipoItem0200} no 0200 (TIPO_ITEM ausente)` : '',
                   fixableStats.d100Mun > 0 ? ` ${fixableStats.d100Mun} no D100 (municípios de origem/destino)` : '',
                   fixableStats.codMun0150 > 0 ? ` ${fixableStats.codMun0150} no 0150 (código do município)` : '',
                   fixableStats.unused0150 > 0 ? ` ${fixableStats.unused0150} no 0150 (participante sem movimento)` : '',
-                  fixableStats.cst102 > 0 ? ` ${fixableStats.cst102} no C170 (CST 102 Simples Nacional)` : '',
+                  fixableStats.cst102 > 0 ? ` ${fixableStats.cst102} no C170/C190 (CST 102/202 Simples Nacional)` : '',
                   fixableStats.whitespace0200 > 0 ? ` ${fixableStats.whitespace0200} no 0200 (espaços em descrições)` : '',
+                  fixableStats.fieldLengths > 0 ? ` ${fixableStats.fieldLengths} campo(s) com tamanho excedido (0500, etc.)` : '',
+                  fixableStats.mojibake > 0 ? ` ${fixableStats.mojibake} registro(s) com caracteres corrompidos/mojibake` : '',
                 ].filter(Boolean).join(' • ')}.
               </p>
             </div>
@@ -592,12 +728,20 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                               else if (issue.fixAction === 'normalize_simples_cst102' && onNormalizeSimplesCst102) onNormalizeSimplesCst102();
                               else if (issue.fixAction === 'consolidate_c190_duplicates' && onConsolidateDuplicateC190) onConsolidateDuplicateC190();
                               else if (issue.fixAction === 'consolidate_d190_duplicates' && onConsolidateDuplicateD190) onConsolidateDuplicateD190();
+                              else if (issue.fixAction === 'consolidate_d730_duplicates' && onConsolidateDuplicateD730) onConsolidateDuplicateD730();
                               else if (issue.fixAction === 'fix_c190_vl_opr_balance' && onFixC190VlOprBalance) onFixC190VlOprBalance();
+                              else if (issue.fixAction === 'sync_c100_totals' && onSyncC100Totals) onSyncC100Totals(issue.line);
+                              else if (issue.fixAction === 'sync_d700_totals' && onSyncD700Totals) onSyncD700Totals(issue.line);
+                              else if (issue.fixAction === 'fix_field_lengths' && onFixFieldLengths) onFixFieldLengths();
+                              else if (issue.fixAction === 'heal_mojibake_encoding' && onHealMojibake) onHealMojibake();
+                              else if (issue.fixAction === 'fix_invalid_0150_ie' && onFixInvalid0150Ie) onFixInvalid0150Ie();
+                              else if (issue.fixAction === 'fix_invalid_0200_cest' && onFixInvalid0200Cest) onFixInvalid0200Cest();
+                              else if (issue.fixAction === 'convert_utility_to_c500' && onOpenUtilityModal) onOpenUtilityModal();
                               else if (issue.fixAction === 'fix_all_pva_errors' && onFixAllPvaReportErrors) onFixAllPvaReportErrors();
                             }}
                             className="px-2 py-1 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 font-medium text-[11px] border border-emerald-200 dark:border-emerald-800 cursor-pointer transition"
                           >
-                            Auto-Corrigir
+                            {issue.fixAction === 'convert_utility_to_c500' ? 'Converter em C500' : 'Auto-Corrigir'}
                           </button>
                         )}
                         {issue.relatedLines && issue.relatedLines.length > 1 ? (

@@ -10,10 +10,12 @@ import {
   Layers,
   ArrowUpDown,
   Filter,
-  Check
+  Check,
+  Zap,
+  Eraser
 } from 'lucide-react';
 import { SpedLine, SpedMetadata } from '../types';
-import { SPED_LAYOUT, SPED_RECORD_DESCRIPTIONS, SPED_BLOCK_DESCRIPTIONS } from '../lib/spedLayout';
+import { SPED_LAYOUT, SPED_RECORD_DESCRIPTIONS, SPED_BLOCK_DESCRIPTIONS, SPED_FIELD_LIMITS } from '../lib/spedLayout';
 import { getCstInfo } from '../lib/cstDatabase';
 import { extractC100DocNum } from '../lib/spedParser';
 
@@ -29,6 +31,8 @@ interface RecordEditorTabProps {
   onCleanUnused0200: () => void;
   onOpenInventoryModal: () => void;
   onOpenIcmsCstModal: (docNum?: string) => void;
+  onOpenZeroOutboundIcmsModal?: (docNum?: string) => void;
+  onOpenUtilityModal?: () => void;
   targetNavigation?: { lineIdentifier: number; timestamp: number } | null;
 }
 
@@ -44,6 +48,8 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
   onCleanUnused0200,
   onOpenInventoryModal,
   onOpenIcmsCstModal,
+  onOpenZeroOutboundIcmsModal,
+  onOpenUtilityModal,
   targetNavigation,
 }) => {
   const [treeSearch, setTreeSearch] = useState('');
@@ -337,6 +343,59 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
               </button>
             )}
 
+            {(currentReg === 'C100' || currentReg === 'C190') && onOpenZeroOutboundIcmsModal && (
+              <button
+                onClick={() => {
+                  const sel = lines.find(l => l.id === selectedLineId);
+                  let doc: string | undefined;
+                  if (sel) {
+                    if (
+                      sel.reg === 'C100' &&
+                      (sel.fields[0] || '').trim() === '1' &&
+                      (sel.fields[3] || '').trim() === '55'
+                    ) {
+                      doc = extractC100DocNum(sel.fields);
+                    } else if (sel.reg === 'C190') {
+                      const selIdx = lines.findIndex(l => l.id === sel.id);
+                      let parentC100 = sel.parentId ? lines.find(l => l.id === sel.parentId) : undefined;
+                      if (!parentC100 && selIdx > 0) {
+                        for (let k = selIdx - 1; k >= 0; k--) {
+                          if (lines[k].reg === 'C100') {
+                            parentC100 = lines[k];
+                            break;
+                          }
+                        }
+                      }
+                      if (
+                        parentC100 &&
+                        (parentC100.fields[0] || '').trim() === '1' &&
+                        (parentC100.fields[3] || '').trim() === '55'
+                      ) {
+                        doc = extractC100DocNum(parentC100.fields) || sel.parentDoc;
+                      }
+                    }
+                  }
+                  onOpenZeroOutboundIcmsModal(doc);
+                }}
+                title="Zerar Base, Valor e Alíquota de ICMS em NF-e de saída Modelo 55 (C100 e C190) informando um ou vários números"
+                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-300 dark:border-rose-800 transition font-medium text-xs shadow-2xs whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Eraser className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+                <span>Zerar ICMS Saídas (Mod. 55)</span>
+              </button>
+            )}
+
+            {(currentReg === 'C100' || currentReg === 'C170' || currentReg === 'C190' || currentReg === 'C500' || currentReg === 'C590') && onOpenUtilityModal && (
+              <button
+                onClick={onOpenUtilityModal}
+                title="Conversão Especial: Transformar faturas de Energia Elétrica e Água lançadas em C100 para os registros corretos C500/C590"
+                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 border border-amber-300 dark:border-amber-800 transition font-medium text-xs shadow-2xs cursor-pointer"
+              >
+                <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>Energia/Água (C500)</span>
+              </button>
+            )}
+
             {/* Selected Line Indicator */}
             {selectedLineId && (
               <div className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded bg-amber-100/80 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-medium animate-in fade-in duration-200">
@@ -449,7 +508,7 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
                   <th className="px-3 py-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700 w-16 bg-slate-100 dark:bg-slate-800">
                     Linha
                   </th>
-                  {['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'H010'].includes(currentReg) && (
+                  {['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'D761', 'H010'].includes(currentReg) && (
                     <th className="px-3 py-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700 w-24 bg-slate-100 dark:bg-slate-800">
                       Doc Pai
                     </th>
@@ -474,7 +533,7 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
               <tbody className="bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
                 {currentPageLines.map(line => {
                   const isSelected = selectedLineId === line.id;
-                  const showParentDoc = ['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'H010'].includes(currentReg);
+                  const showParentDoc = ['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'D761', 'H010'].includes(currentReg);
 
                   return (
                     <tr
@@ -513,6 +572,11 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
                         const val = line.fields[idx] ?? '';
                         const isEditingThis = editingCell?.lineId === line.id && editingCell?.fieldIndex === idx;
 
+                        const limits = SPED_FIELD_LIMITS[currentReg];
+                        const maxLen = limits ? limits[field] : undefined;
+                        const isExceeded = maxLen ? val.length > maxLen : false;
+                        const hasMojibake = val.includes('\uFFFD') || val.includes('ï¿½');
+
                         const isCstField = field === 'CST_ICMS';
                         const cstInfo = isCstField && val ? getCstInfo(val) : undefined;
 
@@ -520,9 +584,19 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
                           <td
                             key={idx}
                             onDoubleClick={() => handleStartEdit(line.id, idx, val)}
-                            className="px-3 py-1 text-slate-800 dark:text-slate-200 whitespace-nowrap border-r border-slate-100/60 dark:border-slate-800/60 max-w-[320px] truncate"
+                            className={`px-3 py-1 text-slate-800 dark:text-slate-200 whitespace-nowrap border-r border-slate-100/60 dark:border-slate-800/60 max-w-[320px] truncate ${
+                              isExceeded
+                                ? 'bg-red-50/80 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-semibold'
+                                : hasMojibake
+                                ? 'bg-amber-50/80 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
+                                : ''
+                            }`}
                             title={
-                              cstInfo
+                              isExceeded
+                                ? `ERRO PVA: Tamanho do campo ${field} ultrapassou o limite (${val.length}/${maxLen} caracteres)!\nConteúdo: ${val}\nDuplo clique para editar.`
+                                : hasMojibake
+                                ? `ATENÇÃO: Caracteres corrompidos (mojibake) detectados no campo ${field}.\nConteúdo: ${val}\nDuplo clique para editar.`
+                                : cstInfo
                                 ? `CST ${cstInfo.code}: ${cstInfo.shortDesc}\nBase: ${cstInfo.legalBase}\nDuplo clique para editar`
                                 : `Duplo clique para editar\n${field}: ${val}`
                             }
@@ -540,8 +614,19 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
                                     if (e.key === 'Escape') handleCancelEdit();
                                   }}
                                   placeholder={isCstField ? 'Ex: 061, 101, 202' : ''}
-                                  className="w-full px-1.5 py-0.5 border border-emerald-500 rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-mono focus:outline-none"
+                                  className={`w-full px-1.5 py-0.5 border rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-mono focus:outline-none ${
+                                    maxLen && cellEditValue.length > maxLen
+                                      ? 'border-red-500 focus:ring-1 focus:ring-red-500'
+                                      : 'border-emerald-500 focus:ring-1 focus:ring-emerald-500'
+                                  }`}
                                 />
+                                {maxLen && (
+                                  <span className={`text-[10px] font-mono px-1 select-none shrink-0 ${
+                                    cellEditValue.length > maxLen ? 'text-red-600 dark:text-red-400 font-bold' : 'text-slate-400'
+                                  }`}>
+                                    {cellEditValue.length}/{maxLen}
+                                  </span>
+                                )}
                                 <button
                                   onClick={handleSaveEdit}
                                   className="p-1 text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300"
@@ -562,6 +647,13 @@ export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
                                 </span>
                                 <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
                                   {cstInfo.shortDesc}
+                                </span>
+                              </div>
+                            ) : isExceeded ? (
+                              <div className="flex items-center space-x-1">
+                                <span className="truncate">{val}</span>
+                                <span className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-red-600 text-white shrink-0">
+                                  {val.length}/{maxLen}
                                 </span>
                               </div>
                             ) : (

@@ -6,6 +6,14 @@
 
 import * as XLSX from 'xlsx';
 import { SpedLine } from '../types';
+import { encodeSpedToWindows1252, healMojibakeText } from './spedEncoding';
+import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+
+export interface SpedTxtExportOptions {
+  encoding?: 'WINDOWS-1252' | 'ASCII' | 'UTF-8';
+  removeAccents?: boolean;
+  truncateExceededFields?: boolean;
+}
 
 /**
  * Recalcula contadores de encerramento de todos os blocos e o Bloco 9 completo
@@ -102,13 +110,90 @@ export function recalculateAllSpedTotalizers(lines: SpedLine[]): SpedLine[] {
 }
 
 /**
- * Efetua o download do arquivo SPED em formato TXT
+ * Efetua o download do arquivo SPED em formato TXT com codificação nativa Windows-1252 (1 byte por caractere)
+ * e garantia de totalizadores (0990, C990, 9900, 9990, 9999) e limites de tamanho de campos.
  */
-export function downloadSpedTxt(lines: SpedLine[], fileName: string = 'SPED_FISCAL_AJUSTADO.txt'): void {
-  // Garante que todos os totalizadores estejam perfeitamente sincronizados antes do download
-  const syncedLines = recalculateAllSpedTotalizers(lines);
+export function downloadSpedTxt(
+  lines: SpedLine[],
+  fileName: string = 'SPED_FISCAL_AJUSTADO.txt',
+  options?: SpedTxtExportOptions
+): { totalLines: number; fieldsTruncated: number; mojibakeCleaned: number } {
+  const encoding = options?.encoding || 'WINDOWS-1252';
+  const removeAccents = options?.removeAccents ?? (encoding === 'ASCII');
+  const truncateExceededFields = options?.truncateExceededFields ?? true;
+
+  let processedLines = lines;
+  let fieldsTruncated = 0;
+  let mojibakeCleaned = 0;
+
+  // 1. Limpa mojibake e caracteres quebrados em todos os registros
+  processedLines = processedLines.map(line => {
+    let lineModified = false;
+    const newFields = line.fields.map(f => {
+      const healed = healMojibakeText(f);
+      if (healed !== f) {
+        lineModified = true;
+        mojibakeCleaned++;
+        return healed;
+      }
+      return f;
+    });
+    if (lineModified) {
+      return {
+        ...line,
+        fields: newFields,
+        raw: `|${line.reg}|${newFields.join('|')}|`,
+      };
+    }
+    return line;
+  });
+
+  // 2. Trunca campos que excedam o limite oficial do layout se ativado (evita erro "Tamanho do campo inválido" no PVA)
+  if (truncateExceededFields) {
+    processedLines = processedLines.map(line => {
+      const limits = SPED_FIELD_LIMITS[line.reg];
+      if (!limits) return line;
+
+      const fieldNames = SPED_LAYOUT[line.reg] || [];
+      let lineModified = false;
+      const newFields = [...line.fields];
+
+      for (let idx = 0; idx < newFields.length; idx++) {
+        const fieldName = fieldNames[idx];
+        const maxLen = limits[fieldName];
+        const val = newFields[idx] || '';
+
+        if (maxLen && val.length > maxLen) {
+          newFields[idx] = val.substring(0, maxLen).trim();
+          lineModified = true;
+          fieldsTruncated++;
+        }
+      }
+
+      if (lineModified) {
+        return {
+          ...line,
+          fields: newFields,
+          raw: `|${line.reg}|${newFields.join('|')}|`,
+        };
+      }
+      return line;
+    });
+  }
+
+  // 3. Garante que todos os totalizadores estejam perfeitamente sincronizados antes do download
+  const syncedLines = recalculateAllSpedTotalizers(processedLines);
   const content = syncedLines.map(l => l.raw).join('\r\n') + '\r\n';
-  const blob = new Blob([content], { type: 'text/plain;charset=ISO-8859-1' });
+
+  let blob: Blob;
+  if (encoding === 'UTF-8') {
+    blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  } else {
+    // Windows-1252 / ISO-8859-1 (1 byte por caractere) ou ASCII sem acentos
+    const bytes = encodeSpedToWindows1252(content, { removeAccents });
+    blob = new Blob([bytes], { type: 'text/plain;charset=windows-1252' });
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -117,6 +202,12 @@ export function downloadSpedTxt(lines: SpedLine[], fileName: string = 'SPED_FISC
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+
+  return {
+    totalLines: syncedLines.length,
+    fieldsTruncated,
+    mojibakeCleaned,
+  };
 }
 
 /**
@@ -230,7 +321,7 @@ export function exportAllRecordsToExcel(lines: SpedLine[], fileName: string = 'S
   }
 
   // Ordena os registros principais primeiro
-  const priorityRegs = ['0000', '0150', '0200', 'C100', 'C170', 'C190', 'D100', 'D190', 'E110', 'H005', 'H010'];
+  const priorityRegs = ['0000', '0150', '0200', 'C100', 'C170', 'C190', 'C500', 'C590', 'D100', 'D190', 'D500', 'D590', 'D700', 'D730', 'D750', 'D760', 'E110', 'H005', 'H010'];
   const allRegKeys = Array.from(byReg.keys());
   allRegKeys.sort((a, b) => {
     const idxA = priorityRegs.indexOf(a);

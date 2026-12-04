@@ -35,6 +35,7 @@ export interface SpedMetadata {
 export interface CfopRecordDetail {
   lineNumber: number;
   parentType: string;
+  sourceReg?: string;
   parentDoc: string;
   cfop: string;
   aliquota: number;
@@ -75,8 +76,8 @@ export interface ValidationIssue {
   pvaRuleId?: string;
   pvaGuidance?: string;
   difference?: {
-    expected: number;
-    found: number;
+    expected: number | string;
+    found: number | string;
     fieldName?: string;
   };
   canFix?: boolean;
@@ -92,7 +93,15 @@ export interface ValidationIssue {
     | 'normalize_simples_cst102'
     | 'consolidate_c190_duplicates'
     | 'consolidate_d190_duplicates'
+    | 'consolidate_d730_duplicates'
     | 'fix_c190_vl_opr_balance'
+    | 'sync_c100_totals'
+    | 'sync_d700_totals'
+    | 'fix_field_lengths'
+    | 'heal_mojibake_encoding'
+    | 'fix_invalid_0150_ie'
+    | 'fix_invalid_0200_cest'
+    | 'convert_utility_to_c500'
     | 'fix_all_pva_errors';
   relatedLines?: number[];
 }

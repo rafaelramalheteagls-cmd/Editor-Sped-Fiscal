@@ -14,7 +14,9 @@ import {
   FileSpreadsheet,
   Wand2,
   Sun,
-  Moon
+  Moon,
+  Zap,
+  Eraser
 } from 'lucide-react';
 import { SpedMetadata } from '../types';
 import { useTheme } from '../context/ThemeContext';
@@ -36,6 +38,9 @@ interface NavbarProps {
   onExportCurrentCsv: () => void;
   onExportAllExcel: () => void;
   onOpenIcmsCstModal?: () => void;
+  onOpenZeroOutboundIcmsModal?: () => void;
+  onOpenUtilityModal?: () => void;
+  utilityCandidatesCount?: number;
   currentReg: string;
 }
 
@@ -56,6 +61,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   onExportCurrentCsv,
   onExportAllExcel,
   onOpenIcmsCstModal,
+  onOpenZeroOutboundIcmsModal,
+  onOpenUtilityModal,
+  utilityCandidatesCount,
   currentReg,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -172,6 +180,38 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
+            {/* Zerar ICMS Notas de Saída Button */}
+            {onOpenZeroOutboundIcmsModal && (
+              <button
+                onClick={onOpenZeroOutboundIcmsModal}
+                title="Zerar Base de Cálculo, Valor e Alíquota de ICMS em NF-e de saída Modelo 55 (C100/C190) — NFC-e Modelo 65 não é alterada"
+                className="inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium bg-rose-700 hover:bg-rose-600 text-white shadow-sm transition whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Eraser className="w-3.5 h-3.5 text-rose-200" />
+                <span className="hidden 2xl:inline">Zerar ICMS Saídas</span>
+                <span className="2xl:hidden hidden sm:inline">Zerar Saídas</span>
+              </button>
+            )}
+
+            {/* Conversão Especial Energia/Água (C100 ➔ C500) Button */}
+            {onOpenUtilityModal && (
+              <button
+                onClick={onOpenUtilityModal}
+                title="Conversão Especial: Transformar faturas de Energia Elétrica e Água de C100 para C500/C590"
+                className="inline-flex items-center space-x-1.5 px-2.5 sm:px-3 py-1.5 rounded-md text-xs font-medium bg-amber-600/90 hover:bg-amber-600 text-white shadow-sm transition flex-shrink-0 relative"
+              >
+                <Zap className="w-3.5 h-3.5 text-amber-200" />
+                <span className="hidden 2xl:inline">Energia/Água (C500)</span>
+                <span className="2xl:hidden hidden sm:inline">C500 Energia/Água</span>
+                <span className="sm:hidden">C500</span>
+                {utilityCandidatesCount !== undefined && utilityCandidatesCount > 0 && (
+                  <span className="ml-0.5 px-1.5 py-0.2 bg-amber-300 text-slate-900 font-bold text-[10px] rounded-full shadow-xs animate-pulse">
+                    {utilityCandidatesCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             {/* Undo / Redo */}
             <div className="flex items-center bg-slate-800 rounded-md border border-slate-700 p-0.5 flex-shrink-0">
               <button
@@ -257,8 +297,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                     >
                       <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                       <div>
-                        <div className="font-medium">Exportar SPED TXT</div>
-                        <div className="text-[11px] text-slate-400">Totalizadores 9900/9999 recalculados</div>
+                        <div className="font-medium">Exportar SPED TXT (PVA Serpro)</div>
+                        <div className="text-[11px] text-slate-400">Windows-1252 ANSI, ASCII ou UTF-8</div>
                       </div>
                     </button>
                     

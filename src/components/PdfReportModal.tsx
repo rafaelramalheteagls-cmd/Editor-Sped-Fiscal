@@ -32,6 +32,24 @@ function formatDocNumber(doc: string | undefined): string {
   return clean;
 }
 
+function getRecordOriginLabel(rec: { sourceReg?: string; parentType: string }): string {
+  if (rec.sourceReg) return rec.sourceReg;
+  if (rec.parentType === 'D700') return 'D730';
+  if (rec.parentType === 'D750') return 'D760';
+  if (rec.parentType === 'D100') return 'D190';
+  if (rec.parentType === 'C500') return 'C590';
+  if (rec.parentType === 'D500') return 'D590';
+  return 'C190';
+}
+
+function getCfopOriginsLabel(item: CfopSummaryItem): string {
+  const origins = new Set<string>();
+  for (const r of item.records) {
+    origins.add(getRecordOriginLabel(r));
+  }
+  return Array.from(origins).sort().join(', ');
+}
+
 export interface PdfReportModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -93,11 +111,13 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     let totalRecords = 0;
     let totalValorOperacao = 0;
     let totalValorIcms = 0;
+    const originsSet = new Set<string>();
 
     relevantCfops.forEach(item => {
       totalRecords += item.records.length;
       totalValorOperacao += item.totalOperacao;
       totalValorIcms += item.valorIcms;
+      item.records.forEach(rec => originsSet.add(getRecordOriginLabel(rec)));
     });
 
     return {
@@ -105,6 +125,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       cfopsCount: relevantCfops.length,
       totalValorOperacao,
       totalValorIcms,
+      originsList: Array.from(originsSet).sort(),
     };
   }, [relevantCfops]);
 
@@ -164,7 +185,12 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     const totalText = `Valor Total: ${formatCurrency(consolidatedStats.totalValorOperacao)} | ICMS Total: ${formatCurrency(consolidatedStats.totalValorIcms)}`;
     doc.text(totalText, pageWidth / 2, 122, { align: 'center' });
 
-    // 2. SUBSEQUENT PAGES: EACH CFOP ON A NEW PAGE (Exact match to screenshot pages 2..16)
+    if (consolidatedStats.originsList.length > 0) {
+      doc.setFontSize(9.5);
+      doc.text(`Origens Analíticas Incluídas: ${consolidatedStats.originsList.join(', ')}`, pageWidth / 2, 134, { align: 'center' });
+    }
+
+    // 2. SUBSEQUENT PAGES: EACH CFOP ON A NEW PAGE
     for (const item of relevantCfops) {
       doc.addPage('a4', 'landscape');
 
@@ -174,9 +200,10 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       doc.setTextColor(0, 0, 0);
       doc.text(`CFOP ${item.cfop} - ${item.records.length} registros`, pageWidth / 2, 22, { align: 'center' });
 
-      // Rows for this CFOP
+      // Rows for this CFOP (including Origem: C190, D190, C590, D590, D730, D760)
       const tableBody = item.records.map(rec => [
         item.cfop,
+        getRecordOriginLabel(rec),
         formatDocNumber(rec.parentDoc),
         formatCurrency(rec.valorOperacao),
         formatCurrency(rec.baseIcms),
@@ -188,11 +215,12 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
         startY: 28,
         margin: { left: 24, right: 24, top: 28, bottom: 20 },
         theme: 'grid',
-        head: [['CFOP', 'Nota Fiscal', 'Valor Operação', 'Base ICMS', 'Alíquota', 'Valor ICMS']],
+        head: [['CFOP', 'Origem', 'Nota Fiscal', 'Valor Operação', 'Base ICMS', 'Alíquota', 'Valor ICMS']],
         body: tableBody,
         foot: [
           [
             'TOTAIS',
+            '',
             '',
             formatCurrency(item.totalOperacao),
             formatCurrency(item.baseIcms),
@@ -225,12 +253,13 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
           lineWidth: 0.15,
         },
         columnStyles: {
-          0: { cellWidth: 30, halign: 'left' },
-          1: { cellWidth: 45, halign: 'left' },
-          2: { cellWidth: 45, halign: 'right' },
-          3: { cellWidth: 45, halign: 'right' },
-          4: { cellWidth: 35, halign: 'center' },
-          5: { cellWidth: 49, halign: 'right' },
+          0: { cellWidth: 26, halign: 'left' },
+          1: { cellWidth: 24, halign: 'center' },
+          2: { cellWidth: 41, halign: 'left' },
+          3: { cellWidth: 42, halign: 'right' },
+          4: { cellWidth: 42, halign: 'right' },
+          5: { cellWidth: 30, halign: 'center' },
+          6: { cellWidth: 44, halign: 'right' },
         },
       });
     }
@@ -345,6 +374,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
 
     const entradasBody = entradas.map(i => [
       i.cfop,
+      getCfopOriginsLabel(i),
       String(i.count),
       formatCurrencyBRL(i.totalOperacao),
       formatCurrencyBRL(i.baseIcms),
@@ -357,21 +387,22 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       startY: currentY + 2.5,
       margin: { left: margin, right: margin },
       theme: 'striped',
-      head: [['CFOP', 'Qtd Docs', 'Total Operação', 'Base ICMS', 'Valor ICMS', '% Part.']],
-      body: entradasBody.length > 0 ? entradasBody : [['Nenhuma operação de entrada registrada.', '', '', '', '', '']],
+      head: [['CFOP', 'Origem', 'Qtd', 'Total Operação', 'Base ICMS', 'Valor ICMS', '% Part.']],
+      body: entradasBody.length > 0 ? entradasBody : [['Nenhuma operação de entrada registrada.', '', '', '', '', '', '']],
       foot: entradasBody.length > 0 ? [
-        ['TOTAL ENTRADAS', String(sumEntradasCount), formatCurrencyBRL(totals.totalEntradas), formatCurrencyBRL(totals.baseIcmsEntradas), formatCurrencyBRL(totals.valorIcmsEntradas), '100.0%']
+        ['TOTAL ENTRADAS', '', String(sumEntradasCount), formatCurrencyBRL(totals.totalEntradas), formatCurrencyBRL(totals.baseIcmsEntradas), formatCurrencyBRL(totals.valorIcmsEntradas), '100.0%']
       ] : undefined,
       styles: { fontSize: 7.5, cellPadding: 1.8 },
       headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
       footStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
       columnStyles: {
-        0: { fontStyle: 'bold', halign: 'center', cellWidth: 20 },
-        1: { halign: 'right', cellWidth: 22 },
-        2: { halign: 'right', cellWidth: 38 },
-        3: { halign: 'right', cellWidth: 38 },
-        4: { halign: 'right', cellWidth: 38 },
-        5: { halign: 'right', cellWidth: 26 },
+        0: { fontStyle: 'bold', halign: 'center', cellWidth: 18 },
+        1: { halign: 'center', cellWidth: 24 },
+        2: { halign: 'right', cellWidth: 16 },
+        3: { halign: 'right', cellWidth: 35 },
+        4: { halign: 'right', cellWidth: 35 },
+        5: { halign: 'right', cellWidth: 34 },
+        6: { halign: 'right', cellWidth: 20 },
       },
     });
 
@@ -389,6 +420,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
 
     const saidasBody = saidas.map(i => [
       i.cfop,
+      getCfopOriginsLabel(i),
       String(i.count),
       formatCurrencyBRL(i.totalOperacao),
       formatCurrencyBRL(i.baseIcms),
@@ -401,21 +433,22 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       startY: currentY + 2.5,
       margin: { left: margin, right: margin },
       theme: 'striped',
-      head: [['CFOP', 'Qtd Docs', 'Total Operação', 'Base ICMS', 'Valor ICMS', '% Part.']],
-      body: saidasBody.length > 0 ? saidasBody : [['Nenhuma operação de saída registrada.', '', '', '', '', '']],
+      head: [['CFOP', 'Origem', 'Qtd', 'Total Operação', 'Base ICMS', 'Valor ICMS', '% Part.']],
+      body: saidasBody.length > 0 ? saidasBody : [['Nenhuma operação de saída registrada.', '', '', '', '', '', '']],
       foot: saidasBody.length > 0 ? [
-        ['TOTAL SAÍDAS', String(sumSaidasCount), formatCurrencyBRL(totals.totalSaidas), formatCurrencyBRL(totals.baseIcmsSaidas), formatCurrencyBRL(totals.valorIcmsSaidas), '100.0%']
+        ['TOTAL SAÍDAS', '', String(sumSaidasCount), formatCurrencyBRL(totals.totalSaidas), formatCurrencyBRL(totals.baseIcmsSaidas), formatCurrencyBRL(totals.valorIcmsSaidas), '100.0%']
       ] : undefined,
       styles: { fontSize: 7.5, cellPadding: 1.8 },
       headStyles: { fillColor: [51, 65, 85], textColor: [255, 255, 255], fontStyle: 'bold' },
       footStyles: { fillColor: [241, 245, 249], textColor: [15, 23, 42], fontStyle: 'bold' },
       columnStyles: {
-        0: { fontStyle: 'bold', halign: 'center', cellWidth: 20 },
-        1: { halign: 'right', cellWidth: 22 },
-        2: { halign: 'right', cellWidth: 38 },
-        3: { halign: 'right', cellWidth: 38 },
-        4: { halign: 'right', cellWidth: 38 },
-        5: { halign: 'right', cellWidth: 26 },
+        0: { fontStyle: 'bold', halign: 'center', cellWidth: 18 },
+        1: { halign: 'center', cellWidth: 24 },
+        2: { halign: 'right', cellWidth: 16 },
+        3: { halign: 'right', cellWidth: 35 },
+        4: { halign: 'right', cellWidth: 35 },
+        5: { halign: 'right', cellWidth: 34 },
+        6: { halign: 'right', cellWidth: 20 },
       },
     });
 
@@ -801,10 +834,15 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                     <p>CFOPs Incluídos: {consolidatedStats.cfopsCount}</p>
                   </div>
 
-                  <div className="mt-6 text-xs sm:text-sm text-black">
+                  <div className="mt-6 text-xs sm:text-sm text-black space-y-1">
                     <p>
                       Valor Total: {formatCurrency(consolidatedStats.totalValorOperacao)} | ICMS Total: {formatCurrency(consolidatedStats.totalValorIcms)}
                     </p>
+                    {consolidatedStats.originsList.length > 0 && (
+                      <p className="text-[11px] sm:text-xs text-slate-700">
+                        Origens Analíticas Incluídas: {consolidatedStats.originsList.join(', ')}
+                      </p>
+                    )}
                   </div>
                 </div>
               )}
@@ -830,7 +868,8 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                       <table className="w-full border-collapse border border-black text-[11px] sm:text-xs">
                         <thead>
                           <tr className="border border-black font-bold text-black bg-white">
-                            <th className="border border-black px-3 py-1.5 text-left font-bold w-24">CFOP</th>
+                            <th className="border border-black px-3 py-1.5 text-left font-bold w-20">CFOP</th>
+                            <th className="border border-black px-3 py-1.5 text-center font-bold w-20">Origem</th>
                             <th className="border border-black px-3 py-1.5 text-left font-bold">Nota Fiscal</th>
                             <th className="border border-black px-3 py-1.5 text-right font-bold">Valor Operação</th>
                             <th className="border border-black px-3 py-1.5 text-right font-bold">Base ICMS</th>
@@ -842,6 +881,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                           {item.records.map((rec, rIdx) => (
                             <tr key={rIdx} className="border border-black text-black">
                               <td className="border border-black px-3 py-1 text-left font-mono">{item.cfop}</td>
+                              <td className="border border-black px-3 py-1 text-center font-mono font-semibold">{getRecordOriginLabel(rec)}</td>
                               <td className="border border-black px-3 py-1 text-left font-mono">{formatDocNumber(rec.parentDoc)}</td>
                               <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.valorOperacao)}</td>
                               <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.baseIcms)}</td>
@@ -852,7 +892,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                         </tbody>
                         <tfoot>
                           <tr className="border border-black font-bold text-black bg-white">
-                            <td colSpan={2} className="border border-black px-3 py-1.5 text-left font-bold uppercase">
+                            <td colSpan={3} className="border border-black px-3 py-1.5 text-left font-bold uppercase">
                               TOTAIS
                             </td>
                             <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
@@ -960,6 +1000,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                   <thead className="bg-slate-50 font-bold text-[10px] uppercase">
                     <tr>
                       <th className="px-2.5 py-1.5 text-left">CFOP</th>
+                      <th className="px-2.5 py-1.5 text-center">Origem</th>
                       <th className="px-2.5 py-1.5 text-right">Qtd</th>
                       <th className="px-2.5 py-1.5 text-right">Total Operação</th>
                       <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
@@ -967,15 +1008,55 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                    {entradas.map(i => (
+                    {entradas.length > 0 ? entradas.map(i => (
                       <tr key={i.cfop}>
                         <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
+                        <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
                         <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
                         <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
                         <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
                         <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
                       </tr>
-                    ))}
+                    )) : (
+                      <tr>
+                        <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de entrada registrada.</td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Saídas table */}
+              <div className="mb-2">
+                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
+                  3. Saídas por CFOP
+                </h2>
+                <table className="min-w-full divide-y divide-slate-200 text-xs border border-slate-200">
+                  <thead className="bg-slate-50 font-bold text-[10px] uppercase">
+                    <tr>
+                      <th className="px-2.5 py-1.5 text-left">CFOP</th>
+                      <th className="px-2.5 py-1.5 text-center">Origem</th>
+                      <th className="px-2.5 py-1.5 text-right">Qtd</th>
+                      <th className="px-2.5 py-1.5 text-right">Total Operação</th>
+                      <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
+                      <th className="px-2.5 py-1.5 text-right">Valor ICMS</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+                    {saidas.length > 0 ? saidas.map(i => (
+                      <tr key={i.cfop}>
+                        <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
+                        <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
+                        <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
+                        <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
+                        <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
+                        <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
+                      </tr>
+                    )) : (
+                      <tr>
+                        <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de saída registrada.</td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>

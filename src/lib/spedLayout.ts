@@ -54,7 +54,14 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   'C190': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'VL_IPI', 'COD_OBS'],
   'C195': ['COD_OBS', 'TXT_COMPL'],
   'C197': ['COD_AJ', 'DESCR_COMPL_AJ', 'COD_ITEM', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_OUTROS'],
-  'C500': ['IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'COD_CONS', 'NUM_DOC', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'VL_DESC', 'VL_FORN', 'VL_SERV_NT', 'VL_TERC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'COD_GRP_TEN', 'VL_PIS', 'VL_COFINS', 'TP_LIGACAO', 'COD_GRUPO_TENSAO'],
+  'C500': [
+    'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'COD_CONS',
+    'NUM_DOC', 'DT_DOC', 'DT_E_S', 'VL_DOC', 'VL_DESC', 'VL_FORN', 'VL_SERV_NT', 'VL_TERC',
+    'VL_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'COD_INF', 'VL_PIS',
+    'VL_COFINS', 'TP_LIGACAO', 'COD_GRUPO_TENSAO', 'CHV_DOCE', 'FIN_DOCE', 'CHV_DOCE_REF',
+    'IND_DEST', 'COD_MUN_DEST', 'COD_CTA', 'COD_MOD_DOC_REF', 'HASH_DOC_REF', 'SER_DOC_REF',
+    'NUM_DOC_REF', 'MES_DOC_REF', 'ENER_INJET', 'OUTRAS_DED'
+  ],
   'C510': ['NUM_ITEM', 'COD_ITEM', 'COD_CLASS', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'CST_ICMS', 'CFOP', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ICMS_ST', 'VL_ICMS_ST', 'VL_PIS', 'VL_COFINS', 'COD_CTA'],
   'C590': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'COD_OBS'],
   'C990': ['QTD_LIN_C'],
@@ -71,6 +78,19 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   'D500': ['IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'NUM_DOC', 'DT_DOC', 'DT_A_P', 'VL_DOC', 'VL_DESC', 'VL_SERV', 'VL_SERV_NT', 'VL_TERC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS', 'COD_INF', 'VL_PIS', 'VL_COFINS', 'COD_DA', 'TP_ASSINANTE'],
   'D510': ['NUM_ITEM', 'COD_ITEM', 'COD_CLASS', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'CST_ICMS', 'CFOP', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ICMS_ST', 'VL_ICMS_ST', 'VL_PIS', 'VL_COFINS', 'COD_CTA'],
   'D590': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],
+  'D700': [
+    'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'DT_DOC', 'DT_E_S',
+    'VL_DOC', 'VL_DESC', 'VL_SERV', 'VL_SERV_NT', 'VL_TERC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS',
+    'COD_INF', 'VL_PIS', 'VL_COFINS', 'CHV_DOCe', 'FIN_DOCe', 'TIP_FAT', 'COD_MOD_DOC_REF',
+    'CHV_DOCe_REF', 'HASH_DOC_REF', 'SER_DOC_REF', 'NUM_DOC_REF', 'MES_DOC_REF', 'COD_MUN_DEST', 'DED'
+  ],
+  'D730': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],
+  'D731': ['VL_FCP_OP'],
+  'D735': ['COD_OBS', 'TXT_COMPL'],
+  'D737': ['COD_AJ', 'DESCR_COMPL_AJ', 'COD_ITEM', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_OUTROS'],
+  'D750': ['COD_MOD', 'SER', 'DT_DOC', 'QTD_CONS', 'IND_PREPAGO', 'VL_DOC', 'VL_SERV', 'VL_SERV_NT', 'VL_TERC', 'VL_DESC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS', 'VL_PIS', 'VL_COFINS', 'DED'],
+  'D760': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],
+  'D761': ['VL_FCP_OP'],
   'D990': ['QTD_LIN_D'],
 
   'E001': ['IND_MOV'],
@@ -110,6 +130,8 @@ export const SPED_LAYOUT: Record<string, string[]> = {
 
   '1001': ['IND_MOV'],
   '1010': ['IND_EXP', 'IND_CCRF', 'IND_COMB', 'IND_USINA', 'IND_VA', 'IND_EE', 'IND_CART', 'IND_FORM', 'IND_AER', 'IND_GIAF1', 'IND_GIAF3', 'IND_GIAF4'],
+  '1600': ['COD_PART', 'TOT_CREDITO', 'TOT_DEBITO'],
+  '1601': ['COD_PART_IP', 'COD_PART_IT', 'TOT_VS', 'TOT_ISS', 'TOT_OUTROS'],
   '1990': ['QTD_LIN_1'],
 
   '9001': ['IND_MOV'],
@@ -123,6 +145,8 @@ export const CHILD_RECORDS_MAP: Record<string, string[]> = {
   'C500': ['C510', 'C590'],
   'D100': ['D101', 'D110', 'D120', 'D130', 'D190', 'D195', 'D197'],
   'D500': ['D510', 'D590'],
+  'D700': ['D730', 'D731', 'D735', 'D737'],
+  'D750': ['D760', 'D761'],
   'E110': ['E111', 'E112', 'E113', 'E116'],
   'E210': ['E220', 'E230', 'E240', 'E250'],
   'H005': ['H010', 'H020'],
@@ -197,6 +221,14 @@ export const SPED_RECORD_DESCRIPTIONS: Record<string, string> = {
   'D500': 'Nota Fiscal de Serviço de Comunicação e Telecomunicação',
   'D510': 'Itens do Documento de Comunicação e Telecomunicação',
   'D590': 'Registro Analítico de Comunicação e Telecomunicação',
+  'D700': 'Nota Fiscal Fatura de Serviços de Comunicação Eletrônica - NFCom (Código 62)',
+  'D730': 'Registro Analítico da NFCom (Código 62)',
+  'D731': 'Informações do Fundo de Combate à Pobreza - FCP (NFCom)',
+  'D735': 'Observações do Lançamento Fiscal (NFCom)',
+  'D737': 'Outras Obrigações Tributárias, Ajustes e Informações de Valores (NFCom)',
+  'D750': 'Escrituração Consolidada da NFCom (Código 62)',
+  'D760': 'Registro Analítico da Escrituração Consolidada da NFCom',
+  'D761': 'Informações do Fundo de Combate à Pobreza - FCP Consolidado (NFCom)',
   'D990': 'Encerramento do Bloco D',
 
   'E001': 'Abertura do Bloco E',
@@ -236,6 +268,8 @@ export const SPED_RECORD_DESCRIPTIONS: Record<string, string> = {
 
   '1001': 'Abertura do Bloco 1 (Outras Informações)',
   '1010': 'Obrigatoriedade de Registros do Bloco 1',
+  '1600': 'Total das Operações com Cartão de Crédito e/ou Débito',
+  '1601': 'Operações com Instrumentos de Pagamento Eletrônico',
   '1990': 'Encerramento do Bloco 1',
 
   '9001': 'Abertura do Bloco 9',
@@ -255,3 +289,46 @@ export const SPED_BLOCK_DESCRIPTIONS: Record<string, string> = {
   '1': 'Outras Informações',
   '9': 'Controle e Encerramento do Arquivo Digital',
 };
+
+/**
+ * Limites máximos oficiais de tamanho de caracteres por campo no PVA da Receita Federal
+ * Campos que ultrapassarem estes limites causam o erro: "Tamanho do campo inválido"
+ */
+export const SPED_FIELD_LIMITS: Record<string, Record<string, number>> = {
+  '0000': { NOME: 100, IE: 14, IM: 255, SUFRAMA: 9, COD_MUN: 7, UF: 2 },
+  '0005': { FANTASIA: 60, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 14, FAX: 14, EMAIL: 255 },
+  '0100': { NOME: 100, CPF: 11, CRC: 15, CNPJ: 14, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 14, FAX: 14, EMAIL: 255, COD_MUN: 7 },
+  '0150': { COD_PART: 60, NOME: 100, COD_PAIS: 5, CNPJ: 14, CPF: 11, IE: 14, COD_MUN: 7, SUFRAMA: 9, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60 },
+  '0190': { UNID: 6, DESCR: 255 },
+  '0200': { COD_ITEM: 60, DESCR_ITEM: 255, COD_BARRA: 14, COD_ANT_ITEM: 60, UNID_INV: 6, TIPO_ITEM: 2, COD_NCM: 8, EX_IPI: 3, COD_GEN: 2, COD_LST: 5, CEST: 7 },
+  '0205': { DESCR_ANT_ITEM: 255, COD_ANT_ITEM: 60 },
+  '0300': { COD_IND_BEM: 60, IDENT_MERC: 1, DESCR_ITEM: 255, COD_PRNC: 60, COD_CTA: 60 },
+  '0400': { COD_NAT: 10, DESCR_NAT: 255 },
+  '0450': { COD_INF: 6, TXT: 255 },
+  '0460': { COD_OBS: 6, TXT: 255 },
+  '0500': { COD_NAT_CC: 2, IND_CTA: 1, NIVEL: 5, COD_CTA: 60, NOME_CTA: 60, COD_CTA_REF: 60, CNPJ_ESTAB: 14 },
+  '0600': { COD_CCUS: 60, CCUS: 60 },
+  'C100': { COD_PART: 60, COD_MOD: 2, COD_SIT: 2, SER: 3, NUM_DOC: 9, CHV_NFE: 44 },
+  'C110': { COD_INF: 6, TXT_COMPL: 255 },
+  'C113': { COD_PART: 60, COD_MOD: 2, SER: 3, NUM_DOC: 9, CHV_DOCe: 44 },
+  'C170': { NUM_ITEM: 3, COD_ITEM: 60, DESCR_COMPL: 255, UNID: 6, CST_ICMS: 3, CFOP: 4, COD_NAT: 10, CST_IPI: 2, COD_ENQ: 3, CST_PIS: 2, CST_COFINS: 2, COD_CTA: 60 },
+  'C190': { CST_ICMS: 3, CFOP: 4, COD_OBS: 6 },
+  'C195': { COD_OBS: 6, TXT_COMPL: 255 },
+  'C500': { COD_PART: 60, COD_MOD: 2, SER: 4, SUB: 3, NUM_DOC: 9 },
+  'D100': { COD_PART: 60, COD_MOD: 2, COD_SIT: 2, SER: 4, SUB: 3, NUM_DOC: 9, CHV_CTE: 44, COD_INF: 6, COD_CTA: 60, COD_MUN_ORIG: 7, COD_MUN_DEST: 7 },
+  'D110': { NUM_ITEM: 3, COD_ITEM: 60 },
+  'D190': { CST_ICMS: 3, CFOP: 4, COD_OBS: 6 },
+  'D195': { COD_OBS: 6, TXT_COMPL: 255 },
+  'D700': {
+    COD_PART: 60, COD_MOD: 2, COD_SIT: 2, SER: 3, NUM_DOC: 9, COD_INF: 6,
+    CHV_DOCe: 44, FIN_DOCe: 1, TIP_FAT: 1, COD_MOD_DOC_REF: 2, CHV_DOCe_REF: 44,
+    HASH_DOC_REF: 32, SER_DOC_REF: 4, NUM_DOC_REF: 9, COD_MUN_DEST: 7
+  },
+  'D730': { CST_ICMS: 3, CFOP: 4, COD_OBS: 6 },
+  'D735': { COD_OBS: 6, TXT_COMPL: 255 },
+  'D737': { COD_AJ: 10, DESCR_COMPL_AJ: 255, COD_ITEM: 60 },
+  'D750': { COD_MOD: 2, SER: 3 },
+  'D760': { CST_ICMS: 3, CFOP: 4, COD_OBS: 6 },
+  'H010': { COD_ITEM: 60, UNID: 6, COD_PART: 60, TXT_COMPL: 255, COD_CTA: 60 },
+};
+

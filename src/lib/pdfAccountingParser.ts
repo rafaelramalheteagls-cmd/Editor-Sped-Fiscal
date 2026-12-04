@@ -1,0 +1,1723 @@
+/**
+ * Parser determinístico para relatórios fiscais em PDF emitidos pela contabilidade.
+ * Suporta Registro de Entradas — Modelo P1/A (com arquitetura extensível por adaptadores para P2/A Saídas).
+ */
+
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
+
+if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+}
+
+export type AccountingPdfModelType = 'P1A_ENTRADAS' | 'P2A_SAIDAS';
+export type AccountingPdfLayoutVariant = 'LANDSCAPE_P1A' | 'PORTRAIT_P1_P2';
+
+export interface AccountingPdfHeader {
+  modelType: AccountingPdfModelType;
+  layoutVariant: AccountingPdfLayoutVariant;
+  ufSummaryScope: 'INTERSTATE_ONLY' | 'ALL_UFS';
+  modelLabel: string;
+  razaoSocial: string;
+  cnpj: string;
+  cnpjNormalizado: string;
+  ie: string;
+  periodoTexto: string;
+  mesAno: string; // Formato MM/YYYY ex: "10/2026"
+  totalPaginas: number;
+  totalFolhas: number;
+}
+
+export interface AccountingPdfEntry {
+  id: string;
+  folha: string;
+  pagina: number;
+  dataEntrada: string;
+  especie: string;
+  serie: string;
+  serieNormalizada: string;
+  numero: string;
+  numeroNormalizado: string;
+  dataDocto: string;
+  cnpjEmitente: string;
+  cnpjNormalizado: string;
+  uf: string;
+  ieEmitente: string;
+  nomeEmitente: string;
+  valorContabil: number;
+  codContabil: string;
+  cfop: string;
+  icmsBase: number;
+  icmsAliq: number;
+  icmsCreditado: number;
+  valorIsentas: number;
+  valorOutras: number;
+  ipiBase: number;
+  ipiAliq: number;
+  ipiCreditado: number;
+  ipiNaoCreditado: number;
+  baseSt: number;
+  icmsRetido: number;
+  observacoes: string;
+}
+
+export interface AccountingPdfCfopRow {
+  cfop: string;
+  descricao: string;
+  grupo: '1000' | '2000' | '3000' | '5000' | '6000' | '7000' | 'OUTRO';
+  valorContabil: number;
+  baseCalculo: number;
+  impostoCreditado: number;
+  isentas: number;
+  outras: number;
+}
+
+export interface AccountingPdfUfRow {
+  uf: string;
+  valorContabil: number;
+  baseCalculo: number;
+  outras: number;
+  impostoRetido: number;
+}
+
+export interface AccountingPdfReport {
+  fileName: string;
+  parsedAt: number;
+  header: AccountingPdfHeader;
+  entries: AccountingPdfEntry[];
+  cfopSummary: AccountingPdfCfopRow[];
+  cfopTotals: {
+    valorContabil: number;
+    baseCalculo: number;
+    impostoCreditado: number;
+    isentas: number;
+    outras: number;
+  };
+  ufSummary: AccountingPdfUfRow[];
+  ufTotals: {
+    valorContabil: number;
+    baseCalculo: number;
+    outras: number;
+    impostoRetido: number;
+  };
+  warnings: string[];
+}
+
+interface PositionedTextItem {
+  x: number;
+  y: number;
+  str: string;
+}
+
+const MESES_PT: Record<string, string> = {
+  JANEIRO: '01',
+  FEVEREIRO: '02',
+  MARCO: '03',
+  MARÇO: '03',
+  ABRIL: '04',
+  MAIO: '05',
+  JUNHO: '06',
+  JULHO: '07',
+  AGOSTO: '08',
+  SETEMBRO: '09',
+  OUTUBRO: '10',
+  NOVEMBRO: '11',
+  DEZEMBRO: '12',
+};
+
+const VALID_UFS = new Set([
+  'AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA',
+  'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN',
+  'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
+]);
+
+export function normalizeDigits(val: string): string {
+  return (val || '').replace(/\D/g, '');
+}
+
+export function normalizeDocNumber(val: string): string {
+  const digits = normalizeDigits(val);
+  if (!digits) return (val || '').trim().toUpperCase();
+  return String(parseInt(digits, 10) || digits);
+}
+
+export function normalizeSerie(val: string): string {
+  const clean = (val || '').trim();
+  if (!clean) return '0';
+  if (/^\d+$/.test(clean)) return String(parseInt(clean, 10));
+  return clean.toUpperCase();
+}
+
+export function parsePtBrNumber(val: string): number {
+  if (!val) return 0;
+  const cleaned = val
+    .replace(/\s+/g, '')
+    .replace(/\./g, '')
+    .replace(',', '.');
+  const num = parseFloat(cleaned);
+  return isNaN(num) ? 0 : Math.round(num * 10000) / 10000;
+}
+
+function parsePeriodoToMesAno(periodoTexto: string): string {
+  if (!periodoTexto) return '';
+  const clean = periodoTexto.trim().toUpperCase();
+  // Ex: OUTUBRO/2026
+  const matchMesNome = clean.match(/^([A-ZÇ]+)\s*[/\-]\s*(\d{4})$/);
+  if (matchMesNome) {
+    const mes = MESES_PT[matchMesNome[1]];
+    if (mes) return `${mes}/${matchMesNome[2]}`;
+  }
+  // Ex: 10/2026
+  const matchMesNum = clean.match(/^(\d{2})\s*[/\-]\s*(\d{4})$/);
+  if (matchMesNum) {
+    return `${matchMesNum[1]}/${matchMesNum[2]}`;
+  }
+  // Ex: 01/10/2026 A 31/10/2026 ou 01/10/2026 - 31/10/2026
+  const matchRange = clean.match(/(\d{2})\/(\d{2})\/(\d{4})\s*(?:A|AT[EÉ]|-)\s*(\d{2})\/(\d{2})\/(\d{4})/);
+  if (matchRange) {
+    return `${matchRange[2]}/${matchRange[3]}`;
+  }
+  return '';
+}
+
+function joinRowText(items: PositionedTextItem[]): string {
+  return [...items]
+    .sort((a, b) => a.x - b.x)
+    .map(i => i.str)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function groupItemsByY(items: PositionedTextItem[], yTolerance: number = 2.5): Array<{ y: number; items: PositionedTextItem[] }> {
+  const sorted = [...items].sort((a, b) => b.y - a.y || a.x - b.x);
+  const rows: Array<{ y: number; items: PositionedTextItem[] }> = [];
+
+  for (const item of sorted) {
+    const lastRow = rows[rows.length - 1];
+    if (lastRow && Math.abs(lastRow.y - item.y) <= yTolerance) {
+      lastRow.items.push(item);
+    } else {
+      rows.push({ y: item.y, items: [item] });
+    }
+  }
+  for (const row of rows) {
+    row.items.sort((a, b) => a.x - b.x);
+  }
+  return rows;
+}
+
+function detectLayoutVariant(
+  items: PositionedTextItem[],
+  pageWidth: number,
+  pageHeight: number
+): AccountingPdfLayoutVariant {
+  const joined = items.map(i => i.str).join(' ').replace(/\s+/g, ' ').toUpperCase();
+  const compact = joined.replace(/\s+/g, '');
+
+  if (
+    compact.includes('LIVROREGISTRODEENTRADAS-RE-MODELOP1') ||
+    compact.includes('LIVROREGISTRODESAIDAS-RS-MODELOP2') ||
+    compact.includes('LIVROREGISTRODESAÍDAS-RS-MODELOP2') ||
+    (compact.includes('MODELOP1') && !compact.includes('MODELOP1/A')) ||
+    (compact.includes('MODELOP2') && !compact.includes('MODELOP2/A')) ||
+    compact.includes('TERMODEABERTURA') ||
+    compact.includes('TERMODEENCERRAMENTO') ||
+    joined.includes('FIRMA.:')
+  ) {
+    return 'PORTRAIT_P1_P2';
+  }
+
+  if (pageHeight > pageWidth && joined.includes('CÓDIGO DE VALORES FISCAIS')) {
+    return 'PORTRAIT_P1_P2';
+  }
+
+  return 'LANDSCAPE_P1A';
+}
+
+function detectModelFromFirstPage(items: PositionedTextItem[]): AccountingPdfModelType {
+  const joined = items.map(i => i.str).join(' ').replace(/\s+/g, ' ').toUpperCase();
+  const compact = joined.replace(/\s+/g, '');
+  if (
+    compact.includes('MODELOP2/A') ||
+    compact.includes('MODELOP2') ||
+    compact.includes('REGISTRODESAIDAS') ||
+    compact.includes('REGISTRODESAÍDAS') ||
+    compact.includes('RS-MODELO')
+  ) {
+    return 'P2A_SAIDAS';
+  }
+  return 'P1A_ENTRADAS';
+}
+
+function extractHeaderFromPage(items: PositionedTextItem[], modelType: AccountingPdfModelType): Partial<AccountingPdfHeader> & { folha?: string } {
+  const headerItems = items.filter(it => it.y >= 490);
+  let razaoSocial = '';
+  let cnpj = '';
+  let ie = '';
+  let periodoTexto = '';
+  let folha = '';
+
+  for (const it of headerItems) {
+    const s = it.str.trim();
+    if (!s) continue;
+
+    // Folha (canto superior direito)
+    if (it.y >= 540 && it.x >= 740 && /^\d{4,}$/.test(s)) {
+      folha = s;
+    }
+    // Contribuinte (Razão Social)
+    if (it.y >= 515 && it.y <= 526 && it.x >= 90 && it.x <= 470 && !s.toLowerCase().includes('contribuinte')) {
+      razaoSocial = razaoSocial ? `${razaoSocial} ${s}` : s;
+    }
+    // CNPJ do contribuinte
+    if (it.y >= 515 && it.y <= 526 && it.x >= 500 && it.x <= 660 && /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(s)) {
+      cnpj = s;
+    }
+    // Inscrição Estadual
+    if (it.y >= 496 && it.y <= 510 && it.x >= 90 && it.x <= 400 && !s.toLowerCase().includes('inscri')) {
+      ie = ie ? `${ie} ${s}` : s;
+    }
+    // Período (ignora máscara XXXXXXXXX/9999)
+    if (it.y >= 496 && it.y <= 510 && it.x >= 500 && it.x <= 660 && !s.includes('XXXX')) {
+      if (/^[A-ZÇ0-9]+\s*\/\s*\d{4}$/i.test(s)) {
+        periodoTexto = s;
+      }
+    }
+  }
+
+  return {
+    modelType,
+    layoutVariant: 'LANDSCAPE_P1A',
+    ufSummaryScope: 'INTERSTATE_ONLY',
+    modelLabel: modelType === 'P2A_SAIDAS' ? 'Registro de Saídas (Modelo P2/A)' : 'Registro de Entradas (Modelo P1/A)',
+    razaoSocial: razaoSocial.trim(),
+    cnpj: cnpj.trim(),
+    cnpjNormalizado: normalizeDigits(cnpj),
+    ie: ie.trim(),
+    periodoTexto: periodoTexto.trim(),
+    mesAno: parsePeriodoToMesAno(periodoTexto),
+    folha,
+  };
+}
+
+/**
+ * Extrai cabeçalho do layout RE Modelo P1 / RS Modelo P2 (funciona em Retrato e Paisagem)
+ */
+function extractPortraitHeaderFromPage(
+  items: PositionedTextItem[],
+  modelType: AccountingPdfModelType,
+  pageWidth: number,
+  pageHeight: number
+): Partial<AccountingPdfHeader> & { folha?: string } {
+  const headerThresholdY = pageHeight - 125;
+  const headerItems = items.filter(it => it.y >= headerThresholdY);
+  const rows = groupItemsByY(headerItems, 3.0);
+
+  let razaoSocial = '';
+  let cnpj = '';
+  let ie = '';
+  let periodoTexto = '';
+  let folha = '';
+
+  for (const row of rows) {
+    const rowText = joinRowText(row.items);
+    const upper = rowText.toUpperCase();
+
+    if (/^FIRMA\.?:/i.test(upper)) {
+      const leftText = row.items
+        .filter(it => it.x < pageWidth * 0.72)
+        .map(it => it.str)
+        .join(' ')
+        .replace(/^FIRMA\.?:\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (leftText) razaoSocial = leftText;
+    }
+
+    const cnpjMatch = rowText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+    if (cnpjMatch && !cnpj) {
+      cnpj = cnpjMatch[0];
+    }
+
+    if (upper.includes('INSCRIÇÃO ESTADUAL') || upper.includes('INSCRICAO ESTADUAL')) {
+      const leftText = row.items
+        .filter(it => it.x < pageWidth * 0.35)
+        .map(it => it.str)
+        .join(' ')
+        .replace(/^INSCRI[CÇ][AÃ]O\s+ESTADUAL\.?:\s*/i, '')
+        .replace(/\s*CNPJ.*$/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (leftText) ie = leftText;
+    }
+
+    if (upper.includes('PÁGINA:') || upper.includes('PAGINA:')) {
+      const pageMatch = rowText.match(/P[AÁ]GINA:\s*(\d+)/i);
+      if (pageMatch) folha = pageMatch[1];
+    }
+
+    const periodoMatch = rowText.match(/PER[IÍ]ODO:\s*(\d{2}\/\d{2}\/\d{4}\s*(?:A|AT[EÉ]|-)\s*\d{2}\/\d{2}\/\d{4}|[A-ZÇ0-9]+\s*\/\s*\d{4})/i);
+    if (periodoMatch && !periodoTexto) {
+      periodoTexto = periodoMatch[1].replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  return {
+    modelType,
+    layoutVariant: 'PORTRAIT_P1_P2',
+    ufSummaryScope: 'ALL_UFS',
+    modelLabel:
+      modelType === 'P2A_SAIDAS'
+        ? 'Registro de Saídas (RS — Modelo P2)'
+        : 'Registro de Entradas (RE — Modelo P1)',
+    razaoSocial: razaoSocial.trim(),
+    cnpj: cnpj.trim(),
+    cnpjNormalizado: normalizeDigits(cnpj),
+    ie: ie.trim(),
+    periodoTexto: periodoTexto.trim(),
+    mesAno: parsePeriodoToMesAno(periodoTexto),
+    folha,
+  };
+}
+
+/**
+ * Extrai metadados básicos de páginas Termo de Abertura / Termo de Encerramento
+ */
+function extractTermoHeaderFromPage(
+  items: PositionedTextItem[],
+  modelType: AccountingPdfModelType
+): Partial<AccountingPdfHeader> {
+  const rows = groupItemsByY(items, 3.0);
+  const fullText = rows.map(r => joinRowText(r.items)).join(' ').replace(/\s+/g, ' ');
+
+  let razaoSocial = '';
+  let cnpj = '';
+  let ie = '';
+  let periodoTexto = '';
+
+  for (const row of rows) {
+    const rowText = joinRowText(row.items);
+    const nomeMatch = rowText.match(/^Nome:\s*(.+)$/i);
+    if (nomeMatch && !razaoSocial) {
+      razaoSocial = nomeMatch[1].trim();
+    }
+    const cnpjMatch = rowText.match(/CNPJ:\s*(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})/i) || rowText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+    if (cnpjMatch && !cnpj) {
+      cnpj = cnpjMatch[1] || cnpjMatch[0];
+    }
+    const ieMatch = rowText.match(/Insc\.?\s*Est\.?:\s*([0-9.\-]+)/i);
+    if (ieMatch && !ie) {
+      ie = ieMatch[1].trim();
+    }
+  }
+
+  const periodoMatch = fullText.match(/(\d{2}\/\d{2}\/\d{4}\s*(?:a|at[eé]|-)\s*\d{2}\/\d{2}\/\d{4})/i);
+  if (periodoMatch) {
+    periodoTexto = periodoMatch[1].replace(/\s+/g, ' ').trim();
+  }
+
+  return {
+    modelType,
+    layoutVariant: 'PORTRAIT_P1_P2',
+    ufSummaryScope: 'ALL_UFS',
+    modelLabel:
+      modelType === 'P2A_SAIDAS'
+        ? 'Registro de Saídas (RS — Modelo P2)'
+        : 'Registro de Entradas (RE — Modelo P1)',
+    razaoSocial,
+    cnpj,
+    cnpjNormalizado: normalizeDigits(cnpj),
+    ie,
+    periodoTexto,
+    mesAno: parsePeriodoToMesAno(periodoTexto),
+  };
+}
+
+/**
+ * Extrai informações estruturadas das observações do Modelo P1/A
+ */
+function parseObservacoesMetadata(obsText: string): {
+  ipiNaoCreditado: number;
+  baseSt: number;
+  icmsRetido: number;
+} {
+  let ipiNaoCreditado = 0;
+  let baseSt = 0;
+  let icmsRetido = 0;
+
+  const ipiMatch = obsText.match(/IPI\s+n[aã]o\s+creditado:\s*([\d.,]+)/i);
+  if (ipiMatch) {
+    ipiNaoCreditado = parsePtBrNumber(ipiMatch[1]);
+  }
+
+  const baseStMatch = obsText.match(/Base\s+de\s+S\.?T\.?:\s*([\d.,]+)/i);
+  if (baseStMatch) {
+    baseSt = parsePtBrNumber(baseStMatch[1]);
+  }
+
+  const retidoMatch = obsText.match(/Imposto\s+Retido:\s*([\d.,]+)/i);
+  if (retidoMatch) {
+    icmsRetido = parsePtBrNumber(retidoMatch[1]);
+  }
+
+  return { ipiNaoCreditado, baseSt, icmsRetido };
+}
+
+/**
+ * Faz o parse de uma página de lançamentos detalhados do Modelo P1/A
+ */
+function parseP1ADetailPage(
+  items: PositionedTextItem[],
+  pageNum: number,
+  folha: string
+): AccountingPdfEntry[] {
+  // Identifica linha de rodapé ("A Transportar" / "TOTAL GERAL") para cortar antes das sub-linhas de totais (Cód 1/2/3)
+  let footerY: number | null = null;
+  for (const it of items) {
+    if (it.y < 445 && it.x >= 180 && it.x <= 340 && /^(A\s*Transportar|TOTAL\s*GERAL)$/i.test(it.str.trim())) {
+      footerY = footerY === null ? it.y : Math.max(footerY, it.y);
+    }
+  }
+
+  // Corpo abaixo do cabeçalho da tabela (y < 445) e estritamente acima do rodapé (y > footerY + 4)
+  const bodyItems = items.filter(it => it.y < 445 && (footerY === null || it.y > footerY + 4));
+  const rows = groupItemsByY(bodyItems, 2.5);
+
+  // Identifica linhas âncora onde inicia cada lançamento (Data de Entrada DD/MM/YYYY em x < 62)
+  const anchorIndices: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const firstDate = rows[i].items.find(it => it.x >= 20 && it.x <= 62 && /^\d{2}\/\d{2}\/\d{4}$/.test(it.str));
+    if (firstDate) {
+      anchorIndices.push(i);
+    }
+  }
+
+  const entries: AccountingPdfEntry[] = [];
+
+  for (let a = 0; a < anchorIndices.length; a++) {
+    const startIdx = anchorIndices[a];
+    const endIdx = a + 1 < anchorIndices.length ? anchorIndices[a + 1] : rows.length;
+    const anchorRow = rows[startIdx];
+    const blockRows = rows.slice(startIdx, endIdx);
+
+    const findInRange = (rowItems: PositionedTextItem[], minX: number, maxX: number) =>
+      rowItems
+        .filter(it => it.x >= minX && it.x < maxX)
+        .map(it => it.str)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const dataEntrada = findInRange(anchorRow.items, 20, 62);
+    const especie = findInRange(anchorRow.items, 62, 87);
+    const serie = findInRange(anchorRow.items, 87, 106);
+    const numero = findInRange(anchorRow.items, 106, 143);
+    const dataDocto = findInRange(anchorRow.items, 143, 175);
+    const cnpjEmitente = findInRange(anchorRow.items, 175, 227);
+    const uf = findInRange(anchorRow.items, 227, 239);
+    const ieEmitente = findInRange(anchorRow.items, 239, 325);
+    const valorContabilStr = findInRange(anchorRow.items, 325, 376);
+    const codContabil = findInRange(anchorRow.items, 376, 408);
+    const cfop = findInRange(anchorRow.items, 408, 440);
+
+    // Nome do emitente normalmente aparece na segunda linha (logo abaixo do CNPJ) em x ∈ [175, 325]
+    let nomeEmitente = '';
+    for (let r = 1; r < blockRows.length && r <= 3; r++) {
+      const candidate = findInRange(blockRows[r].items, 175, 325);
+      if (candidate && !/^A\s*Transportar$/i.test(candidate) && !/^TOTAL\s*GERAL$/i.test(candidate) && !/^De\s*Transporte$/i.test(candidate)) {
+        nomeEmitente = nomeEmitente ? `${nomeEmitente} ${candidate}` : candidate;
+        // Normalmente nome tem 1 ou 2 linhas antes de qualquer linha de rodapé
+        if (r >= 2 || candidate.length < 30) break;
+      }
+    }
+
+    // Valores Fiscais (podem ter múltiplas sub-linhas: Cód 1, Cód 2, Cód 3, ICMS/IPI)
+    let icmsBase = 0;
+    let icmsAliq = 0;
+    let icmsCreditado = 0;
+    let valorIsentas = 0;
+    let valorOutras = 0;
+    let ipiBase = 0;
+    let ipiAliq = 0;
+    let ipiCreditado = 0;
+
+    let currentTaxType: 'ICMS' | 'IPI' = 'ICMS';
+
+    for (const row of blockRows) {
+      // Para no rodapé da página ("A Transportar" / "TOTAL GERAL")
+      const footerCheck = findInRange(row.items, 180, 330);
+      if (/A\s*Transportar|TOTAL\s*GERAL/i.test(footerCheck)) {
+        break;
+      }
+
+      const taxLabel = findInRange(row.items, 438, 462).toUpperCase();
+      if (taxLabel === 'IPI') currentTaxType = 'IPI';
+      else if (taxLabel === 'ICMS') currentTaxType = 'ICMS';
+
+      const codStr = findInRange(row.items, 460, 473);
+      const baseStr = findInRange(row.items, 473, 522);
+      const aliqStr = findInRange(row.items, 522, 552);
+      const impStr = findInRange(row.items, 552, 586);
+
+      if (baseStr || aliqStr || impStr) {
+        const baseVal = parsePtBrNumber(baseStr);
+        const aliqVal = parsePtBrNumber(aliqStr);
+        const impVal = parsePtBrNumber(impStr);
+
+        if (currentTaxType === 'IPI') {
+          if (codStr === '1' || !codStr) {
+            ipiBase += baseVal;
+            if (aliqVal > 0) ipiAliq = aliqVal;
+            ipiCreditado += impVal;
+          }
+        } else {
+          if (codStr === '1' || (!codStr && (baseVal > 0 || impVal > 0))) {
+            icmsBase += baseVal;
+            if (aliqVal > 0) icmsAliq = aliqVal;
+            icmsCreditado += impVal;
+          } else if (codStr === '2') {
+            valorIsentas += baseVal;
+          } else if (codStr === '3') {
+            valorOutras += baseVal;
+          }
+        }
+      }
+    }
+
+    // Observações (x >= 586)
+    const obsLines: string[] = [];
+    for (const row of blockRows) {
+      const footerCheck = findInRange(row.items, 180, 330);
+      if (/A\s*Transportar|TOTAL\s*GERAL/i.test(footerCheck)) {
+        break;
+      }
+      const obsPart = findInRange(row.items, 586, 1000);
+      if (obsPart) obsLines.push(obsPart);
+    }
+    const observacoes = obsLines.join(' ').replace(/\s+/g, ' ').trim();
+    const { ipiNaoCreditado, baseSt, icmsRetido } = parseObservacoesMetadata(observacoes);
+
+    const cleanCfop = normalizeDigits(cfop).slice(0, 4);
+
+    entries.push({
+      id: `p${pageNum}-r${a}-${normalizeDigits(numero)}-${cleanCfop}`,
+      folha,
+      pagina: pageNum,
+      dataEntrada,
+      especie: especie || 'NF-E',
+      serie: serie || '',
+      serieNormalizada: normalizeSerie(serie),
+      numero,
+      numeroNormalizado: normalizeDocNumber(numero),
+      dataDocto: dataDocto || dataEntrada,
+      cnpjEmitente,
+      cnpjNormalizado: normalizeDigits(cnpjEmitente),
+      uf: uf.toUpperCase(),
+      ieEmitente,
+      nomeEmitente: nomeEmitente.trim(),
+      valorContabil: Math.round(parsePtBrNumber(valorContabilStr) * 100) / 100,
+      codContabil,
+      cfop: cleanCfop,
+      icmsBase: Math.round(icmsBase * 100) / 100,
+      icmsAliq: Math.round(icmsAliq * 100) / 100,
+      icmsCreditado: Math.round(icmsCreditado * 100) / 100,
+      valorIsentas: Math.round(valorIsentas * 100) / 100,
+      valorOutras: Math.round(valorOutras * 100) / 100,
+      ipiBase: Math.round(ipiBase * 100) / 100,
+      ipiAliq: Math.round(ipiAliq * 100) / 100,
+      ipiCreditado: Math.round(ipiCreditado * 100) / 100,
+      ipiNaoCreditado: Math.round(ipiNaoCreditado * 100) / 100,
+      baseSt: Math.round(baseSt * 100) / 100,
+      icmsRetido: Math.round(icmsRetido * 100) / 100,
+      observacoes,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Faz o parse da página "RESUMO MENSAL DE OPERAÇÕES E PRESTAÇÕES POR CÓDIGO FISCAL"
+ */
+function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
+  rows: AccountingPdfCfopRow[];
+  totals?: { valorContabil: number; baseCalculo: number; impostoCreditado: number; isentas: number; outras: number };
+} {
+  const bodyItems = items.filter(it => it.y < 415);
+  const grouped = groupItemsByY(bodyItems, 3.0);
+
+  const rows: AccountingPdfCfopRow[] = [];
+  let totals: { valorContabil: number; baseCalculo: number; impostoCreditado: number; isentas: number; outras: number } | undefined;
+
+  for (let i = 0; i < grouped.length; i++) {
+    const row = grouped[i];
+    const leftText = row.items
+      .filter(it => it.x < 390)
+      .map(it => it.str)
+      .join(' ')
+      .trim();
+
+    const cfopMatch = leftText.match(/^(\d{4})\s*-\s*(.+)$/);
+    if (cfopMatch) {
+      const cfop = cfopMatch[1];
+      let descricao = cfopMatch[2].trim();
+
+      // Verifica se a descrição continuou na linha imediatamente abaixo sem números à direita
+      if (i + 1 < grouped.length) {
+        const nextRow = grouped[i + 1];
+        const nextHasRightNums = nextRow.items.some(it => it.x >= 390);
+        const nextLeft = nextRow.items.filter(it => it.x < 390).map(it => it.str).join(' ').trim();
+        if (!nextHasRightNums && nextLeft && !/^\d{4}\s*-/.test(nextLeft) && !/^SUB-?TOTAL|^TOTAL/i.test(nextLeft)) {
+          descricao = `${descricao} ${nextLeft}`.trim();
+        }
+      }
+
+      const numIn = (minX: number, maxX: number) => {
+        const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
+        return Math.round(parsePtBrNumber(str) * 100) / 100;
+      };
+
+      const firstChar = cfop.charAt(0);
+      const grupo = (['1', '2', '3', '5', '6', '7'].includes(firstChar) ? `${firstChar}000` : 'OUTRO') as AccountingPdfCfopRow['grupo'];
+
+      const valorContabil = numIn(385, 465);
+      const baseCalculo = numIn(465, 540);
+      const impostoCreditado = numIn(540, 615);
+      const isentas = numIn(615, 690);
+      const outras = numIn(690, 800);
+
+      // Ignora linhas de título de grupo (ex: "1000 - ENTRADAS...", "2000 - ENTRADAS...") sem valores
+      if (
+        cfop.endsWith('000') &&
+        valorContabil === 0 &&
+        baseCalculo === 0 &&
+        impostoCreditado === 0 &&
+        isentas === 0 &&
+        outras === 0
+      ) {
+        continue;
+      }
+
+      rows.push({
+        cfop,
+        descricao,
+        grupo,
+        valorContabil,
+        baseCalculo,
+        impostoCreditado,
+        isentas,
+        outras,
+      });
+    } else if (/^TOTAL\s+GERAL$/i.test(leftText)) {
+      const numIn = (minX: number, maxX: number) => {
+        const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
+        return Math.round(parsePtBrNumber(str) * 100) / 100;
+      };
+      totals = {
+        valorContabil: numIn(385, 465),
+        baseCalculo: numIn(465, 540),
+        impostoCreditado: numIn(540, 615),
+        isentas: numIn(615, 690),
+        outras: numIn(690, 800),
+      };
+    }
+  }
+
+  return { rows, totals };
+}
+
+/**
+ * Faz o parse da página "DEMONSTRATIVO POR ESTADO DE ORIGEM DA MERCADORIA OU DE INÍCIO DA PRESTAÇÃO DE SERVIÇO"
+ */
+function parseP1AUfSummaryPage(items: PositionedTextItem[]): {
+  rows: AccountingPdfUfRow[];
+  totals?: { valorContabil: number; baseCalculo: number; outras: number; impostoRetido: number };
+} {
+  const bodyItems = items.filter(it => it.y < 410);
+  const grouped = groupItemsByY(bodyItems, 3.0);
+
+  const rows: AccountingPdfUfRow[] = [];
+  let totals: { valorContabil: number; baseCalculo: number; outras: number; impostoRetido: number } | undefined;
+
+  for (const row of grouped) {
+    const label = row.items
+      .filter(it => it.x >= 180 && it.x < 300)
+      .map(it => it.str)
+      .join(' ')
+      .trim()
+      .toUpperCase();
+
+    const numIn = (minX: number, maxX: number) => {
+      const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
+      return Math.round(parsePtBrNumber(str) * 100) / 100;
+    };
+
+    if (VALID_UFS.has(label)) {
+      rows.push({
+        uf: label,
+        valorContabil: numIn(300, 385),
+        baseCalculo: numIn(385, 470),
+        outras: numIn(470, 555),
+        impostoRetido: numIn(555, 660),
+      });
+    } else if (/^TOTAIS$/i.test(label)) {
+      totals = {
+        valorContabil: numIn(300, 385),
+        baseCalculo: numIn(385, 470),
+        outras: numIn(470, 555),
+        impostoRetido: numIn(555, 660),
+      };
+    }
+  }
+
+  return { rows, totals };
+}
+
+/**
+ * Detecta limites verticais (y) da área útil do corpo de páginas RE Modelo P1 / RS Modelo P2 (Retrato ou Paisagem)
+ */
+function getPortraitBodyBounds(
+  items: PositionedTextItem[],
+  pageWidth: number,
+  pageHeight: number
+): { bodyTopY: number; footerY: number | null; headerItems: PositionedTextItem[] } {
+  const minHeaderY = pageHeight * 0.62;
+  const obsHeader = items.find(it => /^Observa[çc][õo]es$/i.test(it.str.trim()) && it.y > minHeaderY);
+  const operHeader = items.find(
+    it => /^Opera[çc][ãa]o$/i.test(it.str.trim()) && it.y > minHeaderY && it.y < (obsHeader?.y ?? pageHeight)
+  );
+  const lowestHeaderCandidates = items.filter(
+    it => it.y > minHeaderY && /^(Opera[çc][ãa]o|Mento|Serie|Tado|Gem|T[aá]bil)$/i.test(it.str.trim())
+  );
+  const lowestHdrY = lowestHeaderCandidates.length > 0
+    ? Math.min(...lowestHeaderCandidates.map(i => i.y))
+    : undefined;
+  const bodyTopY = operHeader
+    ? operHeader.y - 4
+    : lowestHdrY
+      ? lowestHdrY - 4
+      : obsHeader
+        ? obsHeader.y - 16
+        : pageHeight * 0.80;
+
+  const headerItems = items.filter(it => it.y >= bodyTopY && it.y <= bodyTopY + 55);
+
+  let footerY: number | null = null;
+  for (const it of items) {
+    if (
+      it.y < bodyTopY &&
+      it.x >= pageWidth * 0.20 &&
+      it.x <= pageWidth * 0.62 &&
+      /^(Total:?|Total\s+Geral\.?:?|Sub\s*Total\.?:?|A\s+Transportar:?)$/i.test(it.str.trim())
+    ) {
+      footerY = footerY === null ? it.y : Math.max(footerY, it.y);
+    }
+  }
+
+  return { bodyTopY, footerY, headerItems };
+}
+
+interface PortraitColumnBounds {
+  sx: number;
+  hasLeftDateCol: boolean;
+  hasEmitenteCol: boolean;
+  hasUfCol: boolean;
+  especieMin: number;
+  serieMin: number;
+  numeroMin: number;
+  dataDocMin: number;
+  emitenteMin: number;
+  ufMin: number;
+  ufMax: number;
+  valContabilMin: number;
+  valContabilMax: number;
+  codContabilMin: number;
+  codContabilMax: number;
+  cfopMin: number;
+  cfopMax: number;
+  codMin: number;
+  codMax: number;
+  icmsBaseMin: number;
+  icmsBaseMax: number;
+  icmsAliqMin: number;
+  icmsImpMin: number;
+  ipiCodMin: number;
+  ipiBaseMin: number;
+  ipiImpMin: number;
+  obsMin: number;
+}
+
+function getPortraitColumnBounds(headerItems: PositionedTextItem[], pageWidth: number): PortraitColumnBounds {
+  const sx = pageWidth / 595;
+  const sortedHeader = [...headerItems].sort((a, b) => a.x - b.x);
+
+  const leftDateHdr = sortedHeader.find(
+    it => it.x < 75 * sx && /^(Data(\s+de)?|Entrada|Emiss[aã]o)$/i.test(it.str.trim())
+  );
+  const especieHdr = sortedHeader.find(
+    it => /^Esp[eé](?:-?cie)?(?:\s+Sub\s*-?)?$/i.test(it.str.trim()) || /^Esp[eé]-?$/i.test(it.str.trim())
+  );
+  const serieHdr = sortedHeader.find(it => /^S[eé]rie$/i.test(it.str.trim()));
+  const numeroHdr = sortedHeader.find(it => /^N[uú]meros?$/i.test(it.str.trim()));
+  const dataDocHdr = sortedHeader.find(
+    it => it.x >= 90 * sx && it.x < 220 * sx && /^(Data\s+do|Dia|Emiss[aã]o)$/i.test(it.str.trim())
+  );
+  const emitenteHdr = sortedHeader.find(it => /^(Emitente|Destinat[aá]rio|Destinat\.?)$/i.test(it.str.trim()));
+  const ufHdr = sortedHeader.find(it => /^UF$/i.test(it.str.trim()));
+  const valorHdr = sortedHeader.find(it => it.x >= 160 * sx && it.x < 360 * sx && /^Valor$/i.test(it.str.trim()));
+  const fiscalHdr = sortedHeader.find(it => /^Fiscal$/i.test(it.str.trim()));
+  const ipiSectionHdr = sortedHeader.find(it => /^IPI\s+VALORES/i.test(it.str.trim()));
+  const aliqHdr = sortedHeader.find(it => /^Aliq\.?$/i.test(it.str.trim()));
+  const obsHdr = sortedHeader.find(it => /^Observa[çc][õo]es$/i.test(it.str.trim()));
+
+  const hasLeftDateCol = !!leftDateHdr || !especieHdr || especieHdr.x >= 45 * sx;
+  const hasEmitenteCol = !!emitenteHdr;
+
+  const especieMin = hasLeftDateCol ? (especieHdr ? Math.max(52 * sx, especieHdr.x - 4 * sx) : 60 * sx) : 20;
+  const serieMin = serieHdr ? Math.max(especieMin + 14 * sx, serieHdr.x - 4 * sx) : hasLeftDateCol ? 83 * sx : 56 * sx;
+  const numeroMin = numeroHdr ? Math.max(serieMin + 14 * sx, numeroHdr.x - 6 * sx) : hasLeftDateCol ? 104 * sx : 78 * sx;
+  const dataDocMin = dataDocHdr
+    ? Math.max(numeroMin + 20 * sx, dataDocHdr.x - 6 * sx)
+    : hasLeftDateCol
+      ? 136 * sx
+      : emitenteHdr
+        ? Math.max(numeroMin + 24 * sx, emitenteHdr.x - 42 * sx)
+        : ufHdr
+          ? Math.max(numeroMin + 24 * sx, ufHdr.x - 32 * sx)
+          : 120 * sx;
+
+  const emitenteMin = emitenteHdr ? Math.max(dataDocMin + 18 * sx, emitenteHdr.x - 16 * sx) : 170 * sx;
+  const ufMin = ufHdr ? ufHdr.x - 6 * sx : 226 * sx;
+  const ufMax = ufHdr ? ufHdr.x + 15 * sx : 245 * sx;
+
+  const cfopCenter = fiscalHdr ? fiscalHdr.x : 310 * sx;
+  const cfopMin = cfopCenter - 10 * sx;
+  const cfopMax = cfopCenter + 22 * sx;
+
+  const icmsCodHdr = sortedHeader.find(
+    it =>
+      /^C[oó]d\.?$/i.test(it.str.trim()) &&
+      it.x >= cfopMax - 5 * sx &&
+      it.x < (aliqHdr?.x ?? ipiSectionHdr?.x ?? pageWidth)
+  );
+  const codMin = cfopMax;
+  const codMax = icmsCodHdr ? icmsCodHdr.x + 16 * sx : codMin + 17 * sx;
+  const icmsBaseMin = codMax;
+  const icmsAliqMin = aliqHdr ? aliqHdr.x - 5 * sx : 386 * sx;
+  const icmsBaseMax = icmsAliqMin;
+  const icmsImpMin = icmsAliqMin + 20 * sx;
+
+  const ipiCodHdr = sortedHeader.find(
+    it =>
+      /^C[oó]d\.?$/i.test(it.str.trim()) &&
+      it.x >= (aliqHdr?.x ?? icmsImpMin) &&
+      it.x > (icmsCodHdr?.x ?? 0)
+  );
+  const ipiCodMin = ipiSectionHdr
+    ? ipiSectionHdr.x - 4 * sx
+    : ipiCodHdr
+      ? ipiCodHdr.x - 4 * sx
+      : icmsImpMin + 31 * sx;
+  const ipiBaseMin = ipiCodMin + 16 * sx;
+  const ipiImpMin = ipiBaseMin + 44 * sx;
+  const obsMin = obsHdr ? Math.min(obsHdr.x - 10 * sx, ipiImpMin + 33 * sx) : ipiImpMin + 33 * sx;
+
+  const valContabilMax = cfopMin - 18 * sx;
+  const codContabilMin = valContabilMax;
+  const codContabilMax = cfopMin;
+  const valContabilMin = ufHdr
+    ? ufMax
+    : valorHdr
+      ? Math.max(hasEmitenteCol ? emitenteMin + 48 * sx : dataDocMin + 24 * sx, valorHdr.x - 24 * sx)
+      : ufMax;
+
+  return {
+    sx,
+    hasLeftDateCol,
+    hasEmitenteCol,
+    hasUfCol: !!ufHdr,
+    especieMin,
+    serieMin,
+    numeroMin,
+    dataDocMin,
+    emitenteMin,
+    ufMin,
+    ufMax,
+    valContabilMin,
+    valContabilMax,
+    codContabilMin,
+    codContabilMax,
+    cfopMin,
+    cfopMax,
+    codMin,
+    codMax,
+    icmsBaseMin,
+    icmsBaseMax,
+    icmsAliqMin,
+    icmsImpMin,
+    ipiCodMin,
+    ipiBaseMin,
+    ipiImpMin,
+    obsMin,
+  };
+}
+
+/**
+ * Faz o parse de lançamentos detalhados do layout RE P1 / RS P2 (Retrato ou Paisagem)
+ */
+function parsePortraitP1P2DetailPage(
+  items: PositionedTextItem[],
+  pageNum: number,
+  folha: string,
+  mesAno: string,
+  pageWidth: number,
+  pageHeight: number,
+  previousEntry?: AccountingPdfEntry
+): AccountingPdfEntry[] {
+  const { bodyTopY, footerY, headerItems } = getPortraitBodyBounds(items, pageWidth, pageHeight);
+  const cols = getPortraitColumnBounds(headerItems, pageWidth);
+  const {
+    hasLeftDateCol,
+    hasEmitenteCol,
+    hasUfCol,
+    especieMin,
+    serieMin,
+    numeroMin,
+    dataDocMin,
+    emitenteMin,
+    ufMin,
+    ufMax,
+    valContabilMin,
+    valContabilMax,
+    codContabilMin,
+    codContabilMax,
+    cfopMin,
+    cfopMax,
+    codMin,
+    codMax,
+    icmsBaseMin,
+    icmsBaseMax,
+    icmsAliqMin,
+    icmsImpMin,
+    ipiCodMin,
+    ipiBaseMin,
+    ipiImpMin,
+    obsMin,
+  } = cols;
+
+  const bodyItems = items.filter(
+    it => it.y < bodyTopY && (footerY === null || it.y > footerY + 4)
+  );
+  const yTol = pageHeight < pageWidth ? 3.8 : 2.5;
+  const rows = groupItemsByY(bodyItems, yTol);
+
+  const isAnchorDate = (s: string) => /^\d{2}\/\d{2}\/\d{4}$/.test(s);
+  const isAnchorDay = (s: string) => /^\d{2}$/.test(s) && parseInt(s, 10) >= 1 && parseInt(s, 10) <= 31 && !!mesAno;
+
+  const anchorIndices: number[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    if (hasLeftDateCol) {
+      const leftItems = rows[i].items.filter(it => it.x >= 20 && it.x < especieMin);
+      const leftStr = leftItems.map(it => it.str).join('').trim();
+      if (isAnchorDate(leftStr)) {
+        anchorIndices.push(i);
+      } else if (isAnchorDay(leftStr)) {
+        const hasCfop = rows[i].items.some(it => it.x >= cfopMin && it.x < cfopMax && /^\d{4}$/.test(it.str.trim()));
+        if (hasCfop) anchorIndices.push(i);
+      }
+    } else {
+      const espStr = rows[i].items.filter(it => it.x >= 20 && it.x < serieMin).map(it => it.str).join('').trim();
+      const numStr = rows[i].items.filter(it => it.x >= numeroMin && it.x < dataDocMin).map(it => it.str).join('').trim();
+      const hasCfop = rows[i].items.some(it => it.x >= cfopMin && it.x < cfopMax && /^\d{4}$/.test(it.str.trim()));
+      const hasVc = rows[i].items.some(it => it.x >= valContabilMin && it.x < valContabilMax && /[\d.,]+/.test(it.str.trim()));
+      if ((espStr || /\d+/.test(numStr)) && (hasCfop || hasVc)) {
+        anchorIndices.push(i);
+      }
+    }
+  }
+
+  const findInRange = (rowItems: PositionedTextItem[], minX: number, maxX: number) =>
+    rowItems
+      .filter(it => it.x >= minX && it.x < maxX)
+      .map(it => it.str)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  // Trata linhas órfãs no topo da página que continuam o último lançamento da página anterior (ex.: sublinha Cód 3)
+  const leadingEnd = anchorIndices.length > 0 ? anchorIndices[0] : rows.length;
+  if (previousEntry && leadingEnd > 0) {
+    for (let r = 0; r < leadingEnd; r++) {
+      const row = rows[r];
+      const rowCfopRaw = normalizeDigits(findInRange(row.items, cfopMin, cfopMax)).slice(0, 4);
+      if (rowCfopRaw && rowCfopRaw !== previousEntry.cfop) continue;
+      const icmsCod = findInRange(row.items, codMin, codMax);
+      const icmsBaseStr = findInRange(row.items, icmsBaseMin, icmsBaseMax);
+      const icmsAliqStr = findInRange(row.items, icmsAliqMin, icmsImpMin);
+      const icmsImpStr = findInRange(row.items, icmsImpMin, ipiCodMin);
+      if (icmsBaseStr || icmsAliqStr || icmsImpStr) {
+        const bVal = parsePtBrNumber(icmsBaseStr);
+        const aVal = parsePtBrNumber(icmsAliqStr);
+        const iVal = parsePtBrNumber(icmsImpStr);
+        if (icmsCod === '1' || (!icmsCod && (aVal > 0 || iVal > 0))) {
+          previousEntry.icmsBase = Math.round((previousEntry.icmsBase + bVal) * 100) / 100;
+          if (aVal > 0) previousEntry.icmsAliq = aVal;
+          previousEntry.icmsCreditado = Math.round((previousEntry.icmsCreditado + iVal) * 100) / 100;
+        } else if (icmsCod === '2') {
+          previousEntry.valorIsentas = Math.round((previousEntry.valorIsentas + bVal) * 100) / 100;
+        } else if (icmsCod === '3' || (!icmsCod && bVal > 0)) {
+          previousEntry.valorOutras = Math.round((previousEntry.valorOutras + bVal) * 100) / 100;
+        }
+      }
+    }
+  }
+
+  const entries: AccountingPdfEntry[] = [];
+
+  for (let a = 0; a < anchorIndices.length; a++) {
+    const startIdx = anchorIndices[a];
+    const endIdx = a + 1 < anchorIndices.length ? anchorIndices[a + 1] : rows.length;
+    const anchorRow = rows[startIdx];
+    const blockRows = rows.slice(startIdx, endIdx);
+
+    const rawLeftDate = hasLeftDateCol ? findInRange(anchorRow.items, 20, especieMin) : '';
+    const especie = findInRange(anchorRow.items, especieMin, serieMin) || 'NFE';
+    const serie = findInRange(anchorRow.items, serieMin, numeroMin);
+    let numeroRaw = findInRange(anchorRow.items, numeroMin, dataDocMin);
+    const dataDocEnd = hasEmitenteCol ? emitenteMin : hasUfCol ? ufMin : valContabilMin;
+    const rawDataDoc = findInRange(anchorRow.items, dataDocMin, dataDocEnd);
+    const dataDocto = isAnchorDate(rawDataDoc)
+      ? rawDataDoc
+      : isAnchorDay(rawDataDoc)
+        ? `${rawDataDoc}/${mesAno}`
+        : isAnchorDate(rawLeftDate)
+          ? rawLeftDate
+          : isAnchorDay(rawLeftDate)
+            ? `${rawLeftDate}/${mesAno}`
+            : '';
+    const dataEntrada = isAnchorDate(rawLeftDate)
+      ? rawLeftDate
+      : isAnchorDay(rawLeftDate)
+        ? `${rawLeftDate}/${mesAno}`
+        : dataDocto;
+
+    const cnpjRaw = hasEmitenteCol ? findInRange(anchorRow.items, emitenteMin, hasUfCol ? ufMin : valContabilMin) : '';
+    const cnpjEmitente = /(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{3}\.\d{3}\.\d{3}-\d{2})/.test(cnpjRaw)
+      ? cnpjRaw
+      : '';
+    const uf = hasUfCol || !hasLeftDateCol ? findInRange(anchorRow.items, ufMin, ufMax).toUpperCase() : '';
+    const valorContabilAnchor = Math.round(parsePtBrNumber(findInRange(anchorRow.items, valContabilMin, valContabilMax)) * 100) / 100;
+    const codContabil = findInRange(anchorRow.items, codContabilMin, codContabilMax);
+
+    const rangeMatch = numeroRaw.match(/^(\d+)\s*[-/]\s*(\d+)$/);
+    if (rangeMatch && parseInt(rangeMatch[1], 10) === parseInt(rangeMatch[2], 10)) {
+      numeroRaw = rangeMatch[1];
+    }
+
+    interface BucketAcc {
+      cfop: string;
+      icmsBase: number;
+      icmsAliq: number;
+      icmsCreditado: number;
+      valorIsentas: number;
+      valorOutras: number;
+      ipiBase: number;
+      ipiAliq: number;
+      ipiCreditado: number;
+      obsLines: string[];
+    }
+
+    const byCfop = new Map<string, BucketAcc>();
+    let lastCfop = normalizeDigits(findInRange(anchorRow.items, cfopMin, cfopMax)).slice(0, 4);
+
+    for (const row of blockRows) {
+      const rowCfopRaw = normalizeDigits(findInRange(row.items, cfopMin, cfopMax)).slice(0, 4);
+      const activeCfop = rowCfopRaw.length === 4 ? rowCfopRaw : lastCfop;
+      if (rowCfopRaw.length === 4) lastCfop = rowCfopRaw;
+      if (!activeCfop) continue;
+
+      let acc = byCfop.get(activeCfop);
+      if (!acc) {
+        acc = {
+          cfop: activeCfop,
+          icmsBase: 0,
+          icmsAliq: 0,
+          icmsCreditado: 0,
+          valorIsentas: 0,
+          valorOutras: 0,
+          ipiBase: 0,
+          ipiAliq: 0,
+          ipiCreditado: 0,
+          obsLines: [],
+        };
+        byCfop.set(activeCfop, acc);
+      }
+
+      const icmsCod = findInRange(row.items, codMin, codMax);
+      const icmsBaseStr = findInRange(row.items, icmsBaseMin, icmsBaseMax);
+      const icmsAliqStr = findInRange(row.items, icmsAliqMin, icmsImpMin);
+      const icmsImpStr = findInRange(row.items, icmsImpMin, ipiCodMin);
+
+      if (icmsBaseStr || icmsAliqStr || icmsImpStr) {
+        const bVal = parsePtBrNumber(icmsBaseStr);
+        const aVal = parsePtBrNumber(icmsAliqStr);
+        const iVal = parsePtBrNumber(icmsImpStr);
+
+        if (icmsCod === '1' || (!icmsCod && (aVal > 0 || iVal > 0))) {
+          acc.icmsBase += bVal;
+          if (aVal > 0) acc.icmsAliq = aVal;
+          acc.icmsCreditado += iVal;
+        } else if (icmsCod === '2') {
+          acc.valorIsentas += bVal;
+        } else if (icmsCod === '3' || (!icmsCod && bVal > 0)) {
+          acc.valorOutras += bVal;
+        }
+      }
+
+      const ipiCod = findInRange(row.items, ipiCodMin, ipiBaseMin);
+      const ipiBaseStr = findInRange(row.items, ipiBaseMin, ipiImpMin);
+      const ipiImpStr = findInRange(row.items, ipiImpMin, obsMin);
+      if (ipiBaseStr || ipiImpStr) {
+        const ib = parsePtBrNumber(ipiBaseStr);
+        const ii = parsePtBrNumber(ipiImpStr);
+        if (ipiCod === '1' || !ipiCod) {
+          acc.ipiBase += ib;
+          acc.ipiCreditado += ii;
+        }
+      }
+
+      const obsPart = findInRange(row.items, obsMin, pageWidth + 100);
+      if (obsPart) acc.obsLines.push(obsPart);
+    }
+
+    const cfopBuckets = Array.from(byCfop.values());
+    if (cfopBuckets.length === 0) continue;
+
+    const totalBucketMass = cfopBuckets.reduce(
+      (sum, b) => sum + b.icmsBase + b.valorIsentas + b.valorOutras,
+      0
+    );
+    let allocatedVc = 0;
+
+    cfopBuckets.forEach((b, idx) => {
+      const bucketMass = Math.round((b.icmsBase + b.valorIsentas + b.valorOutras) * 100) / 100;
+      let vc = 0;
+      if (cfopBuckets.length === 1) {
+        vc = valorContabilAnchor > 0 ? valorContabilAnchor : bucketMass;
+      } else if (idx === cfopBuckets.length - 1) {
+        vc = Math.round((valorContabilAnchor - allocatedVc) * 100) / 100;
+      } else if (totalBucketMass > 0) {
+        vc = Math.round((valorContabilAnchor * (bucketMass / totalBucketMass)) * 100) / 100;
+      }
+      if (vc < 0) vc = bucketMass;
+      allocatedVc = Math.round((allocatedVc + vc) * 100) / 100;
+
+      const observacoes = b.obsLines.join(' ').replace(/\s+/g, ' ').trim();
+      const { ipiNaoCreditado, baseSt, icmsRetido } = parseObservacoesMetadata(observacoes);
+
+      entries.push({
+        id: `p${pageNum}-r${a}-b${idx}-${normalizeDigits(numeroRaw)}-${b.cfop}`,
+        folha,
+        pagina: pageNum,
+        dataEntrada,
+        especie,
+        serie,
+        serieNormalizada: normalizeSerie(serie),
+        numero: numeroRaw,
+        numeroNormalizado: normalizeDocNumber(numeroRaw),
+        dataDocto,
+        cnpjEmitente,
+        cnpjNormalizado: normalizeDigits(cnpjEmitente),
+        uf: VALID_UFS.has(uf) ? uf : '',
+        ieEmitente: '',
+        nomeEmitente: '',
+        valorContabil: Math.round(vc * 100) / 100,
+        codContabil,
+        cfop: b.cfop,
+        icmsBase: Math.round(b.icmsBase * 100) / 100,
+        icmsAliq: Math.round(b.icmsAliq * 100) / 100,
+        icmsCreditado: Math.round(b.icmsCreditado * 100) / 100,
+        valorIsentas: Math.round(b.valorIsentas * 100) / 100,
+        valorOutras: Math.round(b.valorOutras * 100) / 100,
+        ipiBase: Math.round(b.ipiBase * 100) / 100,
+        ipiAliq: Math.round(b.ipiAliq * 100) / 100,
+        ipiCreditado: Math.round(b.ipiCreditado * 100) / 100,
+        ipiNaoCreditado: Math.round(ipiNaoCreditado * 100) / 100,
+        baseSt: Math.round(baseSt * 100) / 100,
+        icmsRetido: Math.round(icmsRetido * 100) / 100,
+        observacoes,
+      });
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * Faz o parse da página "RESUMO DA ESCRITURAÇÃO DO ICMS POR CODIGO FISCAL" (Retrato ou Paisagem P1/P2)
+ */
+function parsePortraitP1P2CfopSummaryPage(
+  items: PositionedTextItem[],
+  pageWidth: number,
+  pageHeight: number
+): {
+  rows: AccountingPdfCfopRow[];
+  totals?: { valorContabil: number; baseCalculo: number; impostoCreditado: number; isentas: number; outras: number };
+} {
+  const { bodyTopY, headerItems } = getPortraitBodyBounds(items, pageWidth, pageHeight);
+  const cols = getPortraitColumnBounds(headerItems, pageWidth);
+  const { sx, valContabilMin, codMin, codMax, icmsImpMin, ipiCodMin } = cols;
+
+  const bodyItems = items.filter(it => it.y < bodyTopY - 10);
+  const grouped = groupItemsByY(bodyItems, 2.5);
+
+  const rowMap = new Map<string, AccountingPdfCfopRow>();
+  let totals: { valorContabil: number; baseCalculo: number; impostoCreditado: number; isentas: number; outras: number } | undefined;
+  let currentRow: AccountingPdfCfopRow | null = null;
+  let inTotalGeral = false;
+
+  const labelMaxX = valContabilMin - 2 * sx;
+  const vcMinX = valContabilMin - 4 * sx;
+  const vcMaxX = codMin - 5 * sx;
+  const codMinX = codMin - 5 * sx;
+  const codMaxX = codMax;
+  const baseMinX = codMax;
+  const baseMaxX = icmsImpMin;
+  const impMinX = icmsImpMin;
+  const impMaxX = ipiCodMin;
+
+  const findInRange = (rowItems: PositionedTextItem[], minX: number, maxX: number) =>
+    rowItems
+      .filter(it => it.x >= minX && it.x < maxX)
+      .map(it => it.str)
+      .join('')
+      .trim();
+
+  for (let i = 0; i < grouped.length; i++) {
+    const row = grouped[i];
+    const leftText = row.items
+      .filter(it => it.x < labelMaxX)
+      .map(it => it.str)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const vcVal = Math.round(parsePtBrNumber(findInRange(row.items, vcMinX, vcMaxX)) * 100) / 100;
+    const codStr = findInRange(row.items, codMinX, codMaxX);
+    const baseOrVal = Math.round(parsePtBrNumber(findInRange(row.items, baseMinX, baseMaxX)) * 100) / 100;
+    const impVal = Math.round(parsePtBrNumber(findInRange(row.items, impMinX, impMaxX)) * 100) / 100;
+
+    if (/^Total\s+Geral/i.test(leftText)) {
+      inTotalGeral = true;
+      currentRow = null;
+      totals = {
+        valorContabil: vcVal,
+        baseCalculo: codStr === '1' ? baseOrVal : 0,
+        impostoCreditado: codStr === '1' ? impVal : 0,
+        isentas: codStr === '2' ? baseOrVal : 0,
+        outras: codStr === '3' ? baseOrVal : 0,
+      };
+      continue;
+    }
+
+    if (/^Sub\s*Total/i.test(leftText)) {
+      inTotalGeral = false;
+      currentRow = null;
+      continue;
+    }
+
+    const cfopMatch = leftText.match(/^(\d{4})\s*-\s*(.+)$/);
+    if (cfopMatch) {
+      inTotalGeral = false;
+      const cfop = cfopMatch[1];
+      const descricao = cfopMatch[2].trim();
+
+      if (cfop.endsWith('000') && vcVal === 0 && baseOrVal === 0 && impVal === 0) {
+        currentRow = null;
+        continue;
+      }
+
+      const firstChar = cfop.charAt(0);
+      const grupo = (['1', '2', '3', '5', '6', '7'].includes(firstChar) ? `${firstChar}000` : 'OUTRO') as AccountingPdfCfopRow['grupo'];
+
+      const existing = rowMap.get(cfop);
+      if (existing) {
+        existing.valorContabil = Math.round((existing.valorContabil + vcVal) * 100) / 100;
+        if (codStr === '1') {
+          existing.baseCalculo = Math.round((existing.baseCalculo + baseOrVal) * 100) / 100;
+          existing.impostoCreditado = Math.round((existing.impostoCreditado + impVal) * 100) / 100;
+        } else if (codStr === '2') {
+          existing.isentas = Math.round((existing.isentas + baseOrVal) * 100) / 100;
+        } else if (codStr === '3') {
+          existing.outras = Math.round((existing.outras + baseOrVal) * 100) / 100;
+        }
+        currentRow = existing;
+      } else {
+        const cfopRow: AccountingPdfCfopRow = {
+          cfop,
+          descricao,
+          grupo,
+          valorContabil: vcVal,
+          baseCalculo: codStr === '1' ? baseOrVal : 0,
+          impostoCreditado: codStr === '1' ? impVal : 0,
+          isentas: codStr === '2' ? baseOrVal : 0,
+          outras: codStr === '3' ? baseOrVal : 0,
+        };
+        rowMap.set(cfop, cfopRow);
+        currentRow = cfopRow;
+      }
+    } else if (!leftText && (codStr === '1' || codStr === '2' || codStr === '3')) {
+      if (inTotalGeral && totals) {
+        if (codStr === '1') {
+          totals.baseCalculo = Math.round((totals.baseCalculo + baseOrVal) * 100) / 100;
+          totals.impostoCreditado = Math.round((totals.impostoCreditado + impVal) * 100) / 100;
+        } else if (codStr === '2') {
+          totals.isentas = Math.round((totals.isentas + baseOrVal) * 100) / 100;
+        } else if (codStr === '3') {
+          totals.outras = Math.round((totals.outras + baseOrVal) * 100) / 100;
+        }
+      } else if (currentRow) {
+        if (codStr === '1') {
+          currentRow.baseCalculo = Math.round((currentRow.baseCalculo + baseOrVal) * 100) / 100;
+          currentRow.impostoCreditado = Math.round((currentRow.impostoCreditado + impVal) * 100) / 100;
+        } else if (codStr === '2') {
+          currentRow.isentas = Math.round((currentRow.isentas + baseOrVal) * 100) / 100;
+        } else if (codStr === '3') {
+          currentRow.outras = Math.round((currentRow.outras + baseOrVal) * 100) / 100;
+        }
+      }
+    }
+  }
+
+  return { rows: Array.from(rowMap.values()), totals };
+}
+
+/**
+ * Faz o parse da página "RESUMO DE OPERAÇÕES E PRESTAÇÕES ESCRITURADAS" (UF Summary no layout P1/P2 Retrato ou Paisagem)
+ */
+function parsePortraitP1P2UfSummaryPage(
+  items: PositionedTextItem[],
+  pageWidth: number,
+  pageHeight: number
+): {
+  rows: AccountingPdfUfRow[];
+  totals?: { valorContabil: number; baseCalculo: number; outras: number; impostoRetido: number };
+} {
+  const { bodyTopY, headerItems } = getPortraitBodyBounds(items, pageWidth, pageHeight);
+  const cols = getPortraitColumnBounds(headerItems, pageWidth);
+  const { sx, valContabilMin, codMin, codMax, icmsImpMin } = cols;
+
+  const bodyItems = items.filter(it => it.y < bodyTopY - 10);
+  const grouped = groupItemsByY(bodyItems, 2.5);
+
+  const rowMap = new Map<string, AccountingPdfUfRow>();
+  let totals: { valorContabil: number; baseCalculo: number; outras: number; impostoRetido: number } | undefined;
+  let currentUf: AccountingPdfUfRow | null = null;
+  let inTotalGeral = false;
+
+  const labelMinX = 140 * sx;
+  const labelMaxX = valContabilMin - 2 * sx;
+  const vcMinX = valContabilMin - 4 * sx;
+  const vcMaxX = codMin - 5 * sx;
+  const codMinX = codMin - 5 * sx;
+  const codMaxX = codMax;
+  const baseMinX = codMax;
+  const baseMaxX = icmsImpMin;
+
+  const findInRange = (rowItems: PositionedTextItem[], minX: number, maxX: number) =>
+    rowItems
+      .filter(it => it.x >= minX && it.x < maxX)
+      .map(it => it.str)
+      .join('')
+      .trim();
+
+  for (const row of grouped) {
+    const labelLeft = row.items
+      .filter(it => it.x >= labelMinX && it.x < labelMaxX)
+      .map(it => it.str)
+      .join(' ')
+      .trim()
+      .toUpperCase();
+
+    const vcVal = Math.round(parsePtBrNumber(findInRange(row.items, vcMinX, vcMaxX)) * 100) / 100;
+    const codStr = findInRange(row.items, codMinX, codMaxX);
+    const baseOrVal = Math.round(parsePtBrNumber(findInRange(row.items, baseMinX, baseMaxX)) * 100) / 100;
+
+    if (/^TOTAL\s+GERAL/i.test(labelLeft)) {
+      inTotalGeral = true;
+      currentUf = null;
+      totals = {
+        valorContabil: vcVal,
+        baseCalculo: codStr === '1' ? baseOrVal : 0,
+        outras: codStr === '3' ? baseOrVal : 0,
+        impostoRetido: 0,
+      };
+      continue;
+    }
+
+    if (VALID_UFS.has(labelLeft)) {
+      inTotalGeral = false;
+      const existing = rowMap.get(labelLeft);
+      if (existing) {
+        existing.valorContabil = Math.round((existing.valorContabil + vcVal) * 100) / 100;
+        if (codStr === '1') {
+          existing.baseCalculo = Math.round((existing.baseCalculo + baseOrVal) * 100) / 100;
+        } else if (codStr === '3') {
+          existing.outras = Math.round((existing.outras + baseOrVal) * 100) / 100;
+        }
+        currentUf = existing;
+      } else {
+        const ufRow: AccountingPdfUfRow = {
+          uf: labelLeft,
+          valorContabil: vcVal,
+          baseCalculo: codStr === '1' ? baseOrVal : 0,
+          outras: codStr === '3' ? baseOrVal : 0,
+          impostoRetido: 0,
+        };
+        rowMap.set(labelLeft, ufRow);
+        currentUf = ufRow;
+      }
+    } else if (!labelLeft && (codStr === '1' || codStr === '2' || codStr === '3')) {
+      if (inTotalGeral && totals) {
+        if (codStr === '1') totals.baseCalculo = Math.round((totals.baseCalculo + baseOrVal) * 100) / 100;
+        else if (codStr === '3') totals.outras = Math.round((totals.outras + baseOrVal) * 100) / 100;
+      } else if (currentUf) {
+        if (codStr === '1') currentUf.baseCalculo = Math.round((currentUf.baseCalculo + baseOrVal) * 100) / 100;
+        else if (codStr === '3') currentUf.outras = Math.round((currentUf.outras + baseOrVal) * 100) / 100;
+      }
+    }
+  }
+
+  return { rows: Array.from(rowMap.values()), totals };
+}
+
+function mergeSummaryRowsCfop(existing: AccountingPdfCfopRow[], incoming: AccountingPdfCfopRow[]): AccountingPdfCfopRow[] {
+  const map = new Map<string, AccountingPdfCfopRow>();
+  for (const r of [...existing, ...incoming]) {
+    const prev = map.get(r.cfop);
+    if (prev) {
+      prev.valorContabil = Math.round((prev.valorContabil + r.valorContabil) * 100) / 100;
+      prev.baseCalculo = Math.round((prev.baseCalculo + r.baseCalculo) * 100) / 100;
+      prev.impostoCreditado = Math.round((prev.impostoCreditado + r.impostoCreditado) * 100) / 100;
+      prev.isentas = Math.round((prev.isentas + r.isentas) * 100) / 100;
+      prev.outras = Math.round((prev.outras + r.outras) * 100) / 100;
+    } else {
+      map.set(r.cfop, { ...r });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function mergeSummaryRowsUf(existing: AccountingPdfUfRow[], incoming: AccountingPdfUfRow[]): AccountingPdfUfRow[] {
+  const map = new Map<string, AccountingPdfUfRow>();
+  for (const r of [...existing, ...incoming]) {
+    const prev = map.get(r.uf);
+    if (prev) {
+      prev.valorContabil = Math.round((prev.valorContabil + r.valorContabil) * 100) / 100;
+      prev.baseCalculo = Math.round((prev.baseCalculo + r.baseCalculo) * 100) / 100;
+      prev.outras = Math.round((prev.outras + r.outras) * 100) / 100;
+      prev.impostoRetido = Math.round((prev.impostoRetido + r.impostoRetido) * 100) / 100;
+    } else {
+      map.set(r.uf, { ...r });
+    }
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * Faz o parse completo de um arquivo PDF de relatório contábil (Modelo P1/P1A Entradas e P2/P2A Saídas)
+ */
+export async function parseAccountingPdf(
+  buffer: ArrayBuffer,
+  fileName: string,
+  onProgress?: (currentPage: number, totalPages: number) => void
+): Promise<AccountingPdfReport> {
+  const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
+  const pdfDoc = await loadingTask.promise;
+  const totalPages = pdfDoc.numPages;
+
+  let header: AccountingPdfHeader = {
+    modelType: 'P1A_ENTRADAS',
+    layoutVariant: 'LANDSCAPE_P1A',
+    ufSummaryScope: 'INTERSTATE_ONLY',
+    modelLabel: 'Registro de Entradas (Modelo P1/A)',
+    razaoSocial: '',
+    cnpj: '',
+    cnpjNormalizado: '',
+    ie: '',
+    periodoTexto: '',
+    mesAno: '',
+    totalPaginas: totalPages,
+    totalFolhas: totalPages,
+  };
+
+  const entries: AccountingPdfEntry[] = [];
+  let cfopSummary: AccountingPdfCfopRow[] = [];
+  let explicitCfopTotals: AccountingPdfReport['cfopTotals'] | undefined;
+  let ufSummary: AccountingPdfUfRow[] = [];
+  let explicitUfTotals: AccountingPdfReport['ufTotals'] | undefined;
+  const warnings: string[] = [];
+
+  for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+    onProgress?.(pageNum, totalPages);
+
+    const page = await pdfDoc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1 });
+    const textContent = await page.getTextContent();
+
+    const items: PositionedTextItem[] = [];
+    for (const rawItem of textContent.items as any[]) {
+      if (rawItem && typeof rawItem.str === 'string' && rawItem.str.trim() !== '') {
+        items.push({
+          x: rawItem.transform[4],
+          y: rawItem.transform[5],
+          str: rawItem.str.trim(),
+        });
+      }
+    }
+
+    const fullPageText = joinRowText(items).toUpperCase();
+    const normalizedPageText = fullPageText.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const isTermoPage =
+      normalizedPageText.includes('TERMO DE ABERTURA') ||
+      normalizedPageText.includes('TERMO DE ENCERRAMENTO');
+
+    if (pageNum === 1) {
+      const detectedVariant = detectLayoutVariant(items, viewport.width, viewport.height);
+      const detectedModel = detectModelFromFirstPage(items);
+      const firstHeader = isTermoPage
+        ? extractTermoHeaderFromPage(items, detectedModel)
+        : detectedVariant === 'PORTRAIT_P1_P2'
+          ? extractPortraitHeaderFromPage(items, detectedModel, viewport.width, viewport.height)
+          : extractHeaderFromPage(items, detectedModel);
+
+      header = {
+        ...header,
+        ...firstHeader,
+        layoutVariant: detectedVariant,
+        totalPaginas: totalPages,
+      };
+
+      if (detectedModel === 'P2A_SAIDAS' && detectedVariant === 'LANDSCAPE_P1A') {
+        warnings.push('Detectado layout Registro de Saídas (Modelo P2/A): a extração detalhada está calibrada para Entradas P1/A e pode exigir revisão.');
+      }
+    }
+
+    if (isTermoPage) {
+      continue;
+    }
+
+    if (header.layoutVariant === 'PORTRAIT_P1_P2') {
+      const pageHeaderInfo = extractPortraitHeaderFromPage(items, header.modelType, viewport.width, viewport.height);
+      if (!header.razaoSocial && pageHeaderInfo.razaoSocial) header.razaoSocial = pageHeaderInfo.razaoSocial;
+      if (!header.cnpj && pageHeaderInfo.cnpj) {
+        header.cnpj = pageHeaderInfo.cnpj;
+        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeDigits(pageHeaderInfo.cnpj);
+      }
+      if (!header.ie && pageHeaderInfo.ie) header.ie = pageHeaderInfo.ie;
+      if (!header.periodoTexto && pageHeaderInfo.periodoTexto) header.periodoTexto = pageHeaderInfo.periodoTexto;
+      if (!header.mesAno && pageHeaderInfo.mesAno) header.mesAno = pageHeaderInfo.mesAno;
+
+      const folha = pageHeaderInfo.folha || String(pageNum);
+
+      if (normalizedPageText.includes('RESUMO DA ESCRITURACAO DO ICMS POR CODIGO FISCAL') || normalizedPageText.includes('RESUMO POR CODIGO FISCAL')) {
+        const parsedSummary = parsePortraitP1P2CfopSummaryPage(items, viewport.width, viewport.height);
+        cfopSummary = mergeSummaryRowsCfop(cfopSummary, parsedSummary.rows);
+        if (parsedSummary.totals) explicitCfopTotals = parsedSummary.totals;
+      } else if (normalizedPageText.includes('RESUMO DE OPERACOES E PRESTACOES ESCRITURADAS')) {
+        const parsedUf = parsePortraitP1P2UfSummaryPage(items, viewport.width, viewport.height);
+        ufSummary = mergeSummaryRowsUf(ufSummary, parsedUf.rows);
+        if (parsedUf.totals) explicitUfTotals = parsedUf.totals;
+      } else if (normalizedPageText.includes('RESUMO POR SITUACAO TRIBUTARIA')) {
+        // Quadro auxiliar de CST — não gera lançamentos individuais
+        continue;
+      } else {
+        const previousEntry = entries.length > 0 ? entries[entries.length - 1] : undefined;
+        const pageEntries = parsePortraitP1P2DetailPage(
+          items,
+          pageNum,
+          folha,
+          header.mesAno,
+          viewport.width,
+          viewport.height,
+          previousEntry
+        );
+        entries.push(...pageEntries);
+      }
+    } else {
+      const pageHeaderInfo = extractHeaderFromPage(items, header.modelType);
+      const folha = pageHeaderInfo.folha || String(pageNum).padStart(6, '0');
+
+      if (normalizedPageText.includes('RESUMO MENSAL DE OPERACOES E PRESTACOES')) {
+        const parsedSummary = parseP1ACfopSummaryPage(items);
+        cfopSummary = mergeSummaryRowsCfop(cfopSummary, parsedSummary.rows);
+        if (parsedSummary.totals) explicitCfopTotals = parsedSummary.totals;
+      } else if (normalizedPageText.includes('DEMONSTRATIVO POR ESTADO DE ORIGEM')) {
+        const parsedUf = parseP1AUfSummaryPage(items);
+        ufSummary = mergeSummaryRowsUf(ufSummary, parsedUf.rows);
+        if (parsedUf.totals) explicitUfTotals = parsedUf.totals;
+      } else {
+        const pageEntries = parseP1ADetailPage(items, pageNum, folha);
+        entries.push(...pageEntries);
+      }
+    }
+  }
+
+  // Fallback se o PDF não tiver página de Resumo por CFOP (calcula a partir das notas extraídas)
+  if (cfopSummary.length === 0 && entries.length > 0) {
+    const map = new Map<string, AccountingPdfCfopRow>();
+    for (const e of entries) {
+      if (!e.cfop) continue;
+      const prev = map.get(e.cfop) || {
+        cfop: e.cfop,
+        descricao: 'Consolidado dos documentos',
+        grupo: (['1', '2', '3', '5', '6', '7'].includes(e.cfop[0]) ? `${e.cfop[0]}000` : 'OUTRO') as AccountingPdfCfopRow['grupo'],
+        valorContabil: 0,
+        baseCalculo: 0,
+        impostoCreditado: 0,
+        isentas: 0,
+        outras: 0,
+      };
+      prev.valorContabil = Math.round((prev.valorContabil + e.valorContabil) * 100) / 100;
+      prev.baseCalculo = Math.round((prev.baseCalculo + e.icmsBase) * 100) / 100;
+      prev.impostoCreditado = Math.round((prev.impostoCreditado + e.icmsCreditado) * 100) / 100;
+      prev.isentas = Math.round((prev.isentas + e.valorIsentas) * 100) / 100;
+      prev.outras = Math.round((prev.outras + e.valorOutras) * 100) / 100;
+      map.set(e.cfop, prev);
+    }
+    cfopSummary = Array.from(map.values()).sort((a, b) => a.cfop.localeCompare(b.cfop));
+    warnings.push('Quadro de Resumo Mensal por CFOP não localizado no PDF; totais consolidados a partir dos lançamentos individuais.');
+  }
+
+  const cfopTotals = explicitCfopTotals || {
+    valorContabil: Math.round(cfopSummary.reduce((a, r) => a + r.valorContabil, 0) * 100) / 100,
+    baseCalculo: Math.round(cfopSummary.reduce((a, r) => a + r.baseCalculo, 0) * 100) / 100,
+    impostoCreditado: Math.round(cfopSummary.reduce((a, r) => a + r.impostoCreditado, 0) * 100) / 100,
+    isentas: Math.round(cfopSummary.reduce((a, r) => a + r.isentas, 0) * 100) / 100,
+    outras: Math.round(cfopSummary.reduce((a, r) => a + r.outras, 0) * 100) / 100,
+  };
+
+  const ufTotals = explicitUfTotals || {
+    valorContabil: Math.round(ufSummary.reduce((a, r) => a + r.valorContabil, 0) * 100) / 100,
+    baseCalculo: Math.round(ufSummary.reduce((a, r) => a + r.baseCalculo, 0) * 100) / 100,
+    outras: Math.round(ufSummary.reduce((a, r) => a + r.outras, 0) * 100) / 100,
+    impostoRetido: Math.round(ufSummary.reduce((a, r) => a + r.impostoRetido, 0) * 100) / 100,
+  };
+
+  if (entries.length === 0) {
+    warnings.push('Nenhum documento fiscal foi identificado no layout tabular. Verifique se o PDF é um relatório digital (não digitalizado como imagem).');
+  }
+
+  return {
+    fileName,
+    parsedAt: Date.now(),
+    header,
+    entries,
+    cfopSummary,
+    cfopTotals,
+    ufSummary,
+    ufTotals,
+    warnings,
+  };
+}

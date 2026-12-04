@@ -70,7 +70,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
   // Uso e Consumo options (Entradas)
   const [zeroUsoConsumo, setZeroUsoConsumo] = useState<boolean>(true);
-  const [usoConsumoCstMode, setUsoConsumoCstMode] = useState<'KEEP' | 'SET_090'>('KEEP');
+  const [usoConsumoCstMode, setUsoConsumoCstMode] = useState<'KEEP' | 'SET_090'>('SET_090');
 
   // Bonificações e Outras Operações (Seleção contábil granular)
   const [zeroContabil, setZeroContabil] = useState<boolean>(false);
@@ -147,8 +147,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
       scope,
       selectedDocNum: scope === 'SELECTED_INVOICE' ? selectedDocNum : undefined,
       reconcileCst00and60: reconcileCst,
-      convertCst010And070To060,
-      adjustCfopSt,
+      reconcileCst: reconcileCst,
+      convertCst010And070To060: reconcileCst && convertCst010And070To060,
+      adjustCfopSt: reconcileCst && adjustCfopSt,
       defaultAliq00,
       zeroUsoConsumo: activeOper === '0' && zeroUsoConsumo,
       usoConsumoCstMode,
@@ -403,8 +404,8 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                     </h3>
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       {activeOper === '0'
-                        ? 'Ajusta 1102 <-> 1403 e 2102 <-> 2403'
-                        : 'Ajusta 5102 <-> 5405 e 6102 <-> 6405'}
+                        ? 'Ajusta 1102 <-> 1403 e 2102 <-> 2403 (CST 00/20 <-> CST 60)'
+                        : 'Ajusta 5102 <-> 5405 e 6102 <-> 6403/6405 (CST 00/20 <-> CST 60)'}
                     </p>
                   </div>
                 </div>
@@ -426,7 +427,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                       className="rounded text-emerald-600 focus:ring-emerald-500"
                     />
                     <span className="text-slate-700 dark:text-slate-300">
-                      Alternar CFOP ST quando CST for 60/ST e Própria quando for 00
+                      Alternar CFOP ST (1403/2403) para própria (1102/2102) quando CST for 00/20, e de própria para ST quando CST for 60/10
                     </span>
                   </label>
 
@@ -526,24 +527,14 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
                 {zeroUsoConsumo && (
                   <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
-                    <p className="text-[11px] text-slate-600">
-                      Zera obrigatoriamente a Base de Cálculo, Alíquota e Valor do ICMS.
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      Zera a Base de Cálculo, Alíquota e Valor do ICMS conforme legislação tributária (sem direito a crédito).
                     </p>
                     <div className="pt-1">
-                      <span className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      <span className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                         Tratamento do CST em Uso/Consumo:
                       </span>
-                      <div className="flex items-center space-x-4">
-                        <label className="flex items-center space-x-1.5 cursor-pointer">
-                          <input
-                            type="radio"
-                            name="usoConsumoCstMode"
-                            checked={usoConsumoCstMode === 'KEEP'}
-                            onChange={() => setUsoConsumoCstMode('KEEP')}
-                            className="text-amber-600 focus:ring-amber-500"
-                          />
-                          <span className="text-slate-700">Manter CST original</span>
-                        </label>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
                         <label className="flex items-center space-x-1.5 cursor-pointer">
                           <input
                             type="radio"
@@ -552,7 +543,20 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                             onChange={() => setUsoConsumoCstMode('SET_090')}
                             className="text-amber-600 focus:ring-amber-500"
                           />
-                          <span className="text-slate-700">Alterar CST para 090 (Outras)</span>
+                          <span className="text-slate-800 dark:text-slate-200 font-medium">Alterar CST para 090 (Outras)</span>
+                          <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-950 px-1.5 py-0.5 rounded">
+                            Recomendado PVA
+                          </span>
+                        </label>
+                        <label className="flex items-center space-x-1.5 cursor-pointer">
+                          <input
+                            type="radio"
+                            name="usoConsumoCstMode"
+                            checked={usoConsumoCstMode === 'KEEP'}
+                            onChange={() => setUsoConsumoCstMode('KEEP')}
+                            className="text-amber-600 focus:ring-amber-500"
+                          />
+                          <span className="text-slate-700 dark:text-slate-300">Manter CST original</span>
                         </label>
                       </div>
                     </div>

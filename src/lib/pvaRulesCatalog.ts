@@ -384,6 +384,21 @@ export const PVA_RULES_CATALOG: Record<string, PvaRuleDefinition> = {
     category: 'DOCUMENTO_FISCAL'
   },
 
+  REGRA_CAMPOS_NAO_INFORMADOS_NFCE_65: {
+    id: 'REGRA_CAMPOS_NAO_INFORMADOS_NFCE_65',
+    record: 'C100',
+    field: 'VL_BC_ICMS_ST, VL_ICMS_ST, VL_IPI, VL_PIS, VL_COFINS, VL_PIS_ST, VL_COFINS_ST, COD_PART',
+    name: 'Campos Proibidos em NFC-e (COD_MOD = 65)',
+    officialMessage:
+      'Para NF Eletrônica para consumidor final (COD_MOD = 65) não devem ser informados os campos COD_PART, VL_BC_ICMS_ST, VL_ICMS_ST, VL_IPI, VL_PIS, VL_COFINS, VL_PIS_ST e VL_COFINS_ST. Demais registros filhos não deverão ser informados, com exceção do registro C190.',
+    guidance:
+      'Em NFC-e (modelo 65), os campos de ST (VL_BC_ICMS_ST, VL_ICMS_ST), IPI, PIS e COFINS e o participante COD_PART não devem ser preenchidos no C100 (devem ficar totalmente em branco ||). O preenchimento com 0,00 ou qualquer valor gera erro de validação impeditivo no PVA.',
+    solution:
+      'Limpe os campos proibidos no cabeçalho C100 das NFC-e, deixando-os vazios (||), e remova registros filhos não permitidos mantendo apenas o C190.',
+    formula: 'C100 (COD_MOD=65): COD_PART="", VL_BC_ICMS_ST="", VL_ICMS_ST="", VL_IPI="", VL_PIS="", VL_COFINS="", VL_PIS_ST="", VL_COFINS_ST=""',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
   // ==========================================================================
   // BLOCO K: CONTROLE DA PRODUÇÃO E DO ESTOQUE (K100 / K200 / K230 / K235...)
   // ==========================================================================
@@ -573,9 +588,9 @@ export const PVA_RULES_CATALOG: Record<string, PvaRuleDefinition> = {
     name: 'Participante não Referenciado na Escrituração',
     officialMessage: 'Não informar participante, se não referenciado em pelo menos um dos demais blocos.',
     guidance:
-      'Pelo Guia Prático da EFD e validador do PVA, o registro 0150 só deve conter participantes que foram efetivamente referenciados em registros de documentos fiscais (Blocos C, D) ou de estoque/produção (Blocos H, K). Participantes cadastrados sem qualquer movimentação no período geram erro impeditivo de validação.',
+      'Pelo Guia Prático da EFD e validador do PVA, o registro 0150 só deve conter participantes que foram efetivamente referenciados em registros de documentos fiscais (Blocos C, D), de estoque/produção (Blocos H, K) ou de operações de pagamento eletrônico (Bloco 1, como 1600 e 1601). Participantes cadastrados sem qualquer movimentação no período geram erro impeditivo de validação.',
     solution:
-      'Remova o participante não movimentado do registro 0150 ou vincule-o ao documento fiscal correspondente.',
+      'Remova o participante não movimentado do registro 0150 ou vincule-o ao documento fiscal ou operação eletrônica (1601/1600) correspondente.',
     category: 'CADASTRO'
   },
 
@@ -583,13 +598,155 @@ export const PVA_RULES_CATALOG: Record<string, PvaRuleDefinition> = {
     id: 'REGRA_ALIQ_ICMS_C170_SIMPLES',
     record: 'C170',
     field: 'ALIQ_ICMS',
-    name: 'Alíquota de ICMS em Documento de Entrada (Simples Nacional / CST 102)',
+    name: 'Alíquota de ICMS em Documento de Entrada (Simples Nacional / CST 102/202)',
     officialMessage:
       'Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero).',
     guidance:
-      'No PVA, códigos de CST terminados em 02 ou 15 ativam a regra de validação de alíquota ad rem dos combustíveis. Quando um item é escriturado com CSOSN 102 (Simples Nacional sem crédito) e alíquota 0,00, o PVA emite esta advertência ressaltando que optantes pelo Simples Nacional podem desconsiderá-la. Para eliminar completamente o aviso no PVA, pode-se padronizar o CST para 090 ou 900.',
+      'No PVA, códigos de CST terminados em 02 ou 15 ativam a regra de validação de alíquota em entradas. Quando um item de aquisição é escriturado com CSOSN 102 ou 202 (Simples Nacional sem crédito) e alíquota 0,00, o PVA emite esta advertência ressaltando que optantes pelo Simples Nacional podem desconsiderá-la. Para eliminar completamente o aviso no PVA, padroniza-se o CST do C170 e C190 para 900.',
     solution:
-      'Trata-se de uma advertência que não impede a transmissão. Se desejar zerar os avisos, padronize o CST do item para 900 ou 090.',
+      'Trata-se de uma advertência oficial que não impede a transmissão. Para zerar o aviso no PVA, o editor normaliza o CST do item e do analítico C190 para 900 e unifica duplicidades.',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_TAMANHO_CAMPO_INVALIDO: {
+    id: 'REGRA_TAMANHO_CAMPO_INVALIDO',
+    record: 'GERAL',
+    field: 'NOME_CTA / DIVERSOS',
+    name: 'Tamanho do Campo Inválido (Limite de Caracteres Excedido)',
+    officialMessage: 'Tamanho do campo inválido. Registro/Campo não informado ou inválido.',
+    guidance:
+      'Cada campo do SPED Fiscal possui um limite máximo estrito de caracteres definido no Guia Prático da EFD-ICMS/IPI (ex: 0500.NOME_CTA até 60 caracteres, 0150.NOME até 100 caracteres, etc.). Quando caracteres acentuados são salvos em UTF-8 ou sofrem corrupção (gerando "ï¿½" ou sequências de 2 a 6 bytes por letra), o validador PVA do Serpro interpreta o campo como excedendo o tamanho máximo permitido.',
+    solution:
+      'Repare os caracteres quebrados/mojibake e certifique-se de que o campo foi truncado dentro do tamanho máximo do layout (ex: 60 caracteres no 0500). Na exportação, salve sempre em Windows-1252 (1 byte por caractere) ou em ASCII sem acentos.',
+    category: 'OUTROS'
+  },
+
+  REGRA_ENCODING_CORROMPIDO: {
+    id: 'REGRA_ENCODING_CORROMPIDO',
+    record: 'GERAL',
+    name: 'Caracteres Corrompidos ou Mojibake (UTF-8 / Windows-1252)',
+    officialMessage: 'Caracteres inválidos ou codificação corrompida no arquivo SPED.',
+    guidance:
+      'Arquivos do SPED Fiscal gerados no Brasil devem utilizar a codificação de caracteres Windows-1252 / ISO-8859-1. A presença de caracteres como "ï¿½", "\uFFFD" ou dupla codificação ("Ã§", "Ã£") corrompe os textos, altera os delimitadores de pipes e expande o comprimento dos campos além dos limites regulamentares.',
+    solution:
+      'Clique no botão de reparo de caracteres corrompidos para restaurar as palavras originais (ex: "Devoluï¿½ï¿½o" -> "Devolução") e exporte o arquivo com codificação Windows-1252 nativa.',
+    category: 'OUTROS'
+  },
+
+  REGRA_0150_IE_INVALIDA: {
+    id: 'REGRA_0150_IE_INVALIDA',
+    record: '0150',
+    field: '7 - IE',
+    name: 'Inscrição Estadual Inválida no Cadastro de Participantes',
+    officialMessage: 'Inscrição Estadual inválida. Registro/Campo não informado ou inválido.',
+    guidance:
+      'O valor informado no campo 07 (IE) do registro 0150 deve ser uma Inscrição Estadual válida perante a Secretaria de Fazenda (SEFAZ) da UF indicada no campo 08 (COD_MUN). Caso o participante não seja contribuinte do ICMS (ex: empresas de construção civil, prestadores de serviços de engenharia, pessoas físicas ou órgãos públicos) ou possua apenas inscrição municipal ou código interno, o campo DEVE FICAR EM BRANCO (vazio). O PVA não aceita palavras como "ISENTO" nem números inválidos.',
+    solution:
+      'Limpar o campo IE deixando-o em branco (vazio: "||") para participantes não contribuintes, ou preencher com a Inscrição Estadual oficial válida com dígito verificador correto.',
+    category: 'CADASTRO'
+  },
+
+  REGRA_0200_CEST_INVALIDO: {
+    id: 'REGRA_0200_CEST_INVALIDO',
+    record: '0200',
+    field: '13 - CEST',
+    name: 'CEST Inexistente na Tabela de Substituição Tributária',
+    officialMessage: 'O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST.',
+    guidance:
+      'O código informado no campo 13 (CEST) do registro 0200 deve existir obrigatoriamente na tabela oficial de CEST do Convênio ICMS 142/2018 mantida pelo PVA da Receita Federal. Valores fictícios como "1111111" ou códigos que não constam na tabela nacional ativa (como "1500100") geram rejeição fatal. O preenchimento do CEST no SPED Fiscal é obrigatório APENAS para mercadorias sujeitas à Substituição Tributária (ICMS-ST). Se a mercadoria não estiver no regime de ST ou não possuir CEST previsto, o campo deve ficar em branco (vazio: "||").',
+    solution:
+      'Limpar o campo CEST (deixar em branco "||") para itens que não estão em ST ou cujos códigos sejam fictícios/inexistentes, ou preencher com o CEST oficial válido correspondente ao NCM da mercadoria.',
+    category: 'CADASTRO'
+  },
+
+  // ==========================================================================
+  // BLOCO D: NFCom - NOTA FISCAL FATURA DE SERVIÇOS DE COMUNICAÇÃO (D700 / D730)
+  // ==========================================================================
+  REGRA_D700_VL_BC_ICMS_ANALIT: {
+    id: 'REGRA_D700_VL_BC_ICMS_ANALIT',
+    record: 'D700',
+    field: 'VL_BC_ICMS',
+    name: 'Base de Cálculo de ICMS no Cabeçalho D700 vs Analítico D730',
+    officialMessage:
+      'Valor inválido. A soma do campo VL_BC_ICMS dos registros analíticos (D730) deve ser igual ao campo VL_BC_ICMS do documento mestre (D700).',
+    guidance:
+      'Na escrituração da NFCom (Modelo 62), o campo 17 (VL_BC_ICMS) do registro pai D700 deve corresponder exatamente ao somatório de VL_BC_ICMS dos registros filhos D730 vinculados ao documento.',
+    solution:
+      'Sincronize os totalizadores do registro D700 com os valores apurados nos registros analíticos D730.',
+    formula: 'D700.VL_BC_ICMS = Σ(D730.VL_BC_ICMS)',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_D700_VL_ICMS_ANALIT: {
+    id: 'REGRA_D700_VL_ICMS_ANALIT',
+    record: 'D700',
+    field: 'VL_ICMS',
+    name: 'Valor do ICMS no Cabeçalho D700 vs Analítico D730',
+    officialMessage:
+      'Valor inválido. A soma do campo VL_ICMS dos registros analíticos (D730) deve ser igual ao campo VL_ICMS do documento mestre (D700).',
+    guidance:
+      'Na escrituração da NFCom (Modelo 62), o campo 18 (VL_ICMS) do registro D700 deve coincidir exatamente com a soma de VL_ICMS dos seus registros analíticos D730.',
+    solution:
+      'Atualize VL_ICMS no registro D700 para corresponder à soma de VL_ICMS nos registros D730 filhos.',
+    formula: 'D700.VL_ICMS = Σ(D730.VL_ICMS)',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_D730_SOMA_VL_OPR: {
+    id: 'REGRA_D730_SOMA_VL_OPR',
+    record: 'D730',
+    field: 'VL_OPR',
+    name: 'Valor da Operação no Analítico D730 vs Documento D700',
+    officialMessage:
+      'A soma do campo VL_OPR dos registros analíticos (D730) diverge do valor informado no documento NFCom (D700).',
+    guidance:
+      'Quando não há parcelas isentas de CST (VL_SERV_NT/VL_TERC), a soma de VL_OPR dos registros analíticos D730 deve equivaler ao valor total da NFCom (D700.VL_DOC) e nunca deve superá-lo.',
+    solution:
+      'Revise os valores de VL_OPR nos registros D730 e os campos VL_DOC, VL_SERV_NT e VL_TERC no D700.',
+    formula: 'Σ(D730.VL_OPR) <= D700.VL_DOC',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_D730_DUPLICIDADE_CHAVE: {
+    id: 'REGRA_D730_DUPLICIDADE_CHAVE',
+    record: 'D730',
+    field: 'CST_ICMS, CFOP, ALIQ_ICMS',
+    name: 'Duplicidade de ocorrência da chave CST_ICMS, CFOP, ALIQ_ICMS no D730',
+    officialMessage:
+      'Duplicidade de ocorrência da chave CST_ICMS, CFOP, ALIQ_ICMS.',
+    guidance:
+      'Sob o mesmo registro D700 (NFCom), não podem existir dois ou mais registros analíticos D730 com a mesma combinação de CST_ICMS, CFOP e ALIQ_ICMS. Os valores devem ser consolidados em um único D730.',
+    solution:
+      'Unifique os registros D730 duplicados somando VL_OPR, VL_BC_ICMS, VL_ICMS e VL_RED_BC por combinação única.',
+    formula: 'Chave única por D700: (CST_ICMS + CFOP + ALIQ_ICMS)',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_D700_PARTICIPANTE_0150: {
+    id: 'REGRA_D700_PARTICIPANTE_0150',
+    record: 'D700',
+    field: 'COD_PART',
+    name: 'Participante da NFCom não Cadastrado no Registro 0150',
+    officialMessage:
+      'O código do participante (COD_PART) informado no registro D700 não existe no registro 0150.',
+    guidance:
+      'Todo código de participante informado no campo 04 (COD_PART) de um documento D700 ativo deve possuir cadastro correspondente no registro 0150 do Bloco 0.',
+    solution:
+      'Cadastre o participante no registro 0150 ou corrija o código COD_PART informado no D700.',
+    category: 'DOCUMENTO_FISCAL'
+  },
+
+  REGRA_D700_CHV_DOCE_VALIDA: {
+    id: 'REGRA_D700_CHV_DOCE_VALIDA',
+    record: 'D700',
+    field: 'CHV_DOCe',
+    name: 'Validação da Chave Eletrônica da NFCom (Modelo 62)',
+    officialMessage:
+      'Chave do documento eletrônico (CHV_DOCe) inválida ou com dígito verificador incorreto.',
+    guidance:
+      'A chave de acesso da NFCom (campo 22 - CHV_DOCe) deve conter 44 dígitos numéricos com dígito verificador válido no padrão Módulo 11 da SEFAZ.',
+    solution:
+      'Confira os 44 dígitos da chave da NFCom no XML/DANFE-COM autorizado e corrija o campo CHV_DOCe no registro D700.',
     category: 'DOCUMENTO_FISCAL'
   }
 };

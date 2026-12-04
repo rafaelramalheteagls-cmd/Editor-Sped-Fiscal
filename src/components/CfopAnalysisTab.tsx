@@ -90,11 +90,30 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
   const filteredEntradas = filterList(entradas);
   const filteredSaidas = filterList(saidas);
 
+  const getRecordOrigin = (rec: { sourceReg?: string; parentType: string }): string => {
+    if (rec.sourceReg) return rec.sourceReg;
+    if (rec.parentType === 'D700') return 'D730';
+    if (rec.parentType === 'D750') return 'D760';
+    if (rec.parentType === 'D100') return 'D190';
+    if (rec.parentType === 'C500') return 'C590';
+    if (rec.parentType === 'D500') return 'D590';
+    return 'C190';
+  };
+
+  const getItemOrigins = (item: CfopSummaryItem): string[] => {
+    const origins = new Set<string>();
+    for (const r of item.records) {
+      origins.add(getRecordOrigin(r));
+    }
+    return Array.from(origins).sort();
+  };
+
   const handleExportExcel = (items: CfopSummaryItem[], title: string) => {
-    const headers = ['CFOP', 'Tipo', 'Descrição', 'Qtd Registros', 'Total Operação (R$)', 'Base ICMS (R$)', 'Valor ICMS (R$)'];
+    const headers = ['CFOP', 'Tipo', 'Origens', 'Descrição', 'Qtd Registros', 'Total Operação (R$)', 'Base ICMS (R$)', 'Valor ICMS (R$)'];
     const rows = items.map(i => [
       i.cfop,
       i.tipo,
+      getItemOrigins(i).join(', '),
       CFOP_DESCRIPTIONS[i.cfop] || 'Outras operações',
       i.count,
       i.totalOperacao,
@@ -105,10 +124,11 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
   };
 
   const handleExportCsv = (items: CfopSummaryItem[], title: string) => {
-    const headers = ['CFOP', 'Tipo', 'Descrição', 'Qtd Registros', 'Total Operação', 'Base ICMS', 'Valor ICMS'];
+    const headers = ['CFOP', 'Tipo', 'Origens', 'Descrição', 'Qtd Registros', 'Total Operação', 'Base ICMS', 'Valor ICMS'];
     const rows = items.map(i => [
       i.cfop,
       i.tipo,
+      getItemOrigins(i).join(', '),
       CFOP_DESCRIPTIONS[i.cfop] || 'Outras operações',
       i.count,
       i.totalOperacao.toFixed(2),
@@ -128,6 +148,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
             <tr>
               <th className="w-10 px-3 py-2 text-left font-bold text-slate-500 dark:text-slate-400"></th>
               <th className="px-3 py-2 text-left font-bold text-slate-700 dark:text-slate-300">CFOP</th>
+              <th className="px-3 py-2 text-left font-bold text-slate-700 dark:text-slate-300">Origem</th>
               <th className="px-3 py-2 text-left font-bold text-slate-700 dark:text-slate-300">Descrição Comercial</th>
               <th className="px-3 py-2 text-right font-bold text-slate-700 dark:text-slate-300">Qtd</th>
               <th className="px-3 py-2 text-right font-bold text-slate-700 dark:text-slate-300">Total Operação</th>
@@ -141,6 +162,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
               const isExpanded = expandedCfop === item.cfop;
               const pct = grandTotal > 0 ? (item.totalOperacao / grandTotal) * 100 : 0;
               const desc = CFOP_DESCRIPTIONS[item.cfop] || 'Outras operações fiscais';
+              const origins = getItemOrigins(item);
 
               return (
                 <React.Fragment key={item.cfop}>
@@ -163,6 +185,22 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                       }`}>
                         {item.cfop}
                       </span>
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <div className="flex flex-wrap gap-1">
+                        {origins.map(orig => (
+                          <span
+                            key={orig}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                              orig === 'D730' || orig === 'D760'
+                                ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {orig}
+                          </span>
+                        ))}
+                      </div>
                     </td>
                     <td className="px-3 py-2 text-slate-600 dark:text-slate-400 font-sans max-w-xs truncate" title={desc}>
                       {desc}
@@ -187,18 +225,19 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                   {/* Expanded Document Details */}
                   {isExpanded && (
                     <tr>
-                      <td colSpan={8} className="bg-slate-50 dark:bg-slate-800/40 p-4 border-y border-slate-200 dark:border-slate-800">
+                      <td colSpan={9} className="bg-slate-50 dark:bg-slate-800/40 p-4 border-y border-slate-200 dark:border-slate-800">
                         <div className="text-xs font-sans font-bold text-slate-800 dark:text-slate-200 mb-2 flex items-center justify-between">
                           <span>Detalhamento dos Documentos vinculados ao CFOP {item.cfop} ({item.records.length} registros)</span>
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal">C190 / D190 / C590 / D590 / D730</span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal">C190 / D190 / C590 / D590 / D730 / D760</span>
                         </div>
                         <div className="max-h-60 overflow-y-auto bg-white dark:bg-slate-900 rounded border border-slate-200 dark:border-slate-800">
                           <table className="min-w-full divide-y divide-slate-100 dark:divide-slate-800 text-[11px] font-mono">
                             <thead className="bg-slate-100 dark:bg-slate-800 sticky top-0">
                               <tr>
                                 <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">Linha</th>
-                                <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">Tipo</th>
-                                <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">NF / Doc Pai</th>
+                                <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">Origem</th>
+                                <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">Doc Pai</th>
+                                <th className="px-2.5 py-1.5 text-left text-slate-600 dark:text-slate-400">NF / Doc</th>
                                 <th className="px-2.5 py-1.5 text-right text-slate-600 dark:text-slate-400">Alíquota</th>
                                 <th className="px-2.5 py-1.5 text-right text-slate-600 dark:text-slate-400">Valor Operação</th>
                                 <th className="px-2.5 py-1.5 text-right text-slate-600 dark:text-slate-400">Base ICMS</th>
@@ -206,17 +245,29 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                              {item.records.map((rec, rIdx) => (
-                                <tr key={rIdx} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
-                                  <td className="px-2.5 py-1 text-slate-400 dark:text-slate-500 tabular-nums">{rec.lineNumber}</td>
-                                  <td className="px-2.5 py-1 text-slate-600 dark:text-slate-300 font-semibold">{rec.parentType}</td>
-                                  <td className="px-2.5 py-1 text-indigo-700 dark:text-indigo-400 font-bold">{rec.parentDoc}</td>
-                                  <td className="px-2.5 py-1 text-right text-slate-600 dark:text-slate-400 tabular-nums">{rec.aliquota.toFixed(2)}%</td>
-                                  <td className="px-2.5 py-1 text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{formatCurrencyBRL(rec.valorOperacao)}</td>
-                                  <td className="px-2.5 py-1 text-right text-slate-700 dark:text-slate-300 tabular-nums">{formatCurrencyBRL(rec.baseIcms)}</td>
-                                  <td className="px-2.5 py-1 text-right font-medium text-emerald-700 dark:text-emerald-400 tabular-nums">{formatCurrencyBRL(rec.valorIcms)}</td>
-                                </tr>
-                              ))}
+                              {item.records.map((rec, rIdx) => {
+                                const originReg = getRecordOrigin(rec);
+                                return (
+                                  <tr key={rIdx} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                                    <td className="px-2.5 py-1 text-slate-400 dark:text-slate-500 tabular-nums">{rec.lineNumber}</td>
+                                    <td className="px-2.5 py-1">
+                                      <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold border ${
+                                        originReg === 'D730' || originReg === 'D760'
+                                          ? 'bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                                      }`}>
+                                        {originReg}
+                                      </span>
+                                    </td>
+                                    <td className="px-2.5 py-1 text-slate-600 dark:text-slate-300 font-semibold">{rec.parentType}</td>
+                                    <td className="px-2.5 py-1 text-indigo-700 dark:text-indigo-400 font-bold">{rec.parentDoc}</td>
+                                    <td className="px-2.5 py-1 text-right text-slate-600 dark:text-slate-400 tabular-nums">{rec.aliquota.toFixed(2)}%</td>
+                                    <td className="px-2.5 py-1 text-right font-semibold text-slate-900 dark:text-slate-100 tabular-nums">{formatCurrencyBRL(rec.valorOperacao)}</td>
+                                    <td className="px-2.5 py-1 text-right text-slate-700 dark:text-slate-300 tabular-nums">{formatCurrencyBRL(rec.baseIcms)}</td>
+                                    <td className="px-2.5 py-1 text-right font-medium text-emerald-700 dark:text-emerald-400 tabular-nums">{formatCurrencyBRL(rec.valorIcms)}</td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>

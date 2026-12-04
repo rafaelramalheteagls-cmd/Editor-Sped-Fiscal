@@ -7,9 +7,12 @@
 import { SpedLine, ValidationIssue } from '../types';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL } from './spedParser';
 import { validateCnpj, validateCpf, validateChaveNfe, parseSpedDate } from './spedValidationRules';
-import { validateInscricaoEstadual } from './inscricaoEstadual';
-import { isValidCest } from './cestCatalog';
+import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
+import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
+import { getUsedParticipants } from './spedFiscalSync';
+import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
 export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
@@ -44,6 +47,100 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         code: 'INT-001',
         record: reg,
         message: `Registro obrigatório ${reg} não encontrado no arquivo.`,
+      });
+    }
+  }
+
+  // 2.1. Validação Geral de Tamanho Máximo de Campos (Regra Oficial PVA: "Tamanho do campo inválido")
+  // e Detecção de Caracteres Corrompidos / Mojibake
+  for (const line of lines) {
+    const limits = SPED_FIELD_LIMITS[line.reg];
+    if (limits) {
+      const fieldNames = SPED_LAYOUT[line.reg] || [];
+      for (let idx = 0; idx < line.fields.length; idx++) {
+        const fieldName = fieldNames[idx] || `CAMPO_${idx + 1}`;
+        const val = line.fields[idx] || '';
+        const maxLen = limits[fieldName];
+        if (maxLen && val.length > maxLen) {
+          issues.push({
+            id: `FIELD_LEN_${line.id}_${idx}`,
+            severity: 'ERRO',
+            code: 'REGRA_TAMANHO_CAMPO_INVALIDO',
+            pvaRuleId: 'REGRA_TAMANHO_CAMPO_INVALIDO',
+            pvaGuidance: `O campo ${fieldName} do registro ${line.reg} ultrapassou o limite máximo de ${maxLen} caracteres aceito pelo PVA do SPED Fiscal.`,
+            record: line.reg,
+            line: line.lineNumber,
+            field: fieldName,
+            message: `Tamanho do campo ${fieldName} inválido: contém ${val.length} caracteres (máximo permitido pelo PVA: ${maxLen}). Conteúdo: "${val.substring(0, 40)}${val.length > 40 ? '...' : ''}"`,
+            difference: {
+              expected: maxLen,
+              found: val.length,
+              fieldName,
+            },
+            canFix: true,
+            fixAction: 'fix_field_lengths',
+            relatedLines: [line.lineNumber],
+          });
+        }
+      }
+    }
+
+    // Validação de Caracteres Corrompidos ou Mojibake (ex: ï¿½, \uFFFD, UTF-8 duplo)
+    if (line.raw.includes('\uFFFD') || line.raw.includes('ï¿½') || /[\u00C0-\u00FF][\u0080-\u00BF]/.test(line.raw)) {
+      issues.push({
+        id: `ENCODING_${line.id}`,
+        severity: 'ERRO',
+        code: 'REGRA_ENCODING_CORROMPIDO',
+        pvaRuleId: 'REGRA_ENCODING_CORROMPIDO',
+        pvaGuidance: 'O PVA da Receita Federal espera codificação Windows-1252 / ISO-8859-1. Caracteres corrompidos (como ï¿½) expandem o tamanho do campo em bytes e causam rejeição do arquivo.',
+        record: line.reg,
+        line: line.lineNumber,
+        message: `Registro ${line.reg} contém caracteres corrompidos ou mojibake (ex: "ï¿½" ou erro de acentuação). Isso causa o erro "Tamanho do campo inválido" no PVA.`,
+        canFix: true,
+        fixAction: 'heal_mojibake_encoding',
+        relatedLines: [line.lineNumber],
+      });
+    }
+  }
+
+  // 2.2. Validação do Registro 0500 (Plano de Contas Contábeis)
+  const r0500List = regMap.get('0500') || [];
+  for (const r0500 of r0500List) {
+    const indCta = (r0500.fields[2] || '').trim().toUpperCase();
+    const codCta = (r0500.fields[4] || '').trim();
+    const nomeCta = (r0500.fields[5] || '').trim();
+
+    if (!codCta) {
+      issues.push({
+        id: `0500_COD_${r0500.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-0500-COD',
+        record: '0500',
+        line: r0500.lineNumber,
+        field: 'COD_CTA',
+        message: 'Código da conta contábil (COD_CTA) é de preenchimento obrigatório no registro 0500.',
+      });
+    }
+    if (!nomeCta) {
+      issues.push({
+        id: `0500_NOME_${r0500.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-0500-NOME',
+        record: '0500',
+        line: r0500.lineNumber,
+        field: 'NOME_CTA',
+        message: 'Nome da conta contábil (NOME_CTA) é de preenchimento obrigatório no registro 0500.',
+      });
+    }
+    if (indCta && !['S', 'A'].includes(indCta)) {
+      issues.push({
+        id: `0500_IND_${r0500.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-0500-IND',
+        record: '0500',
+        line: r0500.lineNumber,
+        field: 'IND_CTA',
+        message: `Indicador de tipo de conta inválido: "${indCta}". Valores aceitos: S (Sintética) ou A (Analítica).`,
       });
     }
   }
@@ -202,6 +299,36 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         fixAction: 'fix_missing_0150_municipios',
       });
     }
+
+    // Regra Oficial PVA: "Inscrição Estadual inválida." (Registro 0150, Campo 07)
+    // O valor informado deve ser uma inscrição estadual válida perante a UF informada em COD_MUN.
+    // Caso o participante seja não-contribuinte (ex: construtoras, pessoas físicas, serviços), o campo DEVE ficar em branco.
+    const ie = (r0150.fields[5] || '').trim();
+    if (ie) {
+      const partUf = getUfFromCodMun(codMun) || ufDecl;
+      const ieResult = validateInscricaoEstadual(ie, partUf);
+      if (!ieResult.valid) {
+        issues.push({
+          id: `0150_IE_${r0150.lineNumber}`,
+          severity: 'ERRO',
+          code: 'REGRA_0150_IE_INVALIDA',
+          pvaRuleId: 'REGRA_0150_IE_INVALIDA',
+          pvaGuidance: 'O valor informado no campo IE deve ser uma inscrição estadual válida perante a UF informada no campo COD_MUN. Caso o participante não seja contribuinte do ICMS ou possua inscrição municipal/código interno, o campo deve ficar em branco.',
+          record: '0150',
+          line: r0150.lineNumber,
+          field: '7 - IE',
+          message: `Inscrição Estadual inválida no participante [${codPart} - ${nome}]: "${ie}" (UF: ${partUf || 'indeterminada'}). ${ieResult.message || ''}`,
+          difference: {
+            expected: 'Inscrição Estadual válida ou campo vazio (não contribuinte)',
+            found: ie,
+            fieldName: 'IE',
+          },
+          canFix: true,
+          fixAction: 'fix_invalid_0150_ie',
+          relatedLines: [r0150.lineNumber],
+        });
+      }
+    }
   }
 
   // 5. Validação de Itens (0200) e checagem de tipos
@@ -216,7 +343,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     const codItem = (r0200.fields[0] || '').trim();
     const descrItem = r0200.fields[1] || '';
     const tipoItem = (r0200.fields[5] || '').trim();
-    const cest = r0200.fields[11];
+    const cest = (r0200.fields[11] || '').trim();
 
     if (codItem) {
       registeredItemCodes.add(codItem);
@@ -244,16 +371,32 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       whitespaceItemLines.push(r0200.lineNumber);
     }
 
-    if (cest && !isValidCest(cest)) {
-      issues.push({
-        id: `0200_CEST_${r0200.lineNumber}`,
-        severity: 'ADVERTENCIA',
-        code: 'REG-0200-02',
-        record: '0200',
-        line: r0200.lineNumber,
-        field: 'CEST',
-        message: `CEST inválido no item [${codItem}]: deve ter exatamente 7 dígitos numéricos (encontrado: ${cest}).`,
-      });
+    // Regra Oficial PVA: "O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST."
+    // O preenchimento do CEST é opcional para produtos sem ST. Se informado, DEVE existir na tabela oficial.
+    if (cest) {
+      const cleanCest = cest.replace(/\D/g, '');
+      const isInvalid = !isValidOfficialCest(cleanCest);
+      if (isInvalid) {
+        issues.push({
+          id: `0200_CEST_${r0200.lineNumber}`,
+          severity: 'ERRO',
+          code: 'REGRA_0200_CEST_INVALIDO',
+          pvaRuleId: 'REGRA_0200_CEST_INVALIDO',
+          pvaGuidance: 'O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Caso a mercadoria não esteja sujeita à substituição tributária (ST), o campo deve ser deixado em branco.',
+          record: '0200',
+          line: r0200.lineNumber,
+          field: '13 - CEST',
+          message: `O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Item [${codItem} - ${descrItem}]: CEST "${cest}".`,
+          difference: {
+            expected: 'Código oficial válido do Convênio ICMS 142/2018 ou campo vazio',
+            found: cest,
+            fieldName: 'CEST',
+          },
+          canFix: true,
+          fixAction: 'fix_invalid_0200_cest',
+          relatedLines: [r0200.lineNumber],
+        });
+      }
     }
   }
 
@@ -276,6 +419,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   for (const line of lines) {
     if (line.reg === 'C170' && line.fields[1]) {
       usedItemCodes.add(line.fields[1].trim());
+    } else if (line.reg === 'D737' && line.fields[2]) {
+      usedItemCodes.add(line.fields[2].trim());
     } else if (line.reg === 'H010' && line.fields[0]) {
       usedItemCodes.add(line.fields[0].trim());
     } else if (line.reg === 'K200' && line.fields[1]) {
@@ -301,18 +446,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   }
 
   // Coleta e validação de participantes usados (0150)
-  const usedParticipants = new Set<string>();
-  for (const line of lines) {
-    if (line.reg === '0150') continue;
-    if (line.reg === 'C100' && line.fields[2]) usedParticipants.add(line.fields[2].trim());
-    if (line.reg === 'D100' && line.fields[2]) usedParticipants.add(line.fields[2].trim());
-    if (line.reg === 'C113' && line.fields[2]) usedParticipants.add(line.fields[2].trim());
-    if (line.reg === 'C140' && line.fields[0]) usedParticipants.add(line.fields[0].trim());
-    if (line.reg === 'C160' && line.fields[0]) usedParticipants.add(line.fields[0].trim());
-    if (line.reg === 'C165' && line.fields[0]) usedParticipants.add(line.fields[0].trim());
-    if (line.reg === 'H010' && line.fields[6]) usedParticipants.add(line.fields[6].trim());
-    if (line.reg === 'K200' && line.fields[4]) usedParticipants.add(line.fields[4].trim());
-  }
+  // Inclui Blocos C, D, H, K e Bloco 1 (ex: registros 1600 e 1601 - COD_PART_IP / COD_PART_IT)
+  const usedParticipants = getUsedParticipants(lines);
 
   for (const r0150 of r0150List) {
     const codPart = (r0150.fields[0] || '').trim();
@@ -391,7 +526,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Valor das mercadorias no C100 (${formatCurrencyBRL(vlMerc)}) é menor que a soma dos itens C170 (${formatCurrencyBRL(sumVlItem)}).`,
           pvaRuleId: 'REGRA_VL_MERC_C170',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumVlItem, found: vlMerc, fieldName: 'VL_MERC' }
+          difference: { expected: sumVlItem, found: vlMerc, fieldName: 'VL_MERC' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -409,7 +546,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Desconto no cabeçalho C100 (${formatCurrencyBRL(vlDesc)}) difere da soma dos descontos dos itens C170 (${formatCurrencyBRL(sumVlDesc)}).`,
           pvaRuleId: 'REGRA_VALIDA_DESC_DOC_ITEM',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumVlDesc, found: vlDesc, fieldName: 'VL_DESC' }
+          difference: { expected: sumVlDesc, found: vlDesc, fieldName: 'VL_DESC' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -553,7 +692,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Base de cálculo do ICMS no C100 (${formatCurrencyBRL(vlBcIcms)}) difere da soma dos C190 (${formatCurrencyBRL(sumBcIcms)}).`,
           pvaRuleId: 'REGRA_VL_BC_ICMS_ANALIT',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumBcIcms, found: vlBcIcms, fieldName: 'VL_BC_ICMS' }
+          difference: { expected: sumBcIcms, found: vlBcIcms, fieldName: 'VL_BC_ICMS' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -572,7 +713,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIcms, found: vlIcms, fieldName: 'VL_ICMS' },
           canFix: true,
-          fixAction: 'fix_c100_structure',
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -589,7 +730,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Base de cálculo ICMS ST no C100 (${formatCurrencyBRL(vlBcIcmsSt)}) difere da soma dos C190 (${formatCurrencyBRL(sumBcIcmsSt)}).`,
           pvaRuleId: 'REGRA_VL_BC_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumBcIcmsSt, found: vlBcIcmsSt, fieldName: 'VL_BC_ICMS_ST' }
+          difference: { expected: sumBcIcmsSt, found: vlBcIcmsSt, fieldName: 'VL_BC_ICMS_ST' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -606,7 +749,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Valor do ICMS ST no C100 (${formatCurrencyBRL(vlIcmsSt)}) difere da soma dos C190 (${formatCurrencyBRL(sumVlIcmsSt)}).`,
           pvaRuleId: 'REGRA_VL_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumVlIcmsSt, found: vlIcmsSt, fieldName: 'VL_ICMS_ST' }
+          difference: { expected: sumVlIcmsSt, found: vlIcmsSt, fieldName: 'VL_ICMS_ST' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -623,7 +768,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `NF #${docNum}: Valor do IPI no C100 (${formatCurrencyBRL(vlIpi)}) difere da soma do IPI dos C190 (${formatCurrencyBRL(sumVlIpi)}).`,
           pvaRuleId: 'REGRA_VL_IPI_C190',
           pvaGuidance: rule?.guidance,
-          difference: { expected: sumVlIpi, found: vlIpi, fieldName: 'VL_IPI' }
+          difference: { expected: sumVlIpi, found: vlIpi, fieldName: 'VL_IPI' },
+          canFix: true,
+          fixAction: 'sync_c100_totals',
         });
       }
 
@@ -654,7 +801,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         const aliqIcms = parseFloatSped(c170.fields[12]);
         const numItem = c170.fields[0] || '';
 
-        if (indOper === '0' && (cst.endsWith('02') || cst.endsWith('15')) && aliqIcms <= 0) {
+        if (indOper === '0' && (cst.endsWith('02') || cst.endsWith('15') || cst === '102' || cst === '202') && aliqIcms <= 0) {
           issues.push({
             id: `C170_ALIQ_SIMPLES_${c170.lineNumber}`,
             severity: 'ADVERTENCIA',
@@ -668,6 +815,66 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Item [${numItem}] com CST ${cst}.`,
             canFix: true,
             fixAction: 'normalize_simples_cst102',
+          });
+        }
+      }
+
+      // Regra Oficial PVA: C190 com CST Simples Nacional 102/202 ou final 02/15 com alíquota zero
+      for (const c190 of c190List) {
+        const cst = (c190.fields[0] || '').trim();
+        const aliqIcms = parseFloatSped(c190.fields[2]);
+
+        if (indOper === '0' && (cst.endsWith('02') || cst.endsWith('15') || cst === '102' || cst === '202') && aliqIcms <= 0) {
+          issues.push({
+            id: `C190_ALIQ_SIMPLES_${c190.lineNumber}`,
+            severity: 'ADVERTENCIA',
+            code: 'REG-C190-ALIQ-SIMPLES',
+            pvaRuleId: 'REGRA_ALIQ_ICMS_C170_SIMPLES',
+            pvaGuidance:
+              'Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero).',
+            record: 'C190',
+            line: c190.lineNumber,
+            field: '04 - ALIQ_ICMS',
+            message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Registro C190 com CST ${cst}.`,
+            canFix: true,
+            fixAction: 'normalize_simples_cst102',
+          });
+        }
+      }
+
+      // Regra: Detecção de faturas de Energia Elétrica e Água lançadas indevidamente em C100 (Modelo 01)
+      const isModel01 = codMod === '01' || codMod === '00' || codMod === '1B';
+      if (isModel01) {
+        const codPart = (c100.fields[2] || '').trim();
+        const partInfo = participantMap.get(codPart);
+        const partNome = (partInfo?.nome || '').toUpperCase();
+        const hasEnergyCfop = c170List.some(it => CFOP_ENERGIA.includes(it.fields[9] || '')) ||
+                              c190List.some(an => CFOP_ENERGIA.includes(an.fields[1] || ''));
+        const hasEnergyName = KEYWORDS_ENERGIA_PARTICIPANTES.some(kw => partNome.includes(kw));
+        const hasWaterName = KEYWORDS_AGUA_PARTICIPANTES.some(kw => partNome.includes(kw));
+        const isWaterCfop = c170List.some(it => 
+          (it.fields[9] === '1556' || it.fields[9] === '2556') && 
+          (hasWaterName || (it.fields[10] || '').includes('E110'))
+        );
+
+        if (hasEnergyCfop || hasEnergyName || hasWaterName || isWaterCfop) {
+          const isAgua = hasWaterName || isWaterCfop;
+          const targetType = isAgua ? 'Água Canalizada/Saneamento' : 'Energia Elétrica';
+          const targetMod = isAgua ? '29' : '06';
+
+          issues.push({
+            id: `C100_UTILITY_${c100.lineNumber}`,
+            severity: 'ADVERTENCIA',
+            code: 'REGRA_C100_CONTA_ENERGIA_AGUA',
+            record: 'C100',
+            line: c100.lineNumber,
+            field: '04 - COD_MOD',
+            message: `NF #${docNum}: Fatura de ${targetType} declarada indevidamente em C100 (Modelo 01). Deve ser escriturada no registro C500 (Modelo ${targetMod}) e analítico C590.`,
+            pvaRuleId: 'REGRA_C100_CONTA_ENERGIA_AGUA',
+            pvaGuidance: 'Contas de fornecimento de energia elétrica (Modelo 06) e fornecimento de água canalizada (Modelo 29) devem ser informadas no registro C500, acompanhadas dos registros analíticos C590, e não no registro C100.',
+            canFix: true,
+            fixAction: 'convert_utility_to_c500',
+            relatedLines: [c100.lineNumber, ...c170List.map(l => l.lineNumber), ...c190List.map(l => l.lineNumber)]
           });
         }
       }
@@ -687,7 +894,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       currentC170s.push(line);
     } else if (line.reg === 'C190') {
       currentC190s.push(line);
-    } else if (['C500', 'D100', 'E001', 'C001'].includes(line.reg)) {
+    } else if (['C500', 'D100', 'D500', 'D700', 'D750', 'E001', 'C001'].includes(line.reg)) {
       if (currentC100Line) {
         validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
         currentC100Line = null;
@@ -699,6 +906,30 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
 
   if (currentC100Line) {
     validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
+  }
+
+  // 6.4.1. Validação de Sequência Hierárquica no Bloco C (PVA: C001 -> C100 -> C300/C400 -> C500 -> C600..C800 -> C990)
+  let foundC500InBlockC = false;
+  let firstC500LineNumber = 0;
+  for (const line of lines) {
+    if (line.reg === 'C500') {
+      foundC500InBlockC = true;
+      if (!firstC500LineNumber) firstC500LineNumber = line.lineNumber;
+    } else if (line.reg === 'C100' && foundC500InBlockC) {
+      issues.push({
+        id: `BLOCK_C_ORDER_${line.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REGRA_ESTRUTURA_BLOCO_C_SEQUENCIA',
+        pvaRuleId: 'REGRA_ESTRUTURA_BLOCO_C_SEQUENCIA',
+        record: 'C100',
+        line: line.lineNumber,
+        message: `Erro de Estrutura do SPED: Registro C100 (linha ${line.lineNumber}) escriturado após o registro C500 (linha ${firstC500LineNumber}). No PVA, todos os C100 devem preceder C500/C590.`,
+        pvaGuidance: 'No Bloco C da EFD ICMS/IPI, a ordem hierárquica oficial dos registros é estrita: C001 -> C100 -> C300/C400 -> C500 -> C600/C700/C800 -> C990. Registros C500 não podem ficar intercalados no meio de C100.',
+        canFix: true,
+        fixAction: 'fix_c100_structure',
+        relatedLines: [line.lineNumber, firstC500LineNumber]
+      });
+    }
   }
 
   // ========================================================================
@@ -830,6 +1061,205 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   }
   if (currentD100Line) {
     validateTransportWithPvaRules(currentD100Line, currentD190s);
+  }
+
+  // ========================================================================
+  // 6.6. VALIDAÇÃO OFICIAL PVA - BLOCO D (NFCom - REGISTROS D700 e D730)
+  // ========================================================================
+  let currentD700Line: SpedLine | null = null;
+  let currentD730s: SpedLine[] = [];
+
+  const validateNfcomWithPvaRules = (d700: SpedLine, d730List: SpedLine[]) => {
+    const indOper = (d700.fields[0] || '').trim();
+    const codPart = (d700.fields[2] || '').trim();
+    const codSit = (d700.fields[4] || '').trim();
+    const numDoc = (d700.fields[6] || '').trim() || `Linha ${d700.lineNumber}`;
+    const vlDoc = parseFloatSped(d700.fields[9]);
+    const vlDesc = parseFloatSped(d700.fields[10]);
+    const vlServNt = parseFloatSped(d700.fields[12]);
+    const vlTerc = parseFloatSped(d700.fields[13]);
+    const vlDa = parseFloatSped(d700.fields[14]);
+    const vlBcIcms = parseFloatSped(d700.fields[15]);
+    const vlIcms = parseFloatSped(d700.fields[16]);
+    const chvDoce = (d700.fields[20] || '').trim();
+    const ded = parseFloatSped(d700.fields[30]);
+
+    const isCancelled = ['02', '03', '04', '05'].includes(codSit);
+    if (isCancelled) return;
+
+    // 1. Participante cadastrado no 0150 (REGRA_D700_PARTICIPANTE_0150)
+    if (codPart && !participantMap.has(codPart)) {
+      const rule = getPvaRule('REGRA_D700_PARTICIPANTE_0150');
+      issues.push({
+        id: `D700_PART_${d700.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REGRA_D700_PARTICIPANTE_0150',
+        record: 'D700',
+        line: d700.lineNumber,
+        field: '04 - COD_PART',
+        message: `NFCom #${numDoc} (D700): Participante [${codPart}] não cadastrado no registro 0150.`,
+        pvaRuleId: 'REGRA_D700_PARTICIPANTE_0150',
+        pvaGuidance: rule?.guidance,
+      });
+    }
+
+    // 2. Chave eletrônica NFCom de 44 dígitos (REGRA_D700_CHV_DOCE_VALIDA)
+    if (chvDoce) {
+      if (chvDoce.length !== 44 || !validateChaveNfe(chvDoce)) {
+        const rule = getPvaRule('REGRA_D700_CHV_DOCE_VALIDA');
+        issues.push({
+          id: `D700_CHV_${d700.lineNumber}`,
+          severity: 'ERRO',
+          code: 'REGRA_D700_CHV_DOCE_VALIDA',
+          record: 'D700',
+          line: d700.lineNumber,
+          field: '22 - CHV_DOCe',
+          message: `NFCom #${numDoc} (D700): Chave eletrônica inválida ou dígito verificador incorreto (${chvDoce}).`,
+          pvaRuleId: 'REGRA_D700_CHV_DOCE_VALIDA',
+          pvaGuidance: rule?.guidance,
+        });
+      }
+    }
+
+    if (d730List.length > 0) {
+      // 3. Duplicidade de chave analítica D730 (CST_ICMS, CFOP, ALIQ_ICMS)
+      const seenD730Keys = new Map<string, SpedLine>();
+      for (const d730 of d730List) {
+        const cst = (d730.fields[0] || '').trim();
+        const cfop = (d730.fields[1] || '').trim();
+        const aliqVal = parseFloatSped(d730.fields[2]);
+        const aliq = formatFloatSped(aliqVal);
+        const key = `${cst}|${cfop}|${aliq}`;
+
+        if (seenD730Keys.has(key)) {
+          const firstOccur = seenD730Keys.get(key)!;
+          const rule = getPvaRule('REGRA_D730_DUPLICIDADE_CHAVE');
+          issues.push({
+            id: `D730_DUP_${d730.lineNumber}`,
+            severity: 'ERRO',
+            code: 'REGRA_D730_DUPLICIDADE_CHAVE',
+            record: 'D730',
+            line: d730.lineNumber,
+            field: 'CST_ICMS, CFOP, ALIQ_ICMS',
+            message: `Duplicidade de ocorrência da chave CST_ICMS (${cst}), CFOP (${cfop}), ALIQ_ICMS (${aliq}) na NFCom #${numDoc} (D700).`,
+            pvaRuleId: 'REGRA_D730_DUPLICIDADE_CHAVE',
+            pvaGuidance: rule?.guidance,
+            canFix: true,
+            fixAction: 'consolidate_d730_duplicates',
+            relatedLines: [firstOccur.lineNumber, d730.lineNumber],
+          });
+        } else {
+          seenD730Keys.set(key, d730);
+        }
+
+        // Coerência de CFOP x IND_OPER no D730
+        if (cfop.length >= 1 && (indOper === '0' || indOper === '1')) {
+          const firstDigit = cfop.charAt(0);
+          const isEntrada = indOper === '0';
+          const validEntrada = ['1', '2', '3'].includes(firstDigit);
+          const validSaida = ['5', '6', '7'].includes(firstDigit);
+          if ((isEntrada && !validEntrada) || (!isEntrada && !validSaida)) {
+            issues.push({
+              id: `D730_CFOP_${d730.lineNumber}`,
+              severity: 'ERRO',
+              code: 'REG-D730-CFOP',
+              record: 'D730',
+              line: d730.lineNumber,
+              field: 'CFOP',
+              message: `NFCom #${numDoc} (D730): CFOP ${cfop} incompatível com operação de ${isEntrada ? 'Entrada (deve iniciar com 1, 2 ou 3)' : 'Saída (deve iniciar com 5, 6 ou 7)'}.`,
+            });
+          }
+        }
+      }
+
+      // 4. Confronto de somatórios D700 x D730
+      const sumVlOpr = d730List.reduce((acc, l) => acc + parseFloatSped(l.fields[3]), 0);
+      const sumBcIcms = d730List.reduce((acc, l) => acc + parseFloatSped(l.fields[4]), 0);
+      const sumVlIcms = d730List.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0);
+
+      // REGRA_D700_VL_BC_ICMS_ANALIT
+      if (Math.abs(sumBcIcms - vlBcIcms) > 0.05) {
+        const rule = getPvaRule('REGRA_D700_VL_BC_ICMS_ANALIT');
+        issues.push({
+          id: `PVA_REGRA_D700_VL_BC_ICMS_ANALIT_${d700.lineNumber}`,
+          severity: 'ERRO',
+          code: 'REGRA_D700_VL_BC_ICMS_ANALIT',
+          record: 'D700',
+          line: d700.lineNumber,
+          field: '17 - VL_BC_ICMS',
+          message: `NFCom #${numDoc} (D700): Base de cálculo do ICMS no D700 (${formatCurrencyBRL(vlBcIcms)}) difere da soma dos D730 (${formatCurrencyBRL(sumBcIcms)}).`,
+          pvaRuleId: 'REGRA_D700_VL_BC_ICMS_ANALIT',
+          pvaGuidance: rule?.guidance,
+          difference: { expected: sumBcIcms, found: vlBcIcms, fieldName: 'VL_BC_ICMS' },
+          canFix: true,
+          fixAction: 'sync_d700_totals',
+          relatedLines: [d700.lineNumber, ...d730List.map(l => l.lineNumber)],
+        });
+      }
+
+      // REGRA_D700_VL_ICMS_ANALIT
+      if (Math.abs(sumVlIcms - vlIcms) > 0.05) {
+        const rule = getPvaRule('REGRA_D700_VL_ICMS_ANALIT');
+        issues.push({
+          id: `PVA_REGRA_D700_VL_ICMS_ANALIT_${d700.lineNumber}`,
+          severity: 'ERRO',
+          code: 'REGRA_D700_VL_ICMS_ANALIT',
+          record: 'D700',
+          line: d700.lineNumber,
+          field: '18 - VL_ICMS',
+          message: `NFCom #${numDoc} (D700): Valor do ICMS no D700 (${formatCurrencyBRL(vlIcms)}) difere da soma dos D730 (${formatCurrencyBRL(sumVlIcms)}).`,
+          pvaRuleId: 'REGRA_D700_VL_ICMS_ANALIT',
+          pvaGuidance: rule?.guidance,
+          difference: { expected: sumVlIcms, found: vlIcms, fieldName: 'VL_ICMS' },
+          canFix: true,
+          fixAction: 'sync_d700_totals',
+          relatedLines: [d700.lineNumber, ...d730List.map(l => l.lineNumber)],
+        });
+      }
+
+      // REGRA_D730_SOMA_VL_OPR
+      const hasNonTaxableOrExtras = vlServNt > 0.01 || vlTerc > 0.01 || vlDa > 0.01 || ded > 0.01 || vlDesc > 0.01;
+      if (sumVlOpr - vlDoc > 0.05 || (!hasNonTaxableOrExtras && Math.abs(sumVlOpr - vlDoc) > 0.05)) {
+        const rule = getPvaRule('REGRA_D730_SOMA_VL_OPR');
+        issues.push({
+          id: `PVA_REGRA_D730_SOMA_VL_OPR_${d700.lineNumber}`,
+          severity: sumVlOpr - vlDoc > 0.05 ? 'ERRO' : 'ADVERTENCIA',
+          code: 'REGRA_D730_SOMA_VL_OPR',
+          record: 'D730',
+          line: d730List[0].lineNumber,
+          field: 'VL_OPR',
+          message: `NFCom #${numDoc} (D700/D730): Soma de VL_OPR nos registros D730 (${formatCurrencyBRL(sumVlOpr)}) difere de VL_DOC no D700 (${formatCurrencyBRL(vlDoc)}).`,
+          pvaRuleId: 'REGRA_D730_SOMA_VL_OPR',
+          pvaGuidance: rule?.guidance,
+          difference: { expected: vlDoc, found: sumVlOpr, fieldName: 'VL_OPR' },
+          relatedLines: [d700.lineNumber, ...d730List.map(l => l.lineNumber)],
+        });
+      }
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.reg === 'D700') {
+      if (currentD700Line) {
+        validateNfcomWithPvaRules(currentD700Line, currentD730s);
+      }
+      currentD700Line = line;
+      currentD730s = [];
+    } else if (line.reg === 'D730') {
+      if (currentD700Line) {
+        currentD730s.push(line);
+      }
+    } else if (['D750', 'D990', 'E001', '1001', 'C001'].includes(line.reg) || !line.reg.startsWith('D')) {
+      if (currentD700Line) {
+        validateNfcomWithPvaRules(currentD700Line, currentD730s);
+        currentD700Line = null;
+        currentD730s = [];
+      }
+    }
+  }
+  if (currentD700Line) {
+    validateNfcomWithPvaRules(currentD700Line, currentD730s);
   }
 
   // ========================================================================
@@ -1473,6 +1903,59 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   }
   if (currentK290) {
     checkK290WithPvaRules(currentK290, currentK291Codes, currentK292List);
+  }
+
+  // ========================================================================
+  // 8.5 VALIDAÇÃO DO BLOCO 1 - OPERAÇÕES DE PAGAMENTO (1600 e 1601)
+  // ========================================================================
+  const r1601List = regMap.get('1601') || [];
+  for (const r1601 of r1601List) {
+    const codPartIp = (r1601.fields[0] || '').trim();
+    const codPartIt = (r1601.fields[1] || '').trim();
+
+    if (codPartIp && !participantMap.has(codPartIp)) {
+      issues.push({
+        id: `1601_PART_IP_${r1601.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-1601-PART-IP',
+        pvaRuleId: 'REGRA_1601_PARTICIPANTE_IP',
+        pvaGuidance: 'O participante (Instituição de Pagamento) informado no registro 1601 deve estar previamente cadastrado no registro 0150.',
+        record: '1601',
+        line: r1601.lineNumber,
+        field: '2 - COD_PART_IP',
+        message: `Registro 1601: Instituição de Pagamento [${codPartIp}] não cadastrada no registro 0150.`,
+      });
+    }
+
+    if (codPartIt && !participantMap.has(codPartIt)) {
+      issues.push({
+        id: `1601_PART_IT_${r1601.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-1601-PART-IT',
+        pvaRuleId: 'REGRA_1601_PARTICIPANTE_IT',
+        pvaGuidance: 'O participante (Intermediador da Transação) informado no registro 1601 deve estar previamente cadastrado no registro 0150.',
+        record: '1601',
+        line: r1601.lineNumber,
+        field: '3 - COD_PART_IT',
+        message: `Registro 1601: Intermediador da Transação [${codPartIt}] não cadastrado no registro 0150.`,
+      });
+    }
+  }
+
+  const r1600List = regMap.get('1600') || [];
+  for (const r1600 of r1600List) {
+    const codPart = (r1600.fields[0] || '').trim();
+    if (codPart && !participantMap.has(codPart)) {
+      issues.push({
+        id: `1600_PART_${r1600.lineNumber}`,
+        severity: 'ERRO',
+        code: 'REG-1600-PART',
+        record: '1600',
+        line: r1600.lineNumber,
+        field: '2 - COD_PART',
+        message: `Registro 1600: Administradora de Cartão [${codPart}] não cadastrada no registro 0150.`,
+      });
+    }
   }
 
   // ========================================================================
