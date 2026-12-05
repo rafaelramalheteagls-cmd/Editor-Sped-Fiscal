@@ -1,8 +1,7 @@
+import { FiscalDialog } from './FiscalDialog';
 import React, { useState, useMemo } from 'react';
 import {
   X,
-  ArrowDownLeft,
-  ArrowUpRight,
   Sparkles,
   Layers,
   CheckCircle2,
@@ -33,6 +32,8 @@ import {
   extractContabilItems,
   extractUsoConsumoItems,
   groupInvoicesByC100,
+  hasMultipleIcmsAssessments,
+  MULTIPLE_ICMS_ASSESSMENTS_NOTICE,
   CFOP_USO_CONSUMO_ENTRADA,
   CFOP_CONTABIL_ENTRADA,
   CFOP_CONTABIL_SAIDA
@@ -43,7 +44,7 @@ interface IcmsCstAdjustModalProps {
   isOpen: boolean;
   onClose: () => void;
   lines: SpedLine[];
-  currentSelectedDocNum?: string;
+  currentSelectedInvoiceId?: number;
   onApplyAdjustment: (result: FiscalSyncResult, description: string) => void;
 }
 
@@ -51,15 +52,17 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   isOpen,
   onClose,
   lines,
-  currentSelectedDocNum,
+  currentSelectedInvoiceId,
   onApplyAdjustment,
 }) => {
   // Primary Tab: '0' = Entradas, '1' = Saídas
-  const [activeOper, setActiveOper] = useState<'0' | '1'>('0');
+  const [activeOper, setActiveOper] = useState<'0' | '1'>(() =>
+    lines.find(line => line.reg === 'C100' && line.id === currentSelectedInvoiceId)?.fields[0] === '1' ? '1' : '0'
+  );
 
   // Scope: 'ALL' or 'SELECTED_INVOICE'
-  const [scope, setScope] = useState<'ALL' | 'SELECTED_INVOICE'>('ALL');
-  const [selectedDocNum, setSelectedDocNum] = useState<string>(currentSelectedDocNum || '');
+  const [scope, setScope] = useState<'ALL' | 'SELECTED_INVOICE'>(currentSelectedInvoiceId === undefined ? 'ALL' : 'SELECTED_INVOICE');
+  const [selectedId, setSelectedId] = useState(currentSelectedInvoiceId);
 
   // Quick Action Toggles for Active Scope
   const [reconcileCst, setReconcileCst] = useState<boolean>(true);
@@ -84,14 +87,17 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
   const activeInvoices = activeOper === '0' ? entradasInvoices : saidasInvoices;
 
-  // Set default selectedDocNum if not set
-  React.useEffect(() => {
-    if (currentSelectedDocNum) {
-      setSelectedDocNum(currentSelectedDocNum);
-    } else if (activeInvoices.length > 0 && !selectedDocNum) {
-      setSelectedDocNum(activeInvoices[0].docNum);
-    }
-  }, [currentSelectedDocNum, activeInvoices, selectedDocNum]);
+  const selectedInvoice = activeInvoices.find(inv => inv.c100Line.id === selectedId);
+  const selectedInvoiceId = selectedInvoice?.c100Line.id;
+  const selectedDocNum = selectedInvoice?.docNum;
+  const selectedInvoiceItems = useMemo(() => new Set(selectedInvoice?.c170Lines.map(line => line.id)), [selectedInvoice]);
+
+  const changeOperation = (operation: '0' | '1') => {
+    if (operation === activeOper) return;
+    setActiveOper(operation);
+    setSelectedId(undefined);
+    setSelectedContabilLineIds([]);
+  };
 
   // Extract items for Contábil table
   const contabilItems = useMemo(() => {
@@ -100,11 +106,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
   // Filtered by selected invoice if in SELECTED_INVOICE mode
   const displayedContabilItems = useMemo(() => {
-    if (scope === 'SELECTED_INVOICE' && selectedDocNum) {
-      return contabilItems.filter(item => item.docNum === selectedDocNum);
-    }
-    return contabilItems;
-  }, [contabilItems, scope, selectedDocNum]);
+    return scope === 'SELECTED_INVOICE'
+      ? contabilItems.filter(item => selectedInvoiceItems.has(item.lineId)) : contabilItems;
+  }, [contabilItems, scope, selectedInvoiceItems]);
 
   // Extract Uso e Consumo items (Entradas)
   const usoConsumoItems = useMemo(() => {
@@ -112,11 +116,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   }, [lines]);
 
   const displayedUsoConsumoItems = useMemo(() => {
-    if (scope === 'SELECTED_INVOICE' && selectedDocNum) {
-      return usoConsumoItems.filter(item => item.docNum === selectedDocNum);
-    }
-    return usoConsumoItems;
-  }, [usoConsumoItems, scope, selectedDocNum]);
+    return scope === 'SELECTED_INVOICE'
+      ? usoConsumoItems.filter(item => selectedInvoiceItems.has(item.lineId)) : usoConsumoItems;
+  }, [usoConsumoItems, scope, selectedInvoiceItems]);
 
   // Checkbox select all/none for Contabil
   const handleToggleSelectAllContabil = () => {
@@ -145,7 +147,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
     return {
       indOper: activeOper,
       scope,
-      selectedDocNum: scope === 'SELECTED_INVOICE' ? selectedDocNum : undefined,
+      selectedInvoiceId: scope === 'SELECTED_INVOICE' ? selectedInvoiceId : undefined,
       reconcileCst00and60: reconcileCst,
       reconcileCst: reconcileCst,
       convertCst010And070To060: reconcileCst && convertCst010And070To060,
@@ -160,7 +162,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   }, [
     activeOper,
     scope,
-    selectedDocNum,
+    selectedInvoiceId,
     reconcileCst,
     convertCst010And070To060,
     adjustCfopSt,
@@ -194,7 +196,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
     } else {
       setExpandedInvoices(new Set());
     }
-  }, [previewResult?.modifiedInvoices?.length, activeOper, scope, selectedDocNum]);
+  }, [previewResult?.modifiedInvoices?.length, activeOper, scope, selectedInvoiceId]);
 
   const toggleInvoiceExpand = (c100Idx: number) => {
     setExpandedInvoices(prev => {
@@ -260,88 +262,50 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   const standardAliqs = [18, 17, 12, 7, 20, 0];
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-150">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl max-w-5xl w-full flex flex-col max-h-[92vh] border border-slate-200 dark:border-slate-800 overflow-hidden text-slate-800 dark:text-slate-100 transition-colors">
-        
+    <FiscalDialog label="Ajustar ICMS e CFOP" onClose={onClose}>
+      <div className="fiscal-dialog-panel dialog-body icms-adjust flex flex-col" style={{ width: 'min(64rem, calc(100vw - 1rem))' }}>
+
         {/* Modal Header */}
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/80 dark:bg-slate-800/80">
+        <div className="fiscal-dialog-header flex items-start justify-between gap-3">
           <div className="flex items-center space-x-3">
-            <div className="p-2.5 rounded-xl bg-emerald-600 text-white shadow-xs">
+            <div className="fiscal-brand-mark">
               <Layers className="w-5 h-5" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 tracking-tight">
-                Reconciliação e Ajuste Fiscal (C170, C190 e C100)
+              <h2 className="text-base font-bold text-(--ink) tracking-tight">
+                Ajustar ICMS e CFOP
               </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Sincroniza CFOP e ICMS por CST, zera consumo e bonificações contábeis, recria analítico C190 e totaliza C100
+              <p className="text-xs text-(--muted)">
+                Revise os efeitos nos registros C100, C170 e C190 antes de aplicar.
               </p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-700/60 transition cursor-pointer"
-          >
+          <button type="button" aria-label="Fechar" onClick={onClose} className="fiscal-icon-button shrink-0">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Primary Tabs: Entradas vs Saídas */}
-        <div className="px-6 pt-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex space-x-2">
-            <button
-              onClick={() => {
-                setActiveOper('0');
-                setSelectedContabilLineIds([]);
-              }}
-              className={`flex items-center space-x-2 px-5 py-2.5 rounded-t-xl text-xs font-bold border-b-2 transition cursor-pointer ${
-                activeOper === '0'
-                  ? 'border-emerald-600 text-emerald-700 dark:text-emerald-400 bg-emerald-50/60 dark:bg-emerald-950/40'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-              }`}
-            >
-              <ArrowDownLeft className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>📥 Aba Entradas (Aquisições / Compras)</span>
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
-                {entradasInvoices.length} NFs
-              </span>
+        <div className="fiscal-row justify-between px-4 sm:px-6 py-3 border-b border-(--line) shrink-0">
+          <div className="fiscal-switch" role="group" aria-label="Tipo de operação">
+            <button type="button" aria-pressed={activeOper === '0'} onClick={() => changeOperation('0')}>
+              Entradas <span className="fiscal-muted tabular-nums">{entradasInvoices.length}</span>
             </button>
-
-            <button
-              onClick={() => {
-                setActiveOper('1');
-                setSelectedContabilLineIds([]);
-              }}
-              className={`flex items-center space-x-2 px-5 py-2.5 rounded-t-xl text-xs font-bold border-b-2 transition cursor-pointer ${
-                activeOper === '1'
-                  ? 'border-indigo-600 text-indigo-700 dark:text-indigo-400 bg-indigo-50/60 dark:bg-indigo-950/40'
-                  : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-              }`}
-            >
-              <ArrowUpRight className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              <span>📤 Aba Saídas (Vendas / Remessas)</span>
-              <span className="px-1.5 py-0.5 rounded-full text-[10px] bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-mono">
-                {saidasInvoices.length} NFs
-              </span>
+            <button type="button" aria-pressed={activeOper === '1'} onClick={() => changeOperation('1')}>
+              Saídas <span className="fiscal-muted tabular-nums">{saidasInvoices.length}</span>
             </button>
-          </div>
-
-          <div className="text-[11px] text-slate-500 dark:text-slate-400 hidden md:block">
-            {activeOper === '0' ? (
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium">Foco em crédito de entradas, uso/consumo e bonificações</span>
-            ) : (
-              <span className="text-indigo-700 dark:text-indigo-400 font-medium">Foco em débitos de ICMS, ST (5405/6405) e bonificações</span>
-            )}
           </div>
         </div>
 
         {/* Modal Body */}
-        <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
-          
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-6 py-4 space-y-4">
+          {hasMultipleIcmsAssessments(lines) && (
+            <p className="text-xs text-amber-800 dark:text-amber-300">{MULTIPLE_ICMS_ASSESSMENTS_NOTICE}</p>
+          )}
+
           {/* Scope Selector Bar */}
-          <div className="p-3 bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 rounded-xl flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center space-x-4 text-xs font-medium text-slate-700 dark:text-slate-300">
-              <span className="text-slate-500 dark:text-slate-400 font-semibold uppercase tracking-wider text-[10px]">
+          <div className="p-3 bg-(--subtle) border border-(--line) rounded-xl flex flex-wrap items-center justify-between gap-3">
+            <div className="fiscal-row text-xs font-medium">
+              <span className="text-(--muted) font-semibold uppercase tracking-wider text-[10px]">
                 Escopo de Aplicação:
               </span>
               <label className="flex items-center space-x-1.5 cursor-pointer">
@@ -349,8 +313,8 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   type="radio"
                   name="scope"
                   checked={scope === 'ALL'}
-                  onChange={() => setScope('ALL')}
-                  className="text-emerald-600 focus:ring-emerald-500"
+                  onChange={() => { setScope('ALL'); setSelectedContabilLineIds([]); }}
+                  className="accent-(--accent)"
                 />
                 <span>Todas as notas de {activeOper === '0' ? 'Entrada' : 'Saída'} ({activeInvoices.length} NFs)</span>
               </label>
@@ -359,8 +323,8 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   type="radio"
                   name="scope"
                   checked={scope === 'SELECTED_INVOICE'}
-                  onChange={() => setScope('SELECTED_INVOICE')}
-                  className="text-emerald-600 focus:ring-emerald-500"
+                  onChange={() => { setScope('SELECTED_INVOICE'); setSelectedContabilLineIds([]); }}
+                  className="accent-(--accent)"
                 />
                 <span>Apenas Nota Fiscal Selecionada</span>
               </label>
@@ -368,15 +332,20 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
             {scope === 'SELECTED_INVOICE' && (
               <div className="flex items-center space-x-2">
-                <span className="text-xs text-slate-500 dark:text-slate-400">Nota:</span>
+                <span className="text-xs text-(--muted)">Nota:</span>
                 <select
-                  value={selectedDocNum}
-                  onChange={(e) => setSelectedDocNum(e.target.value)}
-                  className="text-xs bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1 font-mono font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  value={selectedInvoiceId ?? ''}
+                  onChange={(e) => {
+                    setSelectedId(e.target.value ? Number(e.target.value) : undefined);
+                    setSelectedContabilLineIds([]);
+                  }}
+                  className="fiscal-input font-mono"
+                  aria-label="Nota fiscal"
                 >
+                  {!selectedInvoice && <option value="">Selecione uma nota</option>}
                   {activeInvoices.map(inv => (
-                    <option key={inv.c100Index} value={inv.docNum}>
-                      NF #{inv.docNum} {inv.dtDoc ? `(${inv.dtDoc})` : ''} - Part: {inv.codPart || 'N/A'} ({inv.c170Lines.length} itens)
+                    <option key={inv.c100Line.id} value={inv.c100Line.id}>
+                      NF #{inv.docNum} · série {inv.c100Line.fields[5] || '—'} {inv.dtDoc ? `(${inv.dtDoc})` : ''} - Part: {inv.codPart || 'N/A'} ({inv.c170Lines.length} itens)
                     </option>
                   ))}
                 </select>
@@ -386,23 +355,19 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
           {/* Action Cards Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            
+
             {/* Card 1: Reconciliação CST 00 / 60 e CFOP ST */}
-            <div className={`p-4 rounded-xl border transition ${
-              reconcileCst
-                ? 'bg-white dark:bg-slate-800/90 border-emerald-300 dark:border-emerald-700/80 shadow-xs ring-1 ring-emerald-100 dark:ring-emerald-950'
-                : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 opacity-80'
-            }`}>
+            <div className="fiscal-panel p-4">
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center space-x-2">
-                  <div className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300">
+                  <div className="p-1.5 rounded-lg bg-(--selected) text-(--accent)">
                     <Sparkles className="w-4 h-4" />
                   </div>
                   <div>
-                    <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                    <h3 className="text-xs font-bold text-(--ink)">
                       Reconciliação CST 00 & CST 60
                     </h3>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    <p className="text-[11px] text-(--muted)">
                       {activeOper === '0'
                         ? 'Ajusta 1102 <-> 1403 e 2102 <-> 2403 (CST 00/20 <-> CST 60)'
                         : 'Ajusta 5102 <-> 5405 e 6102 <-> 6403/6405 (CST 00/20 <-> CST 60)'}
@@ -411,48 +376,49 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                 </div>
                 <input
                   type="checkbox"
+                  aria-label="Reconciliação CST 00 e CST 60"
                   checked={reconcileCst}
                   onChange={(e) => setReconcileCst(e.target.checked)}
-                  className="rounded text-emerald-600 focus:ring-emerald-500 h-4 w-4 cursor-pointer"
+                  className="rounded accent-(--accent) h-4 w-4 cursor-pointer"
                 />
               </div>
 
               {reconcileCst && (
-                <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-700/80 text-xs">
+                <div className="space-y-3 pt-2 border-t border-(--line) text-xs">
                   <label className="flex items-center space-x-2 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={adjustCfopSt}
                       onChange={(e) => setAdjustCfopSt(e.target.checked)}
-                      className="rounded text-emerald-600 focus:ring-emerald-500"
+                      className="rounded accent-(--accent)"
                     />
-                    <span className="text-slate-700 dark:text-slate-300">
+                    <span className="text-(--ink)">
                       Alternar CFOP ST (1403/2403) para própria (1102/2102) quando CST for 00/20, e de própria para ST quando CST for 60/10
                     </span>
                   </label>
 
-                  <label className="flex items-start space-x-2 cursor-pointer bg-slate-50 dark:bg-slate-900/60 p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100/70 dark:hover:bg-slate-900 transition">
+                  <label className="flex items-start space-x-2 cursor-pointer bg-(--subtle) p-2 rounded-lg border border-(--line) hover:bg-(--selected) transition">
                     <input
                       type="checkbox"
                       checked={convertCst010And070To060}
                       onChange={(e) => setConvertCst010And070To060(e.target.checked)}
-                      className="rounded text-emerald-600 focus:ring-emerald-500 mt-0.5"
+                      className="rounded accent-(--accent) mt-0.5"
                     />
                     <div>
-                      <span className="text-slate-800 dark:text-slate-200 font-semibold block">
+                      <span className="text-(--ink) font-semibold block">
                         Converter CST 010 e 070 para 060 (ST)
                       </span>
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                      <span className="text-[11px] text-(--muted) block">
                         Zera a Base e o Valor do ICMS próprio e adequa o CFOP para ST se a opção de alternar CFOP estiver ativa.
                       </span>
                     </div>
                   </label>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    <label className="block text-[11px] font-semibold text-(--ink) mb-1">
                       Alíquota Padrão para CST 00 (aplicada se houver alteração de CFOP ou CST):
                     </label>
-                    <p className="text-[10px] text-slate-500 dark:text-slate-400 mb-2">
+                    <p className="text-[10px] text-(--muted) mb-2">
                       Itens com CST 00 que não sofrerem alteração de CFOP/CST manterão seus valores originais intactos.
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -460,35 +426,37 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                         <button
                           key={aliq}
                           type="button"
+                          aria-pressed={defaultAliq00 === aliq}
                           onClick={() => {
                             setDefaultAliq00(aliq);
                             setCustomAliqStr(String(aliq));
                           }}
                           className={`px-2 py-1 rounded text-xs font-mono font-medium border transition cursor-pointer ${
                             defaultAliq00 === aliq
-                              ? 'bg-emerald-600 text-white border-emerald-600'
-                              : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                              ? 'bg-(--selected) text-(--accent) border-(--line)'
+                              : 'bg-(--surface) text-(--ink) border-(--line) hover:bg-(--selected)'
                           }`}
                         >
                           {aliq}%
                         </button>
                       ))}
                       <div className="flex items-center space-x-1 ml-1">
-                        <span className="text-[11px] text-slate-400">Outra:</span>
+                        <span className="text-[11px] text-(--muted)">Outra:</span>
                         <input
                           type="number"
+                          aria-label="Outra alíquota"
                           value={customAliqStr}
                           onChange={(e) => {
                             setCustomAliqStr(e.target.value);
                             const val = parseFloat(e.target.value);
                             if (!isNaN(val) && val >= 0) setDefaultAliq00(val);
                           }}
-                          className="w-14 text-xs font-mono px-1.5 py-0.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded focus:ring-1 focus:ring-emerald-500 text-center"
+                          className="w-14 text-xs font-mono px-1.5 py-0.5 bg-(--surface) text-(--ink) border border-(--line) rounded text-center"
                           min="0"
                           max="100"
                           step="0.5"
                         />
-                        <span className="text-xs text-slate-500 dark:text-slate-400">%</span>
+                        <span className="text-xs text-(--muted)">%</span>
                       </div>
                     </div>
                   </div>
@@ -498,40 +466,37 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
             {/* Card 2: Uso e Consumo (exclusivo Entradas) OU Info em Saídas */}
             {activeOper === '0' ? (
-              <div className={`p-4 rounded-xl border transition ${
-                zeroUsoConsumo
-                  ? 'bg-white dark:bg-slate-800/90 border-amber-300 dark:border-amber-700/80 shadow-xs ring-1 ring-amber-100 dark:ring-amber-950'
-                  : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 opacity-80'
-              }`}>
+              <div className="fiscal-panel p-4">
                 <div className="flex items-center justify-between mb-3">
                   <div className="flex items-center space-x-2">
-                    <div className="p-1.5 rounded-lg bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300">
+                    <div className="p-1.5 rounded-lg bg-(--selected) text-(--attention)">
                       <Building2 className="w-4 h-4" />
                     </div>
                     <div>
-                      <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      <h3 className="text-xs font-bold text-(--ink)">
                         Zerar ICMS de Uso e Consumo
                       </h3>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      <p className="text-[11px] text-(--muted)">
                         CFOPs 1556, 2556, 1407 e 2407 ({displayedUsoConsumoItems.length} item(ns) encontrados)
                       </p>
                     </div>
                   </div>
                   <input
                     type="checkbox"
+                    aria-label="Zerar ICMS de uso e consumo"
                     checked={zeroUsoConsumo}
                     onChange={(e) => setZeroUsoConsumo(e.target.checked)}
-                    className="rounded text-amber-600 focus:ring-amber-500 h-4 w-4"
+                    className="rounded accent-(--accent) h-4 w-4"
                   />
                 </div>
 
                 {zeroUsoConsumo && (
-                  <div className="space-y-2 pt-2 border-t border-slate-100 text-xs">
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  <div className="space-y-2 pt-2 border-t border-(--line) text-xs">
+                    <p className="text-[11px] text-(--muted)">
                       Zera a Base de Cálculo, Alíquota e Valor do ICMS conforme legislação tributária (sem direito a crédito).
                     </p>
                     <div className="pt-1">
-                      <span className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      <span className="block text-[11px] font-semibold text-(--ink) mb-1.5">
                         Tratamento do CST em Uso/Consumo:
                       </span>
                       <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
@@ -541,10 +506,10 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                             name="usoConsumoCstMode"
                             checked={usoConsumoCstMode === 'SET_090'}
                             onChange={() => setUsoConsumoCstMode('SET_090')}
-                            className="text-amber-600 focus:ring-amber-500"
+                            className="accent-(--accent)"
                           />
-                          <span className="text-slate-800 dark:text-slate-200 font-medium">Alterar CST para 090 (Outras)</span>
-                          <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-100 dark:bg-emerald-950 px-1.5 py-0.5 rounded">
+                          <span className="text-(--ink) font-medium">Alterar CST para 090 (Outras)</span>
+                          <span className="text-[10px] font-bold text-(--accent) bg-(--selected) px-1.5 py-0.5 rounded">
                             Recomendado PVA
                           </span>
                         </label>
@@ -554,9 +519,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                             name="usoConsumoCstMode"
                             checked={usoConsumoCstMode === 'KEEP'}
                             onChange={() => setUsoConsumoCstMode('KEEP')}
-                            className="text-amber-600 focus:ring-amber-500"
+                            className="accent-(--accent)"
                           />
-                          <span className="text-slate-700 dark:text-slate-300">Manter CST original</span>
+                          <span className="text-(--ink)">Manter CST original</span>
                         </label>
                       </div>
                     </div>
@@ -564,29 +529,29 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                 )}
               </div>
             ) : (
-              <div className="p-4 rounded-xl border border-indigo-200 bg-indigo-50/40 flex flex-col justify-between">
+              <div className="p-4 rounded-xl border border-(--line) bg-(--selected) flex flex-col justify-between">
                 <div>
                   <div className="flex items-center space-x-2 mb-2">
-                    <div className="p-1.5 rounded-lg bg-indigo-100 text-indigo-800">
+                    <div className="p-1.5 rounded-lg bg-(--selected) text-(--accent)">
                       <Receipt className="w-4 h-4" />
                     </div>
-                    <h3 className="text-xs font-bold text-slate-900">
+                    <h3 className="text-xs font-bold text-(--ink)">
                       Regras Especializadas de Saídas
                     </h3>
                   </div>
-                  <p className="text-xs text-slate-600 leading-relaxed">
+                  <p className="text-xs text-(--muted) leading-relaxed">
                     Nas operações de saída, itens tributados com CST 60 migram automaticamente para o CFOP ST (5405/6405) e têm o ICMS próprio zerado, garantindo conformidade fiscal na EFD.
                   </p>
                 </div>
-                <div className="mt-3 text-[11px] text-indigo-800 bg-indigo-100/60 p-2 rounded-lg font-medium">
-                  💡 Bonificações e outras remessas (5910/6910/5949/6949) podem ser marcadas individualmente na tabela abaixo.
+                <div className="mt-3 text-[11px] text-(--accent) bg-(--selected) p-2 rounded-lg font-medium">
+                  Bonificações e outras remessas (5910/6910/5949/6949) podem ser marcadas individualmente na tabela abaixo.
                 </div>
               </div>
             )}
           </div>
 
           {/* Section: Bonificações e Outras Operações (Seleção Contábil Granular) */}
-          <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3">
+          <div className="fiscal-panel p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center space-x-2">
                 <input
@@ -594,33 +559,30 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   id="zeroContabilToggle"
                   checked={zeroContabil}
                   onChange={(e) => {
-                    const checked = e.target.checked;
-                    setZeroContabil(checked);
-                    if (checked && selectedContabilLineIds.length === 0) {
-                      // Pre-select all displayed by default
-                      setSelectedContabilLineIds(displayedContabilItems.map(i => i.lineId));
-                    }
+                    setZeroContabil(e.target.checked);
+                    if (!e.target.checked) setSelectedContabilLineIds([]);
                   }}
-                  className="rounded text-emerald-600 focus:ring-emerald-500 h-4 w-4"
+                  className="rounded accent-(--accent) h-4 w-4"
                 />
                 <label htmlFor="zeroContabilToggle" className="cursor-pointer">
-                  <span className="text-xs font-bold text-slate-900">
+                  <span className="text-xs font-bold text-(--ink)">
                     Zerar ICMS em Bonificações e Outras {activeOper === '0' ? 'Entradas (1910, 2910, 1949, 2949)' : 'Saídas (5910, 6910, 5949, 6949)'}
                   </span>
-                  <span className="text-[11px] text-slate-500 block">
-                    Seleção contábil granular: confira e marque exatamente quais itens devem ser zerados
+                  <span className="text-[11px] text-(--muted) block">
+                    Marque os itens que devem ser ajustados.
                   </span>
                 </label>
               </div>
 
               {zeroContabil && (
-                <div className="flex items-center space-x-3 text-xs">
+                <div className="fiscal-row text-xs">
                   <div className="flex items-center space-x-1.5">
-                    <span className="text-[11px] text-slate-500">CST destino:</span>
+                    <span className="text-[11px] text-(--muted)">CST destino:</span>
                     <select
                       value={contabilCstMode}
                       onChange={(e) => setContabilCstMode(e.target.value as any)}
-                      className="bg-white border border-slate-300 rounded px-2 py-0.5 text-xs text-slate-700"
+                      className="fiscal-input"
+                      aria-label="CST de destino"
                     >
                       <option value="KEEP">Manter CST atual</option>
                       <option value="SET_090">Alterar para 090 (Outras)</option>
@@ -631,7 +593,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   <button
                     type="button"
                     onClick={handleToggleSelectAllContabil}
-                    className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-slate-200 hover:bg-slate-300 text-slate-700 font-medium transition text-xs"
+                    className="fiscal-button"
                   >
                     {displayedContabilItems.length > 0 && displayedContabilItems.every(i => selectedContabilLineIds.includes(i.lineId)) ? (
                       <>
@@ -640,7 +602,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                       </>
                     ) : (
                       <>
-                        <CheckSquare className="w-3.5 h-3.5 text-emerald-600" />
+                        <CheckSquare className="w-3.5 h-3.5 text-(--accent)" />
                         <span>Marcar Todos</span>
                       </>
                     )}
@@ -651,13 +613,13 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
             {/* Granular Items Table */}
             {displayedContabilItems.length === 0 ? (
-              <div className="py-6 text-center text-xs text-slate-400 bg-white rounded-lg border border-slate-200">
+              <div className="py-6 text-center text-xs text-(--muted) bg-(--surface) rounded-lg border border-(--line)">
                 Nenhum item com CFOP {activeOper === '0' ? '1910, 2910, 1949 ou 2949' : '5910, 6910, 5949 ou 6949'} encontrado no escopo selecionado.
               </div>
             ) : (
-              <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-200 bg-white">
-                <table className="min-w-full text-xs text-left">
-                  <thead className="bg-slate-100 text-slate-700 sticky top-0 font-semibold border-b border-slate-200 z-10">
+              <div className="fiscal-scroll max-h-56 rounded-md border border-(--line)">
+                <table className="fiscal-table text-left">
+                  <thead className="bg-(--subtle) text-(--ink) sticky top-0 font-semibold border-b border-(--line) z-10">
                     <tr>
                       <th className="p-2 w-8 text-center">
                         <input
@@ -665,7 +627,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                           disabled={!zeroContabil}
                           checked={displayedContabilItems.length > 0 && displayedContabilItems.every(i => selectedContabilLineIds.includes(i.lineId))}
                           onChange={handleToggleSelectAllContabil}
-                          className="rounded text-emerald-600 focus:ring-emerald-500"
+                          className="rounded accent-(--accent)"
                         />
                       </th>
                       <th className="p-2">NF</th>
@@ -679,14 +641,14 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                       <th className="p-2 text-right">Valor ICMS</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className="divide-y divide-(--line)">
                     {displayedContabilItems.map(item => {
                       const isSelected = selectedContabilLineIds.includes(item.lineId);
                       return (
                         <tr
                           key={item.lineId}
-                          className={`hover:bg-slate-50 transition cursor-pointer ${
-                            isSelected && zeroContabil ? 'bg-amber-50/50' : ''
+                          className={`hover:bg-(--selected) transition cursor-pointer ${
+                            isSelected && zeroContabil ? 'bg-(--selected)' : ''
                           }`}
                           onClick={() => {
                             if (zeroContabil) handleToggleSingleContabil(item.lineId);
@@ -698,35 +660,35 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                               disabled={!zeroContabil}
                               checked={isSelected}
                               onChange={() => handleToggleSingleContabil(item.lineId)}
-                              className="rounded text-emerald-600 focus:ring-emerald-500"
+                              className="rounded accent-(--accent)"
                             />
                           </td>
-                          <td className="p-2 font-mono font-medium text-slate-800">
+                          <td className="p-2 font-mono font-medium text-(--ink)">
                             #{item.docNum}
                           </td>
-                          <td className="p-2 font-mono text-slate-500 max-w-[80px] truncate" title={item.codPart}>
+                          <td className="p-2 font-mono text-(--muted) max-w-[80px] truncate" title={item.codPart}>
                             {item.codPart || '-'}
                           </td>
-                          <td className="p-2 text-center font-mono font-semibold text-indigo-700 bg-indigo-50/60 rounded">
+                          <td className="p-2 text-center font-mono font-semibold">
                             {item.cfop}
                           </td>
-                          <td className="p-2 text-center font-mono text-slate-700">
+                          <td className="p-2 text-center font-mono text-(--ink)">
                             {item.cstIcms || '-'}
                           </td>
                           <td className="p-2 max-w-[200px] truncate" title={item.descrItem || item.codItem}>
-                            <span className="font-mono text-slate-400 mr-1">[{item.codItem}]</span>
-                            <span className="text-slate-800">{item.descrItem || 'Item sem descrição'}</span>
+                            <span className="font-mono text-(--muted) mr-1">[{item.codItem}]</span>
+                            <span className="text-(--ink)">{item.descrItem || 'Item sem descrição'}</span>
                           </td>
-                          <td className="p-2 text-right font-mono text-slate-700">
+                          <td className="p-2 text-right font-mono text-(--ink)">
                             {formatCurrencyBRL(item.vlItem)}
                           </td>
-                          <td className="p-2 text-right font-mono text-slate-700">
+                          <td className="p-2 text-right font-mono text-(--ink)">
                             {formatCurrencyBRL(item.vlBcIcms)}
                           </td>
-                          <td className="p-2 text-right font-mono text-slate-500">
+                          <td className="p-2 text-right font-mono text-(--muted)">
                             {item.aliqIcms ? `${item.aliqIcms}%` : '-'}
                           </td>
-                          <td className="p-2 text-right font-mono font-bold text-slate-900">
+                          <td className="p-2 text-right font-mono font-bold text-(--ink)">
                             {formatCurrencyBRL(item.vlIcms)}
                           </td>
                         </tr>
@@ -737,119 +699,81 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
               </div>
             )}
             {zeroContabil && (
-              <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+              <div className="flex items-center justify-between text-[11px] text-(--muted) px-1">
                 <span>
                   <strong>{selectedContabilLineIds.filter(id => displayedContabilItems.some(i => i.lineId === id)).length}</strong> de {displayedContabilItems.length} item(ns) contábeis marcados para zeramento.
                 </span>
-                <span className="text-amber-700 font-medium">
+                <span className="text-(--attention) font-medium">
                   Os itens não selecionados preservarão integralmente seus valores.
                 </span>
               </div>
             )}
           </div>
 
-          {/* Real-time Diff / Impact Panel */}
           {previewResult && (
-            <div className="p-4 rounded-xl border border-slate-200 bg-slate-900 text-white shadow-md">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center space-x-2">
-                  <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                  <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                    Impacto e Pré-visualização do Ajuste Fiscal ({activeOper === '0' ? 'Entradas' : 'Saídas'})
-                  </span>
-                </div>
-                <span className="text-xs text-slate-400 font-mono">
-                  Escopo: {scope === 'ALL' ? `Todas as ${activeInvoices.length} NFs` : `NF #${selectedDocNum}`}
+            <section className="fiscal-panel">
+              <div className="fiscal-row justify-between px-4 py-3 border-b border-(--line)">
+                <h3 className="text-sm font-semibold">Impacto do ajuste</h3>
+                <span className="fiscal-muted text-xs">
+                  {scope === 'ALL' ? 'Todas as ' + activeInvoices.length + ' notas' : selectedDocNum
+                    ? 'NF #' + selectedDocNum
+                    : 'Nenhuma nota selecionada'}
                 </span>
               </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700">
-                  <span className="text-slate-400 block text-[10px] uppercase font-semibold">Notas Afetadas</span>
-                  <span className="text-base font-bold font-mono text-emerald-400">
-                    {previewResult.stats.invoicesUpdated}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block">cabeçalhos C100</span>
+              <dl className="overview-amounts">
+                <div>
+                  <dt className="fiscal-muted text-xs">Notas afetadas</dt>
+                  <dd className="font-semibold tabular-nums">{previewResult.stats.invoicesUpdated}</dd>
                 </div>
-
-                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700">
-                  <span className="text-slate-400 block text-[10px] uppercase font-semibold">Itens C170 Ajustados</span>
-                  <span className="text-base font-bold font-mono text-cyan-400">
-                    {previewResult.stats.c170Modified}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block">produtos/serviços</span>
+                <div>
+                  <dt className="fiscal-muted text-xs">Itens C170 ajustados</dt>
+                  <dd className="font-semibold tabular-nums">{previewResult.stats.c170Modified}</dd>
                 </div>
-
-                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700">
-                  <span className="text-slate-400 block text-[10px] uppercase font-semibold">C190 Recalculados</span>
-                  <span className="text-base font-bold font-mono text-amber-400">
-                    {previewResult.stats.c190Regenerated}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block">analíticos agrupados</span>
+                <div>
+                  <dt className="fiscal-muted text-xs">C190 recalculados</dt>
+                  <dd className="font-semibold tabular-nums">{previewResult.stats.c190Regenerated}</dd>
                 </div>
-
-                <div className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700">
-                  <span className="text-slate-400 block text-[10px] uppercase font-semibold">Variação do ICMS</span>
-                  <span className={`text-base font-bold font-mono ${
-                    previewResult.stats.diffIcms < 0
-                      ? 'text-rose-400'
-                      : previewResult.stats.diffIcms > 0
-                      ? 'text-emerald-400'
-                      : 'text-slate-200'
-                  }`}>
-                    {previewResult.stats.diffIcms >= 0 ? '+' : ''}
-                    {formatCurrencyBRL(previewResult.stats.diffIcms)}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block">
+                <div>
+                  <dt className="fiscal-muted text-xs">Variação do ICMS</dt>
+                  <dd className="font-semibold tabular-nums">
+                    {previewResult.stats.diffIcms > 0 ? '+' : ''}{formatCurrencyBRL(previewResult.stats.diffIcms)}
+                  </dd>
+                  <dd className="fiscal-muted text-xs tabular-nums">
                     {formatCurrencyBRL(previewResult.stats.totalIcmsBefore)} → {formatCurrencyBRL(previewResult.stats.totalIcmsAfter)}
-                  </span>
+                  </dd>
                 </div>
-              </div>
-            </div>
+              </dl>
+            </section>
           )}
 
           {/* Seção Detalhada: Notas Fiscais e Itens Afetados (Comparativo De ➔ Para) */}
-          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-xs">
-            {/* Cabeçalho da Seção */}
-            <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center space-x-2.5">
-                <div className={`p-2 rounded-lg ${activeOper === '0' ? 'bg-emerald-100 text-emerald-800' : 'bg-indigo-100 text-indigo-800'}`}>
-                  <Receipt className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="flex items-center space-x-2">
-                    <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
-                      Notas Fiscais e Itens Afetados pelas Alterações Marcadas
-                    </h3>
-                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                      (previewResult?.modifiedInvoices.length || 0) > 0
-                        ? activeOper === '0' ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-indigo-100 text-indigo-800 border border-indigo-200'
-                        : 'bg-slate-200 text-slate-600'
-                    }`}>
-                      {previewResult?.modifiedInvoices.length || 0} nota(s) • {totalModifiedItemsCount} item(ns)
-                    </span>
-                  </div>
-                  <p className="text-[11px] text-slate-500">
-                    Comparativo "De ➔ Para" dos campos CFOP, CST, Base de Cálculo, Alíquota e ICMS antes da aplicação
-                  </p>
-                </div>
+          <div className="fiscal-panel overflow-hidden">
+            <div className="fiscal-row justify-between px-4 py-3 border-b border-(--line)">
+              <div>
+                <h3 className="text-sm font-semibold">Notas e itens afetados</h3>
+                <p className="fiscal-muted text-xs">
+                  {previewResult?.modifiedInvoices.length ?? 0} notas · {totalModifiedItemsCount} itens
+                </p>
               </div>
 
               {/* Controles de Busca e Expansão em Massa */}
-              <div className="flex items-center space-x-2">
+              <div className="fiscal-row">
                 <div className="relative">
-                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-(--muted)" />
                   <input
                     type="text"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Buscar NF, produto, CFOP..."
-                    className="pl-8 pr-6 py-1 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 w-44 sm:w-56 text-slate-800"
+                    placeholder="Nota, produto ou CFOP"
+                    aria-label="Buscar notas e itens afetados"
+                    className="fiscal-input icms-search w-48 sm:w-56"
                   />
                   {searchQuery && (
                     <button
+                      type="button"
+                      aria-label="Limpar busca"
                       onClick={() => setSearchQuery('')}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-(--muted) hover:text-(--muted) text-xs"
                     >
                       ×
                     </button>
@@ -861,15 +785,15 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                     <button
                       type="button"
                       onClick={handleExpandAll}
-                      className="px-2.5 py-1 text-xs font-medium bg-slate-200/80 hover:bg-slate-300 rounded-lg text-slate-700 transition"
+                      className="fiscal-button"
                       title="Expandir todas as notas fiscais"
                     >
-                      Expandir Tudo
+                      Expandir tudo
                     </button>
                     <button
                       type="button"
                       onClick={handleCollapseAll}
-                      className="px-2.5 py-1 text-xs font-medium bg-slate-200/80 hover:bg-slate-300 rounded-lg text-slate-700 transition"
+                      className="fiscal-button"
                       title="Recolher todas as notas fiscais"
                     >
                       Recolher
@@ -880,19 +804,19 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
             </div>
 
             {/* Lista Expansível de Notas Fiscais (Accordion) */}
-            <div className="divide-y divide-slate-200 max-h-[460px] overflow-y-auto">
+            <div className="divide-y divide-(--line) max-h-[460px] overflow-y-auto">
               {(!previewResult?.modifiedInvoices || previewResult.modifiedInvoices.length === 0) ? (
-                <div className="p-8 text-center bg-slate-50/50">
-                  <CheckCircle2 className="w-8 h-8 mx-auto text-emerald-500 mb-2 opacity-80" />
-                  <p className="text-xs font-semibold text-slate-800">
+                <div className="p-8 text-center bg-(--subtle)">
+                  <CheckCircle2 className="w-8 h-8 mx-auto text-(--accent) mb-2 opacity-80" />
+                  <p className="text-xs font-semibold text-(--ink)">
                     Nenhuma nota fiscal ou item será alterado com as opções marcadas
                   </p>
-                  <p className="text-[11px] text-slate-500 mt-1 max-w-md mx-auto">
+                  <p className="text-[11px] text-(--muted) mt-1 max-w-md mx-auto">
                     Todas as notas do escopo selecionado já estão em conformidade com as opções fiscais ativas ou não contêm os CFOPs/CSTs visados.
                   </p>
                 </div>
               ) : filteredModifiedInvoices.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-(--muted)">
                   Nenhuma nota ou item corresponde à busca "{searchQuery}".
                 </div>
               ) : (
@@ -904,44 +828,42 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                       <div
                         onClick={() => toggleInvoiceExpand(inv.c100Index)}
                         className={`p-3.5 flex flex-wrap items-center justify-between gap-2 cursor-pointer transition select-none ${
-                          isExpanded ? 'bg-slate-100/80 border-b border-slate-200' : 'hover:bg-slate-50'
+                          isExpanded ? 'bg-(--subtle) border-b border-(--line)' : 'hover:bg-(--selected)'
                         }`}
                       >
-                        <div className="flex items-center space-x-3">
+                        <div className="fiscal-row">
                           <button
                             type="button"
-                            className="p-1 rounded hover:bg-slate-200/80 text-slate-500 transition"
+                            className="fiscal-icon-button"
+                            aria-label={'Itens da nota ' + inv.docNum}
+                            aria-expanded={isExpanded}
                           >
                             {isExpanded ? (
-                              <ChevronDown className="w-4 h-4 text-slate-700" />
+                              <ChevronDown className="w-4 h-4 text-(--ink) " />
                             ) : (
-                              <ChevronRight className="w-4 h-4 text-slate-400" />
+                              <ChevronRight className="w-4 h-4 text-(--muted)" />
                             )}
                           </button>
 
                           <div className="flex items-center space-x-2">
-                            <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-slate-800 text-white shadow-xs">
+                            <span className="font-mono font-bold text-xs px-2 py-0.5 rounded bg-(--subtle) text-(--ink)">
                               NF #{inv.docNum}
                             </span>
-                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                              inv.indOper === '0'
-                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                : 'bg-indigo-100 text-indigo-800 border border-indigo-200'
-                            }`}>
+                            <span className="fiscal-muted text-xs">
                               {inv.indOper === '0' ? 'Entrada' : 'Saída'}
                             </span>
                           </div>
 
-                          <div className="flex items-center space-x-3 text-xs text-slate-600">
+                          <div className="flex items-center space-x-3 text-xs text-(--muted)">
                             {inv.dtDoc && (
-                              <span className="flex items-center space-x-1 text-slate-500 text-[11px]">
-                                <Calendar className="w-3 h-3 text-slate-400" />
+                              <span className="flex items-center space-x-1 text-(--muted) text-[11px]">
+                                <Calendar className="w-3 h-3 text-(--muted)" />
                                 <span>{formatDateSped(inv.dtDoc)}</span>
                               </span>
                             )}
                             {inv.codPart && (
-                              <span className="flex items-center space-x-1 text-slate-500 text-[11px]" title={inv.codPart}>
-                                <User className="w-3 h-3 text-slate-400" />
+                              <span className="flex items-center space-x-1 text-(--muted) text-[11px]" title={inv.codPart}>
+                                <User className="w-3 h-3 text-(--muted)" />
                                 <span className="font-mono">Part: {inv.codPart}</span>
                               </span>
                             )}
@@ -949,32 +871,32 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                         </div>
 
                         {/* Badges e Resumo da Nota */}
-                        <div className="flex items-center space-x-2 sm:space-x-3 text-xs">
+                        <div className="fiscal-row text-xs">
                           {/* Quantidade de itens alterados */}
-                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-(--selected) text-(--attention) border border-(--line)">
                             {inv.modifiedItems.length} item(ns) alterado(s)
                           </span>
 
                           {/* Analíticos C190 */}
-                          <span className="hidden md:inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono bg-slate-100 text-slate-600 border border-slate-200" title="Analíticos C190">
+                          <span className="hidden md:inline-flex px-2 py-0.5 rounded-full text-[10px] font-mono bg-(--subtle) text-(--muted) border border-(--line)" title="Analíticos C190">
                             C190: {inv.c190BeforeCount} ➔ {inv.c190AfterCount}
                           </span>
 
                           {/* Impacto no ICMS */}
                           <div className="text-right">
-                            <div className="text-[11px] text-slate-500">
+                            <div className="text-[11px] text-(--muted)">
                               ICMS:{' '}
-                              <span className="line-through text-slate-400 font-mono">
+                              <span className="line-through text-(--muted) font-mono">
                                 {formatCurrencyBRL(inv.totalIcmsBefore)}
                               </span>{' '}
-                              ➔{' '}
-                              <span className="font-bold text-slate-800 font-mono">
+                              →{' '}
+                              <span className="font-bold text-(--ink) font-mono">
                                 {formatCurrencyBRL(inv.totalIcmsAfter)}
                               </span>
                             </div>
                             {Math.abs(inv.diffIcms) > 0.009 && (
                               <span className={`text-[10px] font-mono font-semibold ${
-                                inv.diffIcms < 0 ? 'text-rose-600' : 'text-emerald-600'
+                                inv.diffIcms < 0 ? 'text-(--danger)' : 'text-(--accent)'
                               }`}>
                                 ({inv.diffIcms >= 0 ? '+' : ''}{formatCurrencyBRL(inv.diffIcms)})
                               </span>
@@ -985,39 +907,39 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
                       {/* Tabela Comparativa De ➔ Para dos Itens */}
                       {isExpanded && (
-                        <div className="p-3 bg-slate-50/70 overflow-x-auto">
+                        <div className="p-3 bg-(--subtle) overflow-x-auto">
                           {inv.modifiedItems.length === 0 ? (
-                            <div className="p-4 text-center text-xs text-slate-500 bg-white rounded-lg border border-slate-200">
+                            <div className="p-4 text-center text-xs text-(--muted) bg-(--surface) rounded-lg border border-(--line)">
                               Os itens C170 desta nota preservaram seus valores originais. Os analíticos C190 e cabeçalho C100 foram recalculados em tempo real.
                             </div>
                           ) : (
-                            <table className="min-w-full text-xs text-left bg-white rounded-lg border border-slate-200 overflow-hidden shadow-xs">
-                              <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200">
+                            <table className="fiscal-table text-left">
+                              <thead className="bg-(--subtle) text-(--ink) font-semibold border-b border-(--line)">
                                 <tr>
                                   <th className="p-2.5 w-12 text-center">Item</th>
-                                  <th className="p-2.5 min-w-[200px]">Código / Descrição do Produto</th>
-                                  <th className="p-2.5 min-w-[180px]">Motivo(s) do Ajuste</th>
-                                  <th className="p-2.5 text-center min-w-[140px]">CFOP (De ➔ Para)</th>
-                                  <th className="p-2.5 text-center min-w-[130px]">CST (De ➔ Para)</th>
-                                  <th className="p-2.5 text-right min-w-[130px]">Base Cálc. ICMS</th>
-                                  <th className="p-2.5 text-center min-w-[110px]">Alíquota</th>
-                                  <th className="p-2.5 text-right min-w-[130px]">Valor ICMS</th>
+                                  <th className="p-2.5">Produto</th>
+                                  <th className="p-2.5">Motivo do ajuste</th>
+                                  <th className="p-2.5 text-center">CFOP</th>
+                                  <th className="p-2.5 text-center">CST</th>
+                                  <th className="p-2.5 text-right">Base de ICMS</th>
+                                  <th className="p-2.5 text-center">Alíquota</th>
+                                  <th className="p-2.5 text-right">Valor do ICMS</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-100">
+                              <tbody className="divide-y divide-(--line)">
                                 {inv.modifiedItems.map((item) => (
-                                  <tr key={item.lineId} className="hover:bg-slate-50/80 transition">
+                                  <tr key={item.lineId} className="hover:bg-(--selected) transition">
                                     {/* Número do Item */}
-                                    <td className="p-2.5 text-center font-mono font-bold text-slate-700 bg-slate-50/50">
+                                    <td className="p-2.5 text-center font-mono font-bold text-(--ink) bg-(--subtle)">
                                       #{item.numItem}
                                     </td>
 
                                     {/* Código e Descrição */}
                                     <td className="p-2.5 max-w-[240px]">
-                                      <div className="font-mono font-semibold text-slate-900 text-[11px]">
+                                      <div className="font-mono font-semibold text-(--ink) text-[11px]">
                                         [{item.codItem}]
                                       </div>
-                                      <div className="text-slate-600 text-[11px] truncate" title={item.descrItem}>
+                                      <div className="text-(--muted) text-[11px] truncate" title={item.descrItem}>
                                         {item.descrItem || 'Produto sem descrição'}
                                       </div>
                                     </td>
@@ -1028,7 +950,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                         {item.changeReasons.map((reason, rIdx) => (
                                           <span
                                             key={rIdx}
-                                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-50 text-amber-800 border border-amber-200"
+                                            className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-(--selected) text-(--attention) border border-(--line)"
                                           >
                                             {reason}
                                           </span>
@@ -1040,14 +962,14 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                     <td className="p-2.5 text-center font-mono">
                                       {item.cfop.changed ? (
                                         <div className="inline-flex items-center space-x-1 text-[11px]">
-                                          <span className="line-through text-slate-400">{item.cfop.before}</span>
-                                          <ArrowRight className="w-3 h-3 text-emerald-600 shrink-0" />
-                                          <span className="font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                                          <span className="line-through text-(--muted)">{item.cfop.before}</span>
+                                          <ArrowRight className="w-3 h-3 text-(--accent) shrink-0" />
+                                          <span className="font-bold text-(--accent) bg-(--selected) px-1.5 py-0.5 rounded border border-(--line)">
                                             {item.cfop.after}
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="text-slate-600 text-[11px]">{item.cfop.before}</span>
+                                        <span className="text-(--muted) text-[11px]">{item.cfop.before}</span>
                                       )}
                                     </td>
 
@@ -1055,14 +977,14 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                     <td className="p-2.5 text-center font-mono">
                                       {item.cst.changed ? (
                                         <div className="inline-flex items-center space-x-1 text-[11px]">
-                                          <span className="line-through text-slate-400">{item.cst.before}</span>
-                                          <ArrowRight className="w-3 h-3 text-amber-600 shrink-0" />
-                                          <span className="font-bold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                                          <span className="line-through text-(--muted)">{item.cst.before}</span>
+                                          <ArrowRight className="w-3 h-3 text-(--attention) shrink-0" />
+                                          <span className="font-bold text-(--attention) bg-(--selected) px-1.5 py-0.5 rounded border border-(--line)">
                                             {item.cst.after}
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="text-slate-600 text-[11px]">{item.cst.before || '-'}</span>
+                                        <span className="text-(--muted) text-[11px]">{item.cst.before || '-'}</span>
                                       )}
                                     </td>
 
@@ -1070,15 +992,15 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                     <td className="p-2.5 text-right font-mono">
                                       {item.bcIcms.changed ? (
                                         <div>
-                                          <span className="line-through text-slate-400 text-[10px] block">
+                                          <span className="line-through text-(--muted) text-[10px] block">
                                             {formatCurrencyBRL(item.bcIcms.before)}
                                           </span>
-                                          <span className="font-bold text-slate-900 text-[11px] block">
+                                          <span className="font-bold text-(--ink) text-[11px] block">
                                             {formatCurrencyBRL(item.bcIcms.after)}
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="text-slate-600 text-[11px]">
+                                        <span className="text-(--muted) text-[11px]">
                                           {formatCurrencyBRL(item.bcIcms.before)}
                                         </span>
                                       )}
@@ -1088,15 +1010,15 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                     <td className="p-2.5 text-center font-mono">
                                       {item.aliqIcms.changed ? (
                                         <div>
-                                          <span className="line-through text-slate-400 text-[10px] block">
+                                          <span className="line-through text-(--muted) text-[10px] block">
                                             {item.aliqIcms.before}%
                                           </span>
-                                          <span className="font-bold text-slate-900 text-[11px] block">
+                                          <span className="font-bold text-(--ink) text-[11px] block">
                                             {item.aliqIcms.after}%
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="text-slate-600 text-[11px]">
+                                        <span className="text-(--muted) text-[11px]">
                                           {item.aliqIcms.before > 0 ? `${item.aliqIcms.before}%` : '-'}
                                         </span>
                                       )}
@@ -1106,19 +1028,19 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                     <td className="p-2.5 text-right font-mono">
                                       {item.vlIcms.changed ? (
                                         <div>
-                                          <span className="line-through text-slate-400 text-[10px] block">
+                                          <span className="line-through text-(--muted) text-[10px] block">
                                             {formatCurrencyBRL(item.vlIcms.before)}
                                           </span>
                                           <span className={`font-bold text-[11px] block ${
                                             item.vlIcms.after === 0
-                                              ? 'text-rose-600 font-bold'
-                                              : 'text-emerald-700 font-bold'
+                                              ? 'text-(--danger) font-bold'
+                                              : 'text-(--accent) font-bold'
                                           }`}>
                                             {formatCurrencyBRL(item.vlIcms.after)}
                                           </span>
                                         </div>
                                       ) : (
-                                        <span className="text-slate-800 font-semibold text-[11px]">
+                                        <span className="text-(--ink) font-semibold text-[11px]">
                                           {formatCurrencyBRL(item.vlIcms.before)}
                                         </span>
                                       )}
@@ -1139,16 +1061,15 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-3.5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between transition-colors">
-          <div className="flex items-center space-x-2 text-xs text-slate-500 dark:text-slate-400">
-            <Info className="w-4 h-4 text-slate-400 dark:text-slate-500" />
-            <span>As alterações são reversíveis com <strong>Ctrl+Z</strong> a qualquer momento.</span>
-          </div>
+        <div className="fiscal-dialog-footer flex items-center justify-between">
+          {previewResult && <p className="fiscal-muted text-xs">
+            {previewResult.stats.invoicesUpdated} notas · {previewResult.stats.c170Modified} itens · ICMS {formatCurrencyBRL(previewResult.stats.totalIcmsBefore)} → {formatCurrencyBRL(previewResult.stats.totalIcmsAfter)}
+          </p>}
 
-          <div className="flex items-center space-x-2.5">
+          <div className="fiscal-row">
             <button
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/60 dark:hover:bg-slate-700/60 transition cursor-pointer"
+              className="fiscal-button"
             >
               Cancelar
             </button>
@@ -1156,12 +1077,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
             <button
               onClick={handleApply}
               disabled={!previewResult || (previewResult.stats.invoicesUpdated === 0 && previewResult.stats.c170Modified === 0)}
-              className={`flex items-center space-x-1.5 px-5 py-2 rounded-xl text-xs font-bold text-white shadow-md transition cursor-pointer ${
-                activeOper === '0'
-                  ? 'bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600'
-                  : 'bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-300 dark:disabled:bg-slate-800 dark:disabled:text-slate-600'
-              }`}
-            >
+              className="fiscal-button fiscal-primary">
               <Check className="w-4 h-4" />
               <span>
                 Aplicar Ajustes nas {activeOper === '0' ? 'Entradas' : 'Saídas'}
@@ -1171,6 +1087,6 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </FiscalDialog>
   );
 };

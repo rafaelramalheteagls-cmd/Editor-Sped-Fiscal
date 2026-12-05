@@ -1,3 +1,4 @@
+import { FiscalDialog } from './FiscalDialog';
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
@@ -17,12 +18,13 @@ import {
   OutboundMatchedInvoice
 } from '../lib/outboundIcmsZeroer';
 import { formatCurrencyBRL, formatDateSped } from '../lib/spedParser';
+import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
 
 interface ZeroOutboundIcmsModalProps {
   isOpen: boolean;
   onClose: () => void;
   lines: SpedLine[];
-  initialDocNum?: string;
+  targetInvoiceId?: number;
   onApply: (updatedLines: SpedLine[], description: string) => void;
 }
 
@@ -30,7 +32,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   isOpen,
   onClose,
   lines,
-  initialDocNum,
+  targetInvoiceId,
   onApply,
 }) => {
   const [rawInput, setRawInput] = useState<string>('');
@@ -42,19 +44,15 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
     if (isOpen) {
       setDeselectedIds(new Set());
       setExpandedIds(new Set());
-      if (initialDocNum && initialDocNum.trim()) {
-        setRawInput(initialDocNum.trim());
-      } else {
-        setRawInput('');
-      }
+      setRawInput('');
     }
-  }, [isOpen, initialDocNum]);
+  }, [isOpen, targetInvoiceId]);
 
   // Pré-visualização inicial sem filtro de seleção manual para obter todos os IDs encontrados
   const basePreview = useMemo(() => {
     if (!isOpen) return null;
-    return previewOutboundIcmsZero(lines, rawInput);
-  }, [isOpen, lines, rawInput]);
+    return previewOutboundIcmsZero(lines, rawInput, undefined, targetInvoiceId);
+  }, [isOpen, lines, rawInput, targetInvoiceId]);
 
   // Calcula conjunto efetivo de C100 IDs selecionados
   const selectedC100Ids = useMemo(() => {
@@ -72,10 +70,13 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   const preview = useMemo(() => {
     if (!isOpen) return null;
     if (deselectedIds.size === 0) return basePreview;
-    return previewOutboundIcmsZero(lines, rawInput, selectedC100Ids);
-  }, [isOpen, lines, rawInput, selectedC100Ids, deselectedIds.size, basePreview]);
+    return previewOutboundIcmsZero(lines, rawInput, selectedC100Ids, targetInvoiceId);
+  }, [isOpen, lines, rawInput, selectedC100Ids, deselectedIds.size, basePreview, targetInvoiceId]);
 
   if (!isOpen || !preview) return null;
+  const isSingleInvoice = targetInvoiceId !== undefined;
+  const hasMultipleAssessments = hasMultipleIcmsAssessments(lines);
+  const showsE110Impact = !hasMultipleAssessments && preview.e110Before.exists;
 
   const toggleInvoiceSelection = (c100Id: number) => {
     setDeselectedIds(prev => {
@@ -128,7 +129,8 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
       result.c190Merged > 0
         ? ` e ${result.c190Merged} C190 consolidado(s)`
         : '';
-    const desc = `ICMS zerado em ${result.invoicesUpdated} NF(s) de saída (${result.c190Updated} C190${mergeNote}). Redução de ${formatCurrencyBRL(result.totalIcmsZeroed)} no débito (E110 recalculado).`;
+    const e110Note = showsE110Impact ? ' O E110 foi recalculado.' : '';
+    const desc = `ICMS zerado em ${result.invoicesUpdated} NF(s) de saída (${result.c190Updated} C190${mergeNote}), com redução de ${formatCurrencyBRL(result.totalIcmsZeroed)} nas notas.${e110Note}`;
 
     onApply(result.updatedLines, desc);
     onClose();
@@ -142,15 +144,10 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   const e110Diff = Math.round((preview.e110After.vlTotDebitos - preview.e110Before.vlTotDebitos) * 100) / 100;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5">
-      <div
-        className="bg-white dark:bg-slate-900 rounded-xl shadow-2xl border border-slate-200 dark:border-slate-800 max-w-5xl w-full flex flex-col max-h-[92vh] overflow-hidden text-slate-900 dark:text-slate-100"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="zero-outbound-icms-title"
-      >
+    <FiscalDialog label="Zerar ICMS de saídas" onClose={onClose}>
+      <div className="fiscal-dialog-panel dialog-body flex flex-col" style={{ width: 'min(64rem, calc(100vw - 1rem))' }}>
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/80 dark:bg-slate-900">
+        <div className="fiscal-dialog-header flex items-start justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
               <Eraser className="w-4.5 h-4.5" />
@@ -163,7 +160,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                 Zerar ICMS em NF-e de Saída — Modelo 55 (C100 e C190)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                Zera BC ICMS, Valor ICMS e Alíquota apenas em NF-e Modelo 55 (NFC-e Modelo 65 não é alterada) e recalcula o E110
+                Zera a base, a alíquota e o valor do ICMS nas NF-e de saída do modelo 55.
               </p>
             </div>
           </div>
@@ -180,7 +177,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
           {/* Input Section */}
-          <div className="space-y-2">
+          {!isSingleInvoice && <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label
                 htmlFor="outbound-doc-numbers-input"
@@ -226,7 +223,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Aceita separação por vírgula, ponto e vírgula, espaço ou quebra de linha. Zeros à esquerda são ignorados automaticamente. Apenas notas de Saída (IND_OPER = 1) Modelo 55 são alteradas; NFC-e Modelo 65 com o mesmo número é preservada.
             </p>
-          </div>
+          </div>}
 
           {/* 4-Column Summary Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -270,7 +267,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
 
             <div className="px-4 py-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Impacto no Débito E110
+                {showsE110Impact ? 'Impacto no débito E110' : 'ICMS a zerar nas notas'}
               </div>
               <div className={`mt-1 text-lg font-bold font-mono tabular-nums ${
                 e110Diff < 0
@@ -280,12 +277,16 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                 {formatCurrencyBRL(preview.stats.totalIcmsZeroed)}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums truncate">
-                {preview.e110Before.exists
-                  ? `${formatCurrencyBRL(preview.e110Before.vlTotDebitos)} → ${formatCurrencyBRL(preview.e110After.vlTotDebitos)}`
-                  : 'Registro E110 ausente no SPED'}
+                {showsE110Impact && `${formatCurrencyBRL(preview.e110Before.vlTotDebitos)} → ${formatCurrencyBRL(preview.e110After.vlTotDebitos)}`}
+                {hasMultipleAssessments && 'Conferir E110 por período'}
+                {!hasMultipleAssessments && !preview.e110Before.exists && 'Registro E110 ausente no SPED'}
               </div>
             </div>
           </div>
+
+          {hasMultipleAssessments && (
+            <p className="text-xs text-amber-800 dark:text-amber-300">{MULTIPLE_ICMS_ASSESSMENTS_NOTICE}</p>
+          )}
 
           {/* Not Found Diagnostic Banner */}
           {preview.notFoundTokens.length > 0 && (
@@ -326,24 +327,26 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
           )}
 
           {/* Matched Invoices Preview Table */}
-          {preview.parsedTokens.length === 0 ? (
+          {!isSingleInvoice && preview.parsedTokens.length === 0 ? (
             <div className="py-10 px-4 text-center rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/40 dark:bg-slate-950/40">
               <FileText className="w-7 h-7 mx-auto text-slate-400 dark:text-slate-500 mb-2" />
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                 Informe acima os números das notas de saída para visualizar a prévia
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-                Você verá cada nota localizada, seus registros C190 e o impacto nos débitos do E110 antes de confirmar.
+                Confira cada nota localizada e seus registros C190 antes de confirmar.
               </p>
             </div>
           ) : preview.matchedInvoices.length === 0 ? (
             <div className="py-8 px-4 text-center rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/40">
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                Nenhuma nota fiscal de saída correspondente foi encontrada para os números informados.
+                {isSingleInvoice
+                  ? 'A nota selecionada não está disponível para este ajuste.'
+                  : 'Nenhuma nota fiscal de saída correspondente foi encontrada para os números informados.'}
               </p>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              {!isSingleInvoice && <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 Confira se os números estão corretos ou se pertencem ao período deste arquivo SPED.
-              </p>
+              </p>}
             </div>
           ) : (
             <div className="rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -406,7 +409,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                                 checked={isChecked && !inv.alreadyZeroed}
                                 disabled={inv.alreadyZeroed}
                                 onChange={() => toggleInvoiceSelection(inv.c100Id)}
-                                aria-label={`Selecionar NF ${inv.docNum}`}
+                                aria-label={`Selecionar NF ${inv.docNum}, série ${inv.serie || 'não informada'}`}
                                 className="rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer disabled:cursor-not-allowed"
                               />
                             </td>
@@ -560,25 +563,25 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900 flex flex-wrap items-center justify-between gap-3">
+        <div className="fiscal-dialog-footer flex items-center justify-between">
           <div className="text-xs text-slate-600 dark:text-slate-400">
             {preview.stats.actionableCount > 0 ? (
               <span>
                 <strong className="text-slate-900 dark:text-slate-100 tabular-nums">
                   {preview.stats.actionableCount} nota(s)
                 </strong>{' '}
-                pronta(s) para zerar BC ICMS, Valor ICMS e Alíquota (com recálculo de E110 e suporte a Ctrl+Z).
+                {showsE110Impact && ` · Débito E110 ${formatCurrencyBRL(preview.e110Before.vlTotDebitos)} → ${formatCurrencyBRL(preview.e110After.vlTotDebitos)}`}
               </span>
             ) : (
               <span>Selecione ou informe ao menos uma nota de saída com valores de ICMS a zerar.</span>
             )}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="fiscal-row">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg text-xs font-medium bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              className="fiscal-button"
             >
               Cancelar
             </button>
@@ -586,7 +589,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
               type="button"
               onClick={handleApply}
               disabled={preview.stats.actionableCount === 0}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 disabled:bg-slate-300 dark:disabled:bg-slate-800 disabled:text-slate-500 dark:disabled:text-slate-600 text-white shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              className="fiscal-button fiscal-destructive"
             >
               <Eraser className="w-3.5 h-3.5" />
               <span>Zerar ICMS das Notas ({preview.stats.actionableCount})</span>
@@ -594,6 +597,6 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </FiscalDialog>
   );
 };

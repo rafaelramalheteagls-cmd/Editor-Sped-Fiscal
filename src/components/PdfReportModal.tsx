@@ -1,3 +1,4 @@
+import { FiscalDialog } from './FiscalDialog';
 import React, { useState, useMemo } from 'react';
 import { 
   X, 
@@ -17,7 +18,7 @@ import {
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { SpedMetadata, CfopSummaryItem, CfopTotals } from '../types';
-import { formatCurrencyBRL, formatCnpjCpf, formatDateSped } from '../lib/spedParser';
+import { formatCurrencyBRL, formatCnpjCpf, formatDateSped, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 
 function formatDocNumber(doc: string | undefined): string {
   if (!doc) return 'S/N';
@@ -189,6 +190,8 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
       doc.setFontSize(9.5);
       doc.text(`Origens Analíticas Incluídas: ${consolidatedStats.originsList.join(', ')}`, pageWidth / 2, 134, { align: 'center' });
     }
+    doc.setFontSize(9);
+    doc.text(CFOP_SUMMARY_SCOPE, pageWidth / 2, 142, { align: 'center' });
 
     // 2. SUBSEQUENT PAGES: EACH CFOP ON A NEW PAGE
     for (const item of relevantCfops) {
@@ -329,20 +332,23 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     doc.setFontSize(9);
     doc.setTextColor(30, 41, 59);
     doc.text('1. RESUMO CONSOLIDADO DO PERÍODO', margin, currentY);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.text(CFOP_SUMMARY_SCOPE, margin, currentY + 4);
 
     const saldoComercial = totals.totalSaidas - totals.totalEntradas;
     const saldoIcms = totals.valorIcmsSaidas - totals.valorIcmsEntradas;
 
     autoTable(doc, {
-      startY: currentY + 2.5,
+      startY: currentY + 7,
       margin: { left: margin, right: margin },
       theme: 'grid',
-      head: [['INDICADOR', 'TOTAL OPERAÇÃO', 'ICMS CRÉDITO / DÉBITO', 'SITUAÇÃO / BALANÇO']],
+      head: [['INDICADOR', 'TOTAL OPERAÇÃO', 'ICMS INFORMADO', 'SITUAÇÃO / BALANÇO']],
       body: [
-        ['Total de Entradas', formatCurrencyBRL(totals.totalEntradas), formatCurrencyBRL(totals.valorIcmsEntradas), 'Crédito Fiscal Apurado'],
-        ['Total de Saídas', formatCurrencyBRL(totals.totalSaidas), formatCurrencyBRL(totals.valorIcmsSaidas), 'Débito Fiscal Apurado'],
+        ['Total de Entradas', formatCurrencyBRL(totals.totalEntradas), formatCurrencyBRL(totals.valorIcmsEntradas), 'Resumo por CFOP'],
+        ['Total de Saídas', formatCurrencyBRL(totals.totalSaidas), formatCurrencyBRL(totals.valorIcmsSaidas), 'Resumo por CFOP'],
         ['Balanço Comercial', formatCurrencyBRL(saldoComercial), '—', saldoComercial >= 0 ? 'Superávit Comercial' : 'Déficit Comercial'],
-        ['Saldo de ICMS Estimado', '—', formatCurrencyBRL(Math.abs(saldoIcms)), saldoIcms >= 0 ? 'ICMS a Recolher' : 'Saldo Credor a Transportar'],
+        ['Diferença de ICMS por CFOP', '—', formatCurrencyBRL(saldoIcms), 'Saídas menos entradas'],
       ],
       styles: {
         fontSize: 7.5,
@@ -594,29 +600,25 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
   const currentPreviewCfop = previewPageIndex > 0 ? relevantCfops[previewPageIndex - 1] : null;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-5xl w-full shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col max-h-[95vh] transition-colors">
+    <FiscalDialog label="Prévia do relatório fiscal" onClose={onClose}>
+      <div className="fiscal-dialog-panel dialog-body flex flex-col" style={{ width: 'min(76rem, calc(100vw - 1rem))' }}>
         {/* Top Header */}
-        <div className="p-3 sm:p-4 bg-slate-900 dark:bg-slate-950 text-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 print:hidden border-b border-transparent dark:border-slate-800">
+        <div className="fiscal-dialog-header flex items-start justify-between gap-3 flex-wrap print:hidden">
           <div className="flex items-center space-x-2">
             <Printer className="w-5 h-5 text-emerald-400" />
             <div>
-              <h3 className="font-bold text-sm text-white">Relatórios de CFOP & Apuração Fiscal</h3>
+              <h3 className="font-bold text-sm text-white">Relatório fiscal</h3>
               <p className="text-[11px] text-slate-400">Geração de relatórios consolidados em formato PDF e impressão A4</p>
             </div>
           </div>
 
-          <div className="flex items-center space-x-2 self-end sm:self-auto">
+          <div className="fiscal-row">
             {/* Primary Action: Direct PDF Download */}
             <button
               onClick={handleSavePdf}
               disabled={isGeneratingPdf}
               title="Gera e faz o download direto do arquivo PDF"
-              className={`inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition shadow-sm cursor-pointer ${
-                pdfSuccess
-                  ? 'bg-emerald-700 text-white'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white active:scale-95'
-              } disabled:opacity-75 disabled:cursor-not-allowed`}
+              className="fiscal-button fiscal-primary"
             >
               {isGeneratingPdf ? (
                 <>
@@ -640,24 +642,20 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
             <button
               onClick={handlePrint}
               title="Imprimir relatório"
-              className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer"
+              className="fiscal-button"
             >
               <Printer className="w-4 h-4" />
               <span>Imprimir</span>
             </button>
 
-            <button
-              onClick={onClose}
-              className="p-1.5 rounded-md text-slate-400 hover:text-white transition cursor-pointer"
-              title="Fechar"
-            >
+            <button type="button" aria-label="Fechar" onClick={onClose} className="fiscal-icon-button shrink-0">
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
         {/* Report Mode Tabs */}
-        <div className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 px-4 py-2 flex items-center justify-between gap-2 overflow-x-auto print:hidden">
+        <div className="bg-slate-100 dark:bg-slate-800/90 border-b border-slate-200 dark:border-slate-800 px-4 py-2 flex flex-wrap items-center justify-between gap-2 print:hidden">
           <div className="flex items-center space-x-2">
             <button
               onClick={() => {
@@ -671,7 +669,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
               }`}
             >
               <Layers className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>Relatório Consolidado por CFOP (Paisagem)</span>
+              <span>CFOP consolidado</span>
             </button>
 
             <button
@@ -686,7 +684,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
               }`}
             >
               <FileText className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-              <span>Demonstrativo Geral de Apuração (Retrato)</span>
+              <span>Apuração geral</span>
             </button>
           </div>
 
@@ -843,6 +841,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                         Origens Analíticas Incluídas: {consolidatedStats.originsList.join(', ')}
                       </p>
                     )}
+                    <p className="text-[11px] sm:text-xs text-slate-700">{CFOP_SUMMARY_SCOPE}</p>
                   </div>
                 </div>
               )}
@@ -961,6 +960,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                 <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
                   1. Resumo Consolidado do Período
                 </h2>
+                <p className="text-[10px] text-slate-600 mb-2">{CFOP_SUMMARY_SCOPE}</p>
                 <div className="grid grid-cols-4 gap-3 text-xs">
                   <div className="p-3 border border-slate-200 rounded-lg">
                     <span className="text-slate-500 block text-[10px]">TOTAL DE ENTRADAS</span>
@@ -983,9 +983,9 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
                     </strong>
                   </div>
                   <div className="p-3 border border-slate-200 rounded-lg">
-                    <span className="text-slate-500 block text-[10px]">SALDO ICMS ESTIMADO</span>
+                    <span className="text-slate-500 block text-[10px]">DIFERENÇA DE ICMS POR CFOP</span>
                     <strong className="text-base font-mono text-slate-900">
-                      {formatCurrencyBRL(Math.abs(totals.valorIcmsSaidas - totals.valorIcmsEntradas))}
+                      {formatCurrencyBRL(totals.valorIcmsSaidas - totals.valorIcmsEntradas)}
                     </strong>
                   </div>
                 </div>
@@ -1064,6 +1064,6 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
           )}
         </div>
       </div>
-    </div>
+    </FiscalDialog>
   );
 };

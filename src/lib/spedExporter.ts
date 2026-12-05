@@ -22,6 +22,13 @@ export function recalculateAllSpedTotalizers(lines: SpedLine[]): SpedLine[] {
   // Separa linhas que não sejam do bloco 9 final (exceto se mantivermos a ordem)
   // Vamos filtrar linhas geradas automaticamente de encerramento do Bloco 9 para reconstruir perfeitamente
   const coreLines = lines.filter(l => !['9900', '9990', '9999'].includes(l.reg));
+  const coreIds = new Set(coreLines.map(line => line.id));
+  const counterIds = new Map<string, number>();
+  let nextId = lines.reduce((max, line) => Math.max(max, line.id), 0) + 1;
+  for (const line of lines) {
+    if (line.reg === '9900') counterIds.set('9900|' + line.fields[0], line.id);
+    if (line.reg === '9990' || line.reg === '9999') counterIds.set(line.reg, line.id);
+  }
 
   // Contagem de linhas por bloco (para 0990, C990, D990, E990, etc.)
   const blockTotalizerRegs = new Set(['0990', 'B990', 'C990', 'D990', 'E990', 'G990', 'H990', 'K990', '1990']);
@@ -47,23 +54,24 @@ export function recalculateAllSpedTotalizers(lines: SpedLine[]): SpedLine[] {
   counts['9999'] = 1;
 
   const result: SpedLine[] = [];
-  let currentId = 1;
+  let lineNumber = 1;
 
   // Primeiro adiciona coreLines recalculando contadores de blocos se existirem
   for (const line of coreLines) {
-    let finalFields = [...line.fields];
+    const finalFields = [...line.fields];
     if (blockTotalizerRegs.has(line.reg)) {
       finalFields[0] = String(blockLineCounts[line.reg[0]] || 1);
     }
 
+    const parentId = line.parentId !== undefined && coreIds.has(line.parentId) ? line.parentId : undefined;
     result.push({
       ...line,
-      id: currentId,
-      lineNumber: currentId,
+      lineNumber: lineNumber++,
       fields: finalFields,
       raw: `|${line.reg}|${finalFields.join('|')}|`,
+      parentId,
+      parentDoc: line.parentId !== undefined && parentId === undefined ? undefined : line.parentDoc,
     });
-    currentId++;
   }
 
   // Adiciona registros 9900 para cada REG
@@ -72,35 +80,31 @@ export function recalculateAllSpedTotalizers(lines: SpedLine[]): SpedLine[] {
     const qty = counts[r] || 0;
     const fields = [r, String(qty)];
     result.push({
-      id: currentId,
-      lineNumber: currentId,
+      id: counterIds.get('9900|' + r) ?? nextId++,
+      lineNumber: lineNumber++,
       reg: '9900',
       fields,
       raw: `|9900|${fields.join('|')}|`,
     });
-    currentId++;
   }
 
-  // Bloco 9: 9990
-  // Quantidade total de linhas do bloco 9 no PVA da Receita Federal:
-  // Compreende 9001 (1) + todos os registros 9900 (allRegs.length) + 9990 (1) + 9999 (1)
-  const block9LinesCount = 1 + allRegs.length + 1 + 1;
+  // Inclui os registros existentes do bloco 9 e os encerramentos 9990 e 9999.
+  const block9LinesCount = (blockLineCounts['9'] ?? 0) + allRegs.length + 2;
   const fields9990 = [String(block9LinesCount)];
   result.push({
-    id: currentId,
-    lineNumber: currentId,
+    id: counterIds.get('9990') ?? nextId++,
+    lineNumber: lineNumber++,
     reg: '9990',
     fields: fields9990,
     raw: `|9990|${fields9990.join('|')}|`,
   });
-  currentId++;
 
   // 9999: total geral de linhas
-  const totalLines = currentId;
+  const totalLines = lineNumber;
   const fields9999 = [String(totalLines)];
   result.push({
-    id: currentId,
-    lineNumber: currentId,
+    id: counterIds.get('9999') ?? nextId,
+    lineNumber,
     reg: '9999',
     fields: fields9999,
     raw: `|9999|${fields9999.join('|')}|`,
@@ -119,7 +123,7 @@ export function downloadSpedTxt(
   options?: SpedTxtExportOptions
 ): { totalLines: number; fieldsTruncated: number; mojibakeCleaned: number } {
   const encoding = options?.encoding || 'WINDOWS-1252';
-  const removeAccents = options?.removeAccents ?? (encoding === 'ASCII');
+  const removeAccents = encoding === 'ASCII' || options?.removeAccents;
   const truncateExceededFields = options?.truncateExceededFields ?? true;
 
   let processedLines = lines;
@@ -191,7 +195,7 @@ export function downloadSpedTxt(
   } else {
     // Windows-1252 / ISO-8859-1 (1 byte por caractere) ou ASCII sem acentos
     const bytes = encodeSpedToWindows1252(content, { removeAccents });
-    blob = new Blob([bytes], { type: 'text/plain;charset=windows-1252' });
+    blob = new Blob([bytes], { type: encoding === 'ASCII' ? 'text/plain;charset=us-ascii' : 'text/plain;charset=windows-1252' });
   }
 
   const url = URL.createObjectURL(blob);

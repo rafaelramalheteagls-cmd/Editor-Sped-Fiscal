@@ -39,6 +39,10 @@ htmlcov/
 .tox/
 
 # Node / Vite
+/.local-fiscal-tests/
+/work/
+/public/assets/aistudio/*
+!/public/assets/aistudio/pva-catalog-ato020_estrutura001_v2_927920c5.json
 node_modules/
 dist-ssr/
 *.local

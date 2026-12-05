@@ -86,7 +86,6 @@ export interface ValidationIssue {
     | 'fix_whitespace_0200' 
     | 'fix_c100_structure'
     | 'fix_missing_tipo_item_0200'
-    | 'fix_missing_d100_municipios'
     | 'fix_missing_0150_municipios'
     | 'fix_d100_participant_mismatch'
     | 'clean_unused_0150'
@@ -112,13 +111,23 @@ export interface HistoryEntry {
   lines: SpedLine[];
 }
 
+export type CteIcmsMode = 'XML' | 'ZERO';
+
 export interface CteData {
   chvCte: string;
   nCT: string;
   serie: string;
   dhEmi: string;
+  tomador: { documento: string; nome: string };
   cfop: string;
   vPrest: number;
+  icms?: {
+    group: string;
+    cst: string;
+    base?: number;
+    rate?: number;
+    tax?: number;
+  };
   modal: string;
   cMunIni: string;
   xMunIni: string;

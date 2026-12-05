@@ -12,9 +12,18 @@ if ! command -v node &> /dev/null; then
     exit 1
 fi
 
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'; then
+    echo "Instale o Node.js 24 ou superior para iniciar o Editor SPED Fiscal."
+    exit 1
+fi
+
 if [ ! -d "node_modules" ]; then
+    if ! command -v bun &> /dev/null; then
+        echo "Instale o Bun 1.3.14 ou superior em https://bun.com/ para instalar as dependências."
+        exit 1
+    fi
     echo "Instalando dependências na primeira execução..."
-    npm install
+    bun install --frozen-lockfile || exit 1
 fi
 
 echo "Abrindo o navegador em http://localhost:3000..."

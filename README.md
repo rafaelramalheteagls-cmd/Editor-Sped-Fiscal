@@ -6,10 +6,10 @@ Tudo roda no cliente: o arquivo que você abre **não é enviado para nenhum ser
 
 ## Como rodar
 
-Pré-requisito: Node.js 20 ou superior.
+Pré-requisitos: Node.js 24 ou superior e Bun 1.3.14 ou superior para instalar as versões do `bun.lock`.
 
 ```bash
-npm install
+bun install --frozen-lockfile
 npm run dev
 ```
 
@@ -20,9 +20,10 @@ No Windows, `INICIAR_NO_WINDOWS.bat` faz o mesmo (verifica o Node, instala as de
 ## Build
 
 ```bash
-npm run build     # tsc --noEmit + vite build -> dist/
+npm run build     # tsc + vite build -> dist/
 npm run preview   # serve o dist/ em http://localhost:3000
 npm run lint      # só o typecheck
+npm test          # testes automatizados
 ```
 
 ## Docker
@@ -40,7 +41,7 @@ Serve o `dist/` via nginx em `http://localhost:3000`.
 - **Totalizadores automáticos** — ao editar qualquer linha, os encerramentos de bloco (0990, C990, D990, E990, H990) e os registros 9900/9990/9999 são recalculados.
 - **Análise por CFOP** — entradas e saídas agregadas com valor de operação, base de ICMS e ICMS.
 - **Validação** — inconsistências classificadas em erro / advertência / info, com atalho para a linha problemática; correções rápidas (espaços no 0200, produtos 0200 sem movimentação, ordem de C170/C190 em relação a C195/C197).
-- **Importação de CT-e** — leitura do XML e integração como registro D100/D190.
+- **Importação de CT-e** — conferência do tomador e da data de aquisição ou prestação antes de integrar D100/D190. Quando há uma única apuração, a importação de ICMS atualiza o E110. Em outros casos, o aplicativo indica a conferência manual.
 - **Ajuste de inventário** — recálculo de H010 a partir de saldo e custo.
 - **Ajuste de CST/ICMS por nota**.
 - **Busca global** em todos os registros.
@@ -72,7 +73,7 @@ public/
 
 ## Exemplos
 
-`public/samples/sample_sped.txt` é um arquivo fictício (137 registros, abril/2026, empresa de exemplo) e `sample_cte.xml` um CT-e também fictício. Nenhum dado real está no repositório.
+`public/samples/sample_sped.txt` é um SPED fictício de abril de 2026 e `sample_cte.xml` é um CT-e fictício. Guarde arquivos fiscais reais em `.local-fiscal-tests/`, que fica fora do Git e da compilação.
 
 ## Limitações
 

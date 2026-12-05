@@ -1,0 +1,12 @@
+.local-fiscal-tests/
+.git
+.agents
+.codex
+node_modules
+dist
+dist-ssr
+work
+.env
+.env.*
+public/assets/aistudio/*
+!public/assets/aistudio/pva-catalog-ato020_estrutura001_v2_927920c5.json

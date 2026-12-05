@@ -1,675 +1,329 @@
-import React, { useState, useMemo, useEffect } from 'react';
-import { 
-  Search, 
-  ChevronLeft, 
-  ChevronRight, 
-  Trash2, 
-  Plus, 
-  Wand2, 
-  Sparkles, 
-  Layers,
-  ArrowUpDown,
-  Filter,
-  Check,
-  Zap,
-  Eraser
-} from 'lucide-react';
-import { SpedLine, SpedMetadata } from '../types';
-import { SPED_LAYOUT, SPED_RECORD_DESCRIPTIONS, SPED_BLOCK_DESCRIPTIONS, SPED_FIELD_LIMITS } from '../lib/spedLayout';
-import { getCstInfo } from '../lib/cstDatabase';
-import { extractC100DocNum } from '../lib/spedParser';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { LayoutList, Files, Plus, Trash2 } from 'lucide-react';
+import type { SpedLine } from '../types';
+import { SPED_LAYOUT, SPED_RECORD_DESCRIPTIONS, SPED_FIELD_LIMITS, CHILD_RECORDS_MAP } from '../lib/spedLayout';
+import { extractC100DocNum, matchesC100Operation } from '../lib/spedParser';
+import type { C100OperationFilter } from '../lib/spedParser';
+import { RecordInspector } from './RecordInspector';
+import { DocumentEditor, DOCUMENT_TYPES } from './DocumentEditor';
+import { ActionMenu } from './ActionMenu';
+
+const ESSENTIAL_FIELDS: Record<string, string[]> = {
+  '0000': ['NOME', 'CNPJ', 'UF', 'DT_INI', 'DT_FIN'],
+  '0150': ['COD_PART', 'NOME', 'CNPJ', 'CPF', 'IE'],
+  '0200': ['COD_ITEM', 'DESCR_ITEM', 'UNID_INV', 'TIPO_ITEM', 'COD_NCM'],
+  C100: ['NUM_DOC', 'DT_DOC', 'IND_OPER', 'COD_PART', 'VL_DOC', 'VL_ICMS'],
+  C170: ['COD_ITEM', 'CFOP', 'CST_ICMS', 'QTD', 'VL_ITEM', 'VL_ICMS'],
+  C190: ['CFOP', 'CST_ICMS', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS'],
+  D100: ['NUM_DOC', 'DT_DOC', 'IND_OPER', 'COD_PART', 'VL_DOC', 'VL_ICMS'],
+  D190: ['CFOP', 'CST_ICMS', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS'],
+  H010: ['COD_ITEM', 'UNID', 'QTD', 'VL_UNIT', 'VL_ITEM'],
+};
+const DOCUMENT_CHILDREN = new Set(Object.values(CHILD_RECORDS_MAP).flat());
+const OPERATION_OPTIONS = [
+  { id: 'all', label: 'Todas' },
+  { id: '0', label: 'Entradas' },
+  { id: '1', label: 'Saídas' },
+] as const;
+const FIELD_LABELS: Record<string, string> = {
+  NUM_DOC: 'Documento', IND_OPER: 'Operação', DT_DOC: 'Emissão', COD_ITEM: 'Item',
+  CST_ICMS: 'CST ICMS', COD_PART: 'Participante', QTD: 'Quantidade', VL_DOC: 'Valor do documento',
+  VL_ITEM: 'Valor do item', VL_ICMS: 'ICMS', VL_OPR: 'Valor da operação', VL_BC_ICMS: 'Base de ICMS',
+  ALIQ_ICMS: 'Alíquota', DESCR_ITEM: 'Descrição',
+};
 
 interface RecordEditorTabProps {
   lines: SpedLine[];
-  metadata: SpedMetadata | null;
   currentReg: string;
+  mode: 'grid' | 'document';
+  onModeChange: (mode: 'grid' | 'document') => void;
+  onOpenRecord: (reg: string, id: number) => void;
   onSelectReg: (reg: string) => void;
   onUpdateLineField: (lineId: number, fieldIndex: number, newValue: string) => void;
   onDeleteLine: (lineId: number) => void;
-  onAddLine: (reg: string) => void;
+  onAddLine: (reg: string, afterId?: number, operation?: Exclude<C100OperationFilter, 'all'>) => void;
   onFixWhitespace0200: () => void;
   onCleanUnused0200: () => void;
   onOpenInventoryModal: () => void;
-  onOpenIcmsCstModal: (docNum?: string) => void;
-  onOpenZeroOutboundIcmsModal?: (docNum?: string) => void;
-  onOpenUtilityModal?: () => void;
-  targetNavigation?: { lineIdentifier: number; timestamp: number } | null;
+  onOpenIcmsCstModal: (invoiceId: number) => void;
+  onOpenZeroOutboundIcmsModal: (invoiceId: number) => void;
+  onOpenUtilityModal: () => void;
+  targetNavigation?: { lineId: number; timestamp: number } | null;
 }
 
-export const RecordEditorTab: React.FC<RecordEditorTabProps> = ({
-  lines,
-  metadata,
-  currentReg,
-  onSelectReg,
-  onUpdateLineField,
-  onDeleteLine,
-  onAddLine,
-  onFixWhitespace0200,
-  onCleanUnused0200,
-  onOpenInventoryModal,
-  onOpenIcmsCstModal,
-  onOpenZeroOutboundIcmsModal,
-  onOpenUtilityModal,
-  targetNavigation,
-}) => {
+export function RecordEditorTab({
+  lines, currentReg, mode, onModeChange, onOpenRecord, onSelectReg, onUpdateLineField, onDeleteLine,
+  onAddLine, onFixWhitespace0200, onCleanUnused0200, onOpenInventoryModal, onOpenIcmsCstModal,
+  onOpenZeroOutboundIcmsModal, onOpenUtilityModal, targetNavigation,
+}: RecordEditorTabProps) {
   const [treeSearch, setTreeSearch] = useState('');
   const [tableFilter, setTableFilter] = useState('');
-  const [pageSize, setPageSize] = useState<number>(100);
-  const [currentPage, setCurrentPage] = useState<number>(1);
-  const [selectedLineId, setSelectedLineId] = useState<number | null>(null);
+  const [pageSize, setPageSize] = useState(100);
+  const [page, setPage] = useState(1);
+  const [selectedId, setSelectedId] = useState<number>();
+  const [field, setField] = useState<{ index: number; revision: number }>();
+  const [allColumns, setAllColumns] = useState(false);
+  const [documentId, setDocumentId] = useState<number>();
+  const [c100Operation, setC100Operation] = useState<C100OperationFilter>('all');
+  const lastNavigation = useRef(0);
 
-  const lastHandledNavRef = React.useRef<number>(0);
-
-  // In-cell editing state
-  const [editingCell, setEditingCell] = useState<{
-    lineId: number;
-    fieldIndex: number;
-    initialValue: string;
-  } | null>(null);
-  const [cellEditValue, setCellEditValue] = useState<string>('');
-
-  // Reset page when reg changes manually (without targetNavigation)
-  useEffect(() => {
-    if (!targetNavigation) {
-      setCurrentPage(1);
-      setSelectedLineId(null);
-      setEditingCell(null);
+  const records = useMemo(() => {
+    const byType = new Map<string, SpedLine[]>();
+    for (const line of lines) {
+      const bucket = byType.get(line.reg);
+      if (bucket) bucket.push(line);
+      else byType.set(line.reg, [line]);
     }
-  }, [currentReg, targetNavigation]);
-
-  // Handle target navigation from validation issues or global search
-  useEffect(() => {
-    if (!targetNavigation || targetNavigation.timestamp === lastHandledNavRef.current) {
-      return;
+    return byType;
+  }, [lines]);
+  const recordsByBlock = useMemo(() => {
+    const blocks = new Map<string, string[]>();
+    const query = treeSearch.trim().toLowerCase();
+    for (const reg of [...records.keys()].sort()) {
+      if (query && !reg.toLowerCase().includes(query) && !SPED_RECORD_DESCRIPTIONS[reg]?.toLowerCase().includes(query)) continue;
+      const block = reg[0];
+      const list = blocks.get(block);
+      if (list) list.push(reg);
+      else blocks.set(block, [reg]);
     }
+    return [...blocks.entries()].sort(([a], [b]) => a === '9' ? 1 : b === '9' ? -1 : a.localeCompare(b));
+  }, [records, treeSearch]);
 
-    const targetIdOrNum = targetNavigation.lineIdentifier;
-
-    // Search in current reg lines first, then in all lines
-    const found =
-      lines.find(l => (l.lineNumber === targetIdOrNum || l.id === targetIdOrNum) && l.reg === currentReg) ||
-      lines.find(l => l.lineNumber === targetIdOrNum || l.id === targetIdOrNum);
-
-    if (found) {
-      if (found.reg !== currentReg) {
-        onSelectReg(found.reg);
-        return;
-      }
-
-      lastHandledNavRef.current = targetNavigation.timestamp;
-      setTableFilter(''); // Clear filter to ensure target line is displayed
-      setSelectedLineId(found.id);
-
-      // Find index in regLines of currentReg to jump to the right page
-      const currentRegLines = lines.filter(l => l.reg === found.reg);
-      const idx = currentRegLines.findIndex(l => l.id === found.id);
-      if (idx !== -1) {
-        const targetPage = Math.floor(idx / pageSize) + 1;
-        setCurrentPage(targetPage);
-      }
-
-      // Smooth scroll to the target row after rendering
-      setTimeout(() => {
-        const el = document.getElementById(`editor-row-${found.id}`);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }, 150);
-    } else {
-      lastHandledNavRef.current = targetNavigation.timestamp;
-    }
-  }, [targetNavigation, currentReg, lines, pageSize, onSelectReg]);
-
-  // Group available records from dataset
-  const availableRecords = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const l of lines) {
-      counts.set(l.reg, (counts.get(l.reg) || 0) + 1);
+  const c100Counts = useMemo(() => {
+    const counts = { all: 0, '0': 0, '1': 0 };
+    for (const record of records.get('C100') ?? []) {
+      counts.all++;
+      const operation = record.fields[0]?.trim();
+      if (operation === '0' || operation === '1') counts[operation]++;
     }
     return counts;
-  }, [lines]);
+  }, [records]);
+  const rows = records.get(currentReg) ?? [];
+  const gridOperation = currentReg === 'C100' ? c100Operation : 'all';
+  const operationRows = useMemo(() => gridOperation === 'all'
+    ? rows : rows.filter(line => matchesC100Operation(line, gridOperation)), [rows, gridOperation]);
+  const selected = operationRows.find(line => line.id === selectedId);
+  const query = tableFilter.trim().toLowerCase();
+  const filtered = useMemo(() => query ? operationRows.filter(line => line.lineNumber.toString().includes(query)
+    || line.parentDoc?.toLowerCase().includes(query)
+    || line.fields.some(value => value.toLowerCase().includes(query))) : operationRows, [operationRows, query]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const visiblePage = Math.min(page, totalPages);
+  const visible = filtered.slice((visiblePage - 1) * pageSize, visiblePage * pageSize);
+  const showParentDoc = DOCUMENT_CHILDREN.has(currentReg);
+  const layout = SPED_LAYOUT[currentReg] ?? [];
+  const fieldCount = useMemo(() => rows.reduce((count, row) => Math.max(count, row.fields.length), layout.length), [rows, layout.length]);
+  const allFields = Array.from({ length: fieldCount }, (_, index) => ({ index, name: layout[index] ?? 'Campo ' + (index + 1) }));
+  const essential = ESSENTIAL_FIELDS[currentReg]?.flatMap(name => {
+    const index = layout.indexOf(name);
+    return index < 0 ? [] : [{ name, index }];
+  });
+  const columns = allColumns ? allFields : essential?.length ? essential : allFields.slice(0, 6);
+  const parent = selected?.reg === 'C100' ? selected
+    : selected?.parentId === undefined ? undefined : lines.find(line => line.id === selected.parentId && line.reg === 'C100');
+  const noteNumber = parent ? extractC100DocNum(parent.fields) : undefined;
+  const hasRecordTools = currentReg === '0200' || currentReg === 'C170' || currentReg === 'H005' || currentReg === 'H010'
+    || ['C100', 'C190', 'C500', 'C590'].includes(currentReg);
 
-  // Group records by Block
-  const recordsByBlock = useMemo(() => {
-    const map = new Map<string, string[]>();
-    for (const reg of Array.from(availableRecords.keys()).sort()) {
-      const block = reg[0];
-      if (!map.has(block)) {
-        map.set(block, []);
-      }
-      map.get(block)!.push(reg);
+  useEffect(() => {
+    if (!targetNavigation || targetNavigation.timestamp === lastNavigation.current || mode !== 'grid') return;
+    const target = rows.find(line => line.id === targetNavigation.lineId);
+    if (!target) return;
+    if (!matchesC100Operation(target, gridOperation)) {
+      const direction = target.fields[0]?.trim();
+      setC100Operation(direction === '0' || direction === '1' ? direction : 'all');
+      return;
     }
-    return map;
-  }, [availableRecords]);
+    lastNavigation.current = targetNavigation.timestamp;
+    setSelectedId(target.id);
+    setField(undefined);
+    setTableFilter('');
+    setPage(Math.floor(operationRows.indexOf(target) / pageSize) + 1);
+    const frame = requestAnimationFrame(() => document.getElementById('editor-row-' + target.id)
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+    return () => cancelAnimationFrame(frame);
+  }, [targetNavigation, mode, rows, operationRows, gridOperation, pageSize]);
 
-  // Filter tree records
-  const filteredBlocks = useMemo(() => {
-    if (!treeSearch) return recordsByBlock;
-    const query = treeSearch.toLowerCase();
-    const result = new Map<string, string[]>();
-
-    for (const [block, regs] of recordsByBlock.entries()) {
-      const matchingRegs = regs.filter(r => {
-        const desc = (SPED_RECORD_DESCRIPTIONS[r] || '').toLowerCase();
-        return r.toLowerCase().includes(query) || desc.includes(query);
-      });
-      if (matchingRegs.length > 0) {
-        result.set(block, matchingRegs);
-      }
-    }
-    return result;
-  }, [recordsByBlock, treeSearch]);
-
-  // All lines for current reg
-  const regLines = useMemo(() => {
-    return lines.filter(l => l.reg === currentReg);
-  }, [lines, currentReg]);
-
-  // Filter lines by table search query
-  const filteredLines = useMemo(() => {
-    if (!tableFilter.trim()) return regLines;
-    const q = tableFilter.toLowerCase().trim();
-    return regLines.filter(l => {
-      if (l.lineNumber.toString().includes(q)) return true;
-      if (l.parentDoc && l.parentDoc.toLowerCase().includes(q)) return true;
-      return l.fields.some(f => (f || '').toLowerCase().includes(q));
-    });
-  }, [regLines, tableFilter]);
-
-  // Pagination calculation
-  const totalPages = Math.max(1, Math.ceil(filteredLines.length / pageSize));
-  const currentPageLines = useMemo(() => {
-    const start = (currentPage - 1) * pageSize;
-    return filteredLines.slice(start, start + pageSize);
-  }, [filteredLines, currentPage, pageSize]);
-
-  // Field headers for current record
-  const layoutFields = useMemo(() => {
-    return SPED_LAYOUT[currentReg] || [];
-  }, [currentReg]);
-
-  const handleStartEdit = (lineId: number, fieldIndex: number, currentVal: string) => {
-    setEditingCell({ lineId, fieldIndex, initialValue: currentVal });
-    setCellEditValue(currentVal || '');
+  const changeRecord = (reg: string) => {
+    setPage(1);
+    setTableFilter('');
+    setSelectedId(undefined);
+    setField(undefined);
+    onSelectReg(reg);
   };
 
-  const handleSaveEdit = () => {
-    if (editingCell) {
-      if (cellEditValue !== editingCell.initialValue) {
-        onUpdateLineField(editingCell.lineId, editingCell.fieldIndex, cellEditValue);
-      }
-      setEditingCell(null);
-    }
+  const selectRow = (id?: number) => {
+    setSelectedId(id);
+    setField(undefined);
   };
-
-  const handleCancelEdit = () => {
-    setEditingCell(null);
+  const changeOperation = (next: C100OperationFilter) => {
+    if (next === c100Operation) return;
+    setC100Operation(next);
+    setPage(1);
+    if (currentReg === 'C100' && selected && !matchesC100Operation(selected, next)) selectRow();
+  };
+  const changeMode = (next: 'grid' | 'document') => {
+    if (next === mode) return;
+    if (next === 'document' && selected) {
+      const id = DOCUMENT_TYPES[selected.reg] ? selected.id : selected.parentId;
+      if (id !== undefined) setDocumentId(id);
+    }
+    onModeChange(next);
   };
 
   return (
-    <div className="flex flex-col lg:flex-row gap-4 h-[calc(100vh-145px)] min-h-[600px] select-none transition-colors">
-      {/* Left Sidebar: Block & Record Tree */}
-      <aside className="w-full lg:w-72 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col shrink-0 overflow-hidden transition-colors">
-        <div className="p-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/50">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-2.5 top-2.5" />
-            <input
-              type="text"
-              value={treeSearch}
-              onChange={e => setTreeSearch(e.target.value)}
-              placeholder="Filtrar registros (ex: C100)..."
-              className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:ring-1 focus:ring-emerald-500 placeholder:text-slate-400 dark:placeholder:text-slate-500"
-            />
+    <section className="space-y-4 min-w-0">
+      <div className="fiscal-row justify-between">
+        <h1 className="fiscal-heading">Editor de registros</h1>
+        <div className="fiscal-switch" aria-label="Modo do editor" role="group">
+          <button type="button" aria-pressed={mode === 'grid'} onClick={() => changeMode('grid')}><LayoutList size={16} aria-hidden="true" />Grade de registros</button>
+          <button type="button" aria-pressed={mode === 'document'} onClick={() => changeMode('document')}><Files size={16} aria-hidden="true" />Por documento</button>
+        </div>
+      </div>
+      {(mode === 'document' ? c100Counts.all > 0 : currentReg === 'C100') && (
+        <div className="fiscal-row">
+          <span className="fiscal-muted text-sm font-medium">Notas C100</span>
+          <div className="fiscal-switch" aria-label="Operação das notas C100" role="group">
+            {OPERATION_OPTIONS.map(({ id, label }) => (
+              <button key={id} type="button" aria-pressed={c100Operation === id} onClick={() => changeOperation(id)}>
+                {label} <span className="tabular-nums">({c100Counts[id].toLocaleString('pt-BR')})</span>
+              </button>
+            ))}
           </div>
         </div>
-
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 text-xs">
-          {Array.from(filteredBlocks.entries()).map(([block, regs]) => {
-            const blockDesc = SPED_BLOCK_DESCRIPTIONS[block] || `Bloco ${block}`;
-            return (
-              <div key={block} className="p-2">
-                <div className="px-2 py-1 text-[11px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center justify-between">
-                  <span className="truncate" title={blockDesc}>Bloco {block}</span>
-                  <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono font-normal">
-                    {regs.reduce((acc, r) => acc + (availableRecords.get(r) || 0), 0)} reg
-                  </span>
-                </div>
-                <div className="mt-1 space-y-0.5">
-                  {regs.map(reg => {
-                    const count = availableRecords.get(reg) || 0;
-                    const isSelected = reg === currentReg;
-                    const desc = SPED_RECORD_DESCRIPTIONS[reg] || '';
-
-                    return (
-                      <button
-                        key={reg}
-                        onClick={() => onSelectReg(reg)}
-                        title={`${reg} - ${desc} (${count} registros)`}
-                        className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-left transition ${
-                          isSelected
-                            ? 'bg-emerald-600 text-white font-semibold shadow-sm'
-                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <div className="flex items-center space-x-2 truncate pr-1">
-                          <span className="font-mono font-bold">{reg}</span>
-                          <span className={`text-[11px] truncate ${isSelected ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
-                            {desc.split(' ')[0]}
-                          </span>
-                        </div>
-                        <span className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full shrink-0 ${
-                          isSelected ? 'bg-emerald-700 text-emerald-100' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}>
-                          {count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </aside>
-
-      {/* Main Panel: Record Grid & Controls */}
-      <main className="flex-1 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col overflow-hidden transition-colors">
-        {/* Top Control Bar */}
-        <div className="p-3.5 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 flex flex-wrap items-center justify-between gap-3 text-xs">
-          {/* Record Title & Quick Actions */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center space-x-2">
-              <span className="text-base font-bold text-slate-900 dark:text-slate-100 font-mono bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 px-2 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
-                {currentReg}
-              </span>
-              <span className="text-xs text-slate-600 dark:text-slate-400 font-medium hidden sm:inline max-w-[260px] truncate" title={SPED_RECORD_DESCRIPTIONS[currentReg]}>
-                {SPED_RECORD_DESCRIPTIONS[currentReg]}
-              </span>
-            </div>
-
-            {/* Quick Fix Buttons */}
-            {currentReg === '0200' && (
-              <button
-                onClick={onFixWhitespace0200}
-                title="Corrige espaços em branco duplos, no início ou fim das descrições"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 border border-amber-200 dark:border-amber-800 transition font-medium text-xs cursor-pointer"
-              >
-                <Wand2 className="w-3.5 h-3.5" />
-                <span>Corrigir Espaços (0200)</span>
-              </button>
-            )}
-
-            {(currentReg === '0200' || currentReg === 'C170') && (
-              <button
-                onClick={onCleanUnused0200}
-                title="Detecta e remove itens do 0200 que nunca aparecem em C170 nem em H010"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800 transition font-medium text-xs cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Limpar Não Utilizados</span>
-              </button>
-            )}
-
-            {(currentReg === 'H005' || currentReg === 'H010') && (
-              <button
-                onClick={onOpenInventoryModal}
-                title="Ajusta proporcionalmente os itens do inventário para atingir valor total desejado"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 border border-indigo-200 dark:border-indigo-800 transition font-medium text-xs cursor-pointer"
-              >
-                <Wand2 className="w-3.5 h-3.5" />
-                <span>Ajustar Inventário (H005/H010)</span>
-              </button>
-            )}
-
-            {(currentReg === 'C100' || currentReg === 'C170' || currentReg === 'C190') && (
-              <button
-                onClick={() => {
-                  const sel = lines.find(l => l.id === selectedLineId);
-                  let doc: string | undefined;
-                  if (sel) {
-                    if (sel.reg === 'C100') {
-                      doc = extractC100DocNum(sel.fields);
-                    } else if (sel.parentDoc) {
-                      doc = sel.parentDoc;
-                    }
-                  }
-                  onOpenIcmsCstModal(doc);
-                }}
-                title="Reconcilia CFOP, Base de Cálculo, Alíquota e ICMS por CST, zera consumo e bonificações e recria analítico C190"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border border-emerald-300 dark:border-emerald-800 transition font-medium text-xs shadow-2xs cursor-pointer"
-              >
-                <Wand2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Ajustar ICMS/CFOP por CST</span>
-              </button>
-            )}
-
-            {(currentReg === 'C100' || currentReg === 'C190') && onOpenZeroOutboundIcmsModal && (
-              <button
-                onClick={() => {
-                  const sel = lines.find(l => l.id === selectedLineId);
-                  let doc: string | undefined;
-                  if (sel) {
-                    if (
-                      sel.reg === 'C100' &&
-                      (sel.fields[0] || '').trim() === '1' &&
-                      (sel.fields[3] || '').trim() === '55'
-                    ) {
-                      doc = extractC100DocNum(sel.fields);
-                    } else if (sel.reg === 'C190') {
-                      const selIdx = lines.findIndex(l => l.id === sel.id);
-                      let parentC100 = sel.parentId ? lines.find(l => l.id === sel.parentId) : undefined;
-                      if (!parentC100 && selIdx > 0) {
-                        for (let k = selIdx - 1; k >= 0; k--) {
-                          if (lines[k].reg === 'C100') {
-                            parentC100 = lines[k];
-                            break;
-                          }
-                        }
-                      }
-                      if (
-                        parentC100 &&
-                        (parentC100.fields[0] || '').trim() === '1' &&
-                        (parentC100.fields[3] || '').trim() === '55'
-                      ) {
-                        doc = extractC100DocNum(parentC100.fields) || sel.parentDoc;
-                      }
-                    }
-                  }
-                  onOpenZeroOutboundIcmsModal(doc);
-                }}
-                title="Zerar Base, Valor e Alíquota de ICMS em NF-e de saída Modelo 55 (C100 e C190) informando um ou vários números"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-300 dark:border-rose-800 transition font-medium text-xs shadow-2xs whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <Eraser className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-                <span>Zerar ICMS Saídas (Mod. 55)</span>
-              </button>
-            )}
-
-            {(currentReg === 'C100' || currentReg === 'C170' || currentReg === 'C190' || currentReg === 'C500' || currentReg === 'C590') && onOpenUtilityModal && (
-              <button
-                onClick={onOpenUtilityModal}
-                title="Conversão Especial: Transformar faturas de Energia Elétrica e Água lançadas em C100 para os registros corretos C500/C590"
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 border border-amber-300 dark:border-amber-800 transition font-medium text-xs shadow-2xs cursor-pointer"
-              >
-                <Zap className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                <span>Energia/Água (C500)</span>
-              </button>
-            )}
-
-            {/* Selected Line Indicator */}
-            {selectedLineId && (
-              <div className="inline-flex items-center space-x-1.5 px-2.5 py-1 rounded bg-amber-100/80 dark:bg-amber-950/80 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-medium animate-in fade-in duration-200">
-                <span>Linha:</span>
-                <span className="font-mono font-bold">
-                  #{lines.find(l => l.id === selectedLineId)?.lineNumber || '-'}
-                </span>
-                <button
-                  onClick={() => setSelectedLineId(null)}
-                  className="text-amber-700 dark:text-amber-300 hover:text-amber-950 dark:hover:text-amber-100 text-[10px] underline ml-1 cursor-pointer"
-                  title="Desmarcar seleção"
-                >
-                  Desmarcar
-                </button>
-              </div>
-            )}
-
-            {/* Add row button */}
-            <button
-              onClick={() => onAddLine(currentReg)}
-              title="Adicionar novo registro deste tipo"
-              className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition text-xs font-medium cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-              <span>Nova Linha</span>
-            </button>
-
-            {/* Delete row button */}
-            {selectedLineId && (
-              <button
-                onClick={() => {
-                  onDeleteLine(selectedLineId);
-                  setSelectedLineId(null);
-                }}
-                className="inline-flex items-center space-x-1 px-2.5 py-1 rounded bg-red-50 dark:bg-red-950/60 hover:bg-red-100 dark:hover:bg-red-900/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 transition text-xs font-medium cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Excluir Linha</span>
-              </button>
-            )}
-          </div>
-
-          {/* Search in table & Pagination */}
-          <div className="flex items-center space-x-3">
-            <div className="relative">
-              <Filter className="w-3 h-3 text-slate-400 dark:text-slate-500 absolute left-2 top-2" />
-              <input
-                type="text"
-                value={tableFilter}
-                onChange={e => {
-                  setTableFilter(e.target.value);
-                  setCurrentPage(1);
-                }}
-                placeholder="Buscar nesta tabela..."
-                className="w-36 sm:w-44 pl-6 pr-2 py-1 text-xs bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded focus:outline-none focus:ring-1 focus:ring-emerald-500 placeholder:text-slate-400 dark:placeholder:text-slate-500"
-              />
-            </div>
-
-            {/* Page Size */}
-            <select
-              value={pageSize}
-              onChange={e => {
-                setPageSize(Number(e.target.value));
-                setCurrentPage(1);
-              }}
-              className="py-1 px-2 text-xs bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded focus:outline-none cursor-pointer"
-            >
-              <option value={50}>50 / pág</option>
-              <option value={100}>100 / pág</option>
-              <option value={500}>500 / pág</option>
-              <option value={1000}>1000 / pág</option>
-            </select>
-
-            {/* Pagination Controls */}
-            <div className="flex items-center space-x-1.5 font-mono text-xs text-slate-600 dark:text-slate-400">
-              <button
-                onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                disabled={currentPage <= 1}
-                className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-              <span className="px-1 text-[11px] tabular-nums">
-                {currentPage}/{totalPages}
-              </span>
-              <button
-                onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                disabled={currentPage >= totalPages}
-                className="p-1 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-              >
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
-              <span className="text-[11px] text-slate-400 dark:text-slate-500 font-sans ml-1 tabular-nums">
-                ({filteredLines.length.toLocaleString('pt-BR')})
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Table Content */}
-        <div className="flex-1 overflow-auto bg-slate-50/20 dark:bg-slate-950/40 text-xs">
-          {currentPageLines.length === 0 ? (
-            <div className="p-12 text-center text-slate-400 dark:text-slate-500">
-              Nenhum registro encontrado para {currentReg}
-            </div>
-          ) : (
-            <table className="min-w-full divide-y divide-slate-200 dark:divide-slate-800 border-separate border-spacing-0">
-              <thead className="bg-slate-100 dark:bg-slate-800 sticky top-0 z-10 shadow-xs">
-                <tr>
-                  <th className="px-3 py-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700 w-16 bg-slate-100 dark:bg-slate-800">
-                    Linha
-                  </th>
-                  {['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'D761', 'H010'].includes(currentReg) && (
-                    <th className="px-3 py-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 uppercase tracking-wider border-b border-slate-200 dark:border-slate-700 w-24 bg-slate-100 dark:bg-slate-800">
-                      Doc Pai
-                    </th>
-                  )}
-                  {layoutFields.map((field, idx) => (
-                    <th
-                      key={idx}
-                      className="px-3 py-2 text-left text-[11px] font-bold text-slate-700 dark:text-slate-300 tracking-wider border-b border-slate-200 dark:border-slate-700 whitespace-nowrap bg-slate-100 dark:bg-slate-800"
-                      title={`Campo ${idx + 1}: ${field}`}
-                    >
-                      {field}
-                    </th>
+      )}
+      {mode === 'document' ? (
+        <DocumentEditor lines={lines} initialDocumentId={documentId} onDocumentChange={setDocumentId} c100Operation={c100Operation}
+          onOpenRecord={onOpenRecord} onUpdateLineField={onUpdateLineField} onOpenIcmsCstModal={onOpenIcmsCstModal}
+          onOpenZeroOutboundIcmsModal={onOpenZeroOutboundIcmsModal} />
+      ) : (
+        <div className="fiscal-panel editor-workspace">
+          <aside className="record-sidebar" aria-label="Tipos de registro">
+            <h2 className="font-semibold mb-2">Registros</h2>
+            <input className="fiscal-input w-full mb-2" aria-label="Filtrar tipos de registro" type="search"
+              placeholder="Filtrar tipos" value={treeSearch} onChange={event => setTreeSearch(event.target.value)} />
+            <div className="record-tree">
+              {recordsByBlock.map(([block, types]) => (
+                <details key={block} open={currentReg[0] === block || Boolean(treeSearch)}>
+                  <summary>Bloco {block}</summary>
+                  {types.map(reg => (
+                    <button key={reg} type="button" aria-pressed={reg === currentReg}
+                      title={SPED_RECORD_DESCRIPTIONS[reg]} onClick={() => changeRecord(reg)}>
+                      <code>{reg}</code><span className="truncate">{SPED_RECORD_DESCRIPTIONS[reg]}</span>
+                      <span className="fiscal-muted">{records.get(reg)?.length}</span>
+                    </button>
                   ))}
-                  {/* Raw fallback if more fields exist */}
-                  {currentPageLines[0]?.fields.length > layoutFields.length && (
-                    <th className="px-3 py-2 text-left text-[11px] font-bold text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800">
-                      Campos Extras
-                    </th>
-                  )}
-                </tr>
-              </thead>
-              <tbody className="bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
-                {currentPageLines.map(line => {
-                  const isSelected = selectedLineId === line.id;
-                  const showParentDoc = ['C170', 'C190', 'C110', 'C113', 'C195', 'C197', 'D110', 'D190', 'C510', 'C590', 'D510', 'D590', 'D730', 'D731', 'D735', 'D737', 'D750', 'D760', 'D761', 'H010'].includes(currentReg);
-
-                  return (
-                    <tr
-                      key={line.id}
-                      id={`editor-row-${line.id}`}
-                      onClick={() => setSelectedLineId(line.id)}
-                      className={`transition-colors duration-150 cursor-pointer ${
-                        isSelected
-                          ? 'bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100/70 dark:hover:bg-amber-950/60 ring-2 ring-inset ring-amber-400 dark:ring-amber-500 font-medium'
-                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                      }`}
-                    >
-                      {/* Line Number */}
-                      <td className={`px-3 py-1.5 font-mono whitespace-nowrap border-r border-slate-100 dark:border-slate-800 select-none ${
-                        isSelected ? 'bg-amber-100/70 dark:bg-amber-900/60 text-amber-950 dark:text-amber-200 font-bold' : 'text-slate-400 dark:text-slate-500'
-                      }`}>
-                        <div className="flex items-center space-x-1.5">
-                          <span>{line.lineNumber}</span>
-                          {isSelected && (
-                            <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-sans font-bold bg-amber-500 text-white shadow-xs animate-pulse">
-                              Selecionada
-                            </span>
-                          )}
-                        </div>
-                      </td>
-
-                      {/* Parent Document Column */}
-                      {showParentDoc && (
-                        <td className="px-3 py-1.5 text-indigo-700 dark:text-indigo-400 font-semibold whitespace-nowrap border-r border-slate-100 dark:border-slate-800">
-                          {line.parentDoc || '-'}
-                        </td>
-                      )}
-
-                      {/* Dynamic Field Cells with in-place editor */}
-                      {layoutFields.map((field, idx) => {
-                        const val = line.fields[idx] ?? '';
-                        const isEditingThis = editingCell?.lineId === line.id && editingCell?.fieldIndex === idx;
-
-                        const limits = SPED_FIELD_LIMITS[currentReg];
-                        const maxLen = limits ? limits[field] : undefined;
-                        const isExceeded = maxLen ? val.length > maxLen : false;
-                        const hasMojibake = val.includes('\uFFFD') || val.includes('ï¿½');
-
-                        const isCstField = field === 'CST_ICMS';
-                        const cstInfo = isCstField && val ? getCstInfo(val) : undefined;
-
-                        return (
-                          <td
-                            key={idx}
-                            onDoubleClick={() => handleStartEdit(line.id, idx, val)}
-                            className={`px-3 py-1 text-slate-800 dark:text-slate-200 whitespace-nowrap border-r border-slate-100/60 dark:border-slate-800/60 max-w-[320px] truncate ${
-                              isExceeded
-                                ? 'bg-red-50/80 dark:bg-red-950/40 text-red-700 dark:text-red-300 font-semibold'
-                                : hasMojibake
-                                ? 'bg-amber-50/80 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300'
-                                : ''
-                            }`}
-                            title={
-                              isExceeded
-                                ? `ERRO PVA: Tamanho do campo ${field} ultrapassou o limite (${val.length}/${maxLen} caracteres)!\nConteúdo: ${val}\nDuplo clique para editar.`
-                                : hasMojibake
-                                ? `ATENÇÃO: Caracteres corrompidos (mojibake) detectados no campo ${field}.\nConteúdo: ${val}\nDuplo clique para editar.`
-                                : cstInfo
-                                ? `CST ${cstInfo.code}: ${cstInfo.shortDesc}\nBase: ${cstInfo.legalBase}\nDuplo clique para editar`
-                                : `Duplo clique para editar\n${field}: ${val}`
-                            }
-                          >
-                            {isEditingThis ? (
-                              <div className="flex items-center space-x-1">
-                                <input
-                                  type="text"
-                                  autoFocus
-                                  value={cellEditValue}
-                                  onChange={e => setCellEditValue(e.target.value)}
-                                  onBlur={handleSaveEdit}
-                                  onKeyDown={e => {
-                                    if (e.key === 'Enter') handleSaveEdit();
-                                    if (e.key === 'Escape') handleCancelEdit();
-                                  }}
-                                  placeholder={isCstField ? 'Ex: 061, 101, 202' : ''}
-                                  className={`w-full px-1.5 py-0.5 border rounded bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 text-xs font-mono focus:outline-none ${
-                                    maxLen && cellEditValue.length > maxLen
-                                      ? 'border-red-500 focus:ring-1 focus:ring-red-500'
-                                      : 'border-emerald-500 focus:ring-1 focus:ring-emerald-500'
-                                  }`}
-                                />
-                                {maxLen && (
-                                  <span className={`text-[10px] font-mono px-1 select-none shrink-0 ${
-                                    cellEditValue.length > maxLen ? 'text-red-600 dark:text-red-400 font-bold' : 'text-slate-400'
-                                  }`}>
-                                    {cellEditValue.length}/{maxLen}
-                                  </span>
-                                )}
-                                <button
-                                  onClick={handleSaveEdit}
-                                  className="p-1 text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300"
-                                >
-                                  <Check className="w-3 h-3" />
-                                </button>
-                              </div>
-                            ) : cstInfo ? (
-                              <div className="flex items-center space-x-1.5">
-                                <span className={`px-1.5 py-0.2 rounded font-mono text-[10px] font-bold ${
-                                  cstInfo.category === 'ICMS_MONOFASICO'
-                                    ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700'
-                                    : cstInfo.category === 'CSOSN'
-                                    ? 'bg-blue-100 dark:bg-blue-950/80 text-blue-900 dark:text-blue-200 border border-blue-300 dark:border-blue-700'
-                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
-                                }`}>
-                                  {val}
-                                </span>
-                                <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
-                                  {cstInfo.shortDesc}
-                                </span>
-                              </div>
-                            ) : isExceeded ? (
-                              <div className="flex items-center space-x-1">
-                                <span className="truncate">{val}</span>
-                                <span className="inline-flex items-center px-1 py-0.2 rounded text-[9px] font-bold bg-red-600 text-white shrink-0">
-                                  {val.length}/{maxLen}
-                                </span>
-                              </div>
-                            ) : (
-                              <span>{val || <span className="text-slate-300 dark:text-slate-600 italic">vazio</span>}</span>
-                            )}
+                </details>
+              ))}
+            </div>
+          </aside>
+          <div className="editor-content">
+            <label className="record-select">
+              Tipo de registro
+              <select className="fiscal-input w-full mt-1" value={currentReg} onChange={event => changeRecord(event.target.value)}>
+                {!records.has(currentReg) && <option value={currentReg}>{currentReg}</option>}
+                {[...records.keys()].sort().map(reg => <option key={reg} value={reg}>{reg} · {SPED_RECORD_DESCRIPTIONS[reg]}</option>)}
+              </select>
+            </label>
+            <div className="fiscal-row justify-between">
+              <div className="min-w-0">
+                <code className="fiscal-muted text-xs">{currentReg}</code>
+                <h2 className="font-semibold break-words">{SPED_RECORD_DESCRIPTIONS[currentReg] || 'Registro ' + currentReg}</h2>
+              </div>
+              <div className="fiscal-row">
+                {hasRecordTools && <ActionMenu label="Ações">{close => <>
+                  {currentReg === '0200' && <button type="button" onClick={() => { close(); onFixWhitespace0200(); }}>Corrigir espaços</button>}
+                  {['0200', 'C170'].includes(currentReg) && <button type="button" onClick={() => { close(); onCleanUnused0200(); }}>Limpar itens não utilizados</button>}
+                  {['H005', 'H010'].includes(currentReg) && <button type="button" onClick={() => { close(); onOpenInventoryModal(); }}>Ajustar inventário</button>}
+                  {['C100', 'C170', 'C190'].includes(currentReg) && parent && noteNumber &&
+                    <button type="button" onClick={() => { close(); onOpenIcmsCstModal(parent.id); }}>Ajustar ICMS / CFOP da nota</button>}
+                  {['C100', 'C190'].includes(currentReg) && parent?.fields[0] === '1' && parent.fields[3] === '55' && noteNumber &&
+                    <button type="button" onClick={() => { close(); onOpenZeroOutboundIcmsModal(parent.id); }}>Zerar ICMS da nota</button>}
+                  {['C100', 'C170', 'C190', 'C500', 'C590'].includes(currentReg) &&
+                    <button type="button" onClick={() => { close(); onOpenUtilityModal(); }}>Converter energia e água</button>}
+                </>}</ActionMenu>}
+                <button type="button" className="fiscal-button" disabled={rows.length === 0}
+                  onClick={() => {
+                    const operation = gridOperation === 'all' ? undefined : gridOperation;
+                    onAddLine(currentReg, selected?.id, operation);
+                    selectRow();
+                  }}><Plus size={15} aria-hidden="true" />Nova linha</button>
+              </div>
+            </div>
+            <div className="fiscal-row justify-between mt-3 mb-3">
+              <input className="fiscal-input" type="search" aria-label="Filtrar nesta tabela" placeholder="Filtrar nesta tabela"
+                value={tableFilter} onChange={event => { setTableFilter(event.target.value); setPage(1); selectRow(); }} />
+              {allFields.length > columns.length || allColumns ? (
+                <button type="button" className="fiscal-button" aria-pressed={allColumns} onClick={() => setAllColumns(value => !value)}>
+                  {allColumns ? 'Colunas essenciais' : 'Todas as colunas'}
+                </button>
+              ) : null}
+            </div>
+            <div className={selected ? 'record-grid with-inspector' : 'record-grid'}>
+              <div className="min-w-0">
+                {visible.length > 0 ? (
+                  <div className="fiscal-scroll record-scroll">
+                    <table className="fiscal-table record-table">
+                      <thead><tr>
+                        <th scope="col" className="pinned-line">Linha</th>
+                        {showParentDoc && <th scope="col" className="pinned-document">Documento</th>}
+                        {columns.map(({ name, index }) => <th scope="col" key={index}
+                          className={(name === 'NUM_DOC' && !showParentDoc ? 'pinned-document ' : '') + (name.startsWith('VL_') ? 'text-right' : '')}
+                          title={name}>{FIELD_LABELS[name] || name}</th>)}
+                      </tr></thead>
+                      <tbody>{visible.map(line => (
+                        <tr key={line.id} id={'editor-row-' + line.id} data-selected={line.id === selectedId}
+                          onClick={() => { if (line.id !== selectedId) selectRow(line.id); }}>
+                          <td className="pinned-line">
+                            <button type="button" className="fiscal-text-button tabular-nums" aria-label={'Selecionar linha ' + line.lineNumber}
+                              aria-pressed={line.id === selectedId} onClick={event => { event.stopPropagation(); selectRow(line.id); }}>{line.lineNumber}</button>
                           </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
+                          {showParentDoc && <td className="pinned-document font-mono">{line.parentDoc || '—'}</td>}
+                          {columns.map(({ name, index }) => {
+                            const value = line.fields[index] ?? '';
+                            const displayValue = line.reg === 'C100' && name === 'IND_OPER'
+                              ? value.trim() === '0' ? 'Entrada' : value.trim() === '1' ? 'Saída' : value
+                              : value;
+                            const limit = SPED_FIELD_LIMITS[line.reg]?.[name];
+                            const pinned = name === 'NUM_DOC' && !showParentDoc;
+                            return (
+                              <td key={index} className={(pinned ? 'pinned-document ' : '') + (name.startsWith('VL_') ? 'text-right tabular-nums' : '')}
+                                onDoubleClick={() => { setSelectedId(line.id); setField(previous => ({ index, revision: (previous?.revision ?? 0) + 1 })); }}
+                                title={value}>
+                                <span className={limit && value.length > limit ? 'fiscal-error' : ''}>{displayValue || '—'}</span>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                ) : <p className="fiscal-muted py-6">Nenhum registro encontrado para {currentReg}.</p>}
+                <div className="fiscal-row justify-between mt-3 text-xs">
+                  <span className="fiscal-muted tabular-nums">{filtered.length.toLocaleString('pt-BR')} registros</span>
+                  <div className="fiscal-row">
+                    <select className="fiscal-input" aria-label="Registros por página" value={pageSize}
+                      onChange={event => { setPageSize(Number(event.target.value)); setPage(1); }}>
+                      {[50, 100, 500, 1000].map(size => <option key={size} value={size}>{size} / pág</option>)}
+                    </select>
+                    <button type="button" className="fiscal-button" disabled={visiblePage <= 1} onClick={() => setPage(visiblePage - 1)}>Anterior</button>
+                    <span className="fiscal-muted">{visiblePage} / {totalPages}</span>
+                    <button type="button" className="fiscal-button" disabled={visiblePage >= totalPages} onClick={() => setPage(visiblePage + 1)}>Próxima</button>
+                  </div>
+                </div>
+              </div>
+              {selected && <div className="min-w-0">
+                <RecordInspector key={selected.id + ':' + (field?.revision ?? 0)} line={selected} fieldIndex={field?.index}
+                  onSave={onUpdateLineField} onDeselect={() => selectRow()} />
+                <button type="button" className="fiscal-button fiscal-error mt-2"
+                  onClick={() => { selectRow(); onDeleteLine(selected.id); }}>
+                  <Trash2 size={15} aria-hidden="true" />Excluir linha
+                </button>
+              </div>}
+            </div>
+          </div>
         </div>
-      </main>
-    </div>
+      )}
+    </section>
   );
-};
+}

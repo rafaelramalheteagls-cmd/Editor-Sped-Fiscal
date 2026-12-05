@@ -1,9 +1,13 @@
 # Build stage
-FROM node:20-alpine AS builder
+FROM oven/bun:1.3.14 AS bun
+FROM node:24-bookworm-slim AS builder
 WORKDIR /app
-COPY package*.json ./
-RUN npm install
-COPY . .
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+COPY index.html tsconfig.json vite.config.ts ./
+COPY src ./src
+COPY public ./public
 RUN npm run build
 
 # Production serve stage using lightweight nginx

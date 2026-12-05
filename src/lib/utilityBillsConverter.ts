@@ -402,7 +402,7 @@ export function convertUtilityInvoices(
     configMap.set(cfg.c100Id, cfg);
   }
 
-  const updatedLines: SpedLine[] = [];
+  let updatedLines: SpedLine[] = [];
   const newUtilityBlocks: SpedLine[] = [];
   const removedRecordsCount: Record<string, number> = {};
   const addedRecordsCount: Record<string, number> = {};
@@ -414,7 +414,7 @@ export function convertUtilityInvoices(
     vlDoc: number;
   }[] = [];
 
-  let nextId = Math.max(...lines.map(l => l.id), 100000) + 1;
+  let nextId = lines.reduce((maxId, line) => Math.max(maxId, line.id), 100000) + 1;
 
   let i = 0;
   while (i < lines.length) {
@@ -748,22 +748,13 @@ export function convertUtilityInvoices(
       insertIndex = updatedLines.length;
     }
 
-    updatedLines.splice(insertIndex, 0, ...newUtilityBlocks);
+    updatedLines = updatedLines.slice(0, insertIndex).concat(newUtilityBlocks, updatedLines.slice(insertIndex));
   }
-
-  // 4. Reorganiza a ordem hierárquica do Bloco C para garantir conformidade absoluta com o PVA
-  const structuredLines = reorganizeBlockCStructure(updatedLines);
-
-  // Renumera as linhas sequencialmente
-  for (let idx = 0; idx < structuredLines.length; idx++) {
-    structuredLines[idx].lineNumber = idx + 1;
-  }
-
-  // Recalcula integralmente todos os totalizadores SPED (0990, C990, 9900, 9990, 9999)
-  const finalSyncedLines = recalculateAllSpedTotalizers(structuredLines);
 
   return {
-    updatedLines: finalSyncedLines,
+    updatedLines: convertedInvoices.length > 0
+      ? recalculateAllSpedTotalizers(reorganizeBlockCStructure(updatedLines))
+      : lines,
     convertedCount: convertedInvoices.length,
     removedRecordsCount,
     addedRecordsCount,

@@ -5,12 +5,12 @@
  */
 
 import { SpedLine, ValidationIssue } from '../types';
-import { parseFloatSped, formatFloatSped, formatCurrencyBRL } from './spedParser';
+import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems } from './spedParser';
 import { validateCnpj, validateCpf, validateChaveNfe, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
-import { getUsedParticipants } from './spedFiscalSync';
+import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks } from './spedFiscalSync';
 import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
@@ -54,6 +54,16 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // 2.1. Validação Geral de Tamanho Máximo de Campos (Regra Oficial PVA: "Tamanho do campo inválido")
   // e Detecção de Caracteres Corrompidos / Mojibake
   for (const line of lines) {
+    if (!line.raw.endsWith('|')) {
+      issues.push({
+        id: `MISSING_LINE_DELIMITER_${line.id}`,
+        severity: 'ADVERTENCIA',
+        code: 'INT-DELIMITADOR-FINAL',
+        record: line.reg,
+        line: line.lineNumber,
+        message: 'Registro sem barra vertical no fim da linha. Os campos foram preservados e o editor incluirá a barra ao exportar.',
+      });
+    }
     const limits = SPED_FIELD_LIMITS[line.reg];
     if (limits) {
       const fieldNames = SPED_LAYOUT[line.reg] || [];
@@ -284,7 +294,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
 
     // Regra Oficial PVA: Campo obrigatório para contribuintes domiciliados no Brasil
     const isBrasil = !codPais || codPais === '' || codPais === '1058';
-    if (isBrasil && (!codMun || codMun.length !== 7)) {
+    if (isBrasil && !/^\d{7}$/.test(codMun)) {
+      const canFix = Boolean(get0150MunicipalityFromHeader(r0150, r0000));
       issues.push({
         id: `0150_MUN_${r0150.lineNumber}`,
         severity: 'ERRO',
@@ -295,8 +306,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         line: r0150.lineNumber,
         field: 'COD_MUN',
         message: `Campo 08 (COD_MUN) obrigatório para contribuintes domiciliados no Brasil no participante [${codPart} - ${nome}].`,
-        canFix: true,
-        fixAction: 'fix_missing_0150_municipios',
+        canFix,
+        fixAction: canFix ? 'fix_missing_0150_municipios' : undefined,
       });
     }
 
@@ -333,9 +344,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
 
   // 5. Validação de Itens (0200) e checagem de tipos
   const r0200List = regMap.get('0200') || [];
-  const registeredItemCodes = new Set<string>();
   const itemTypeMap = new Map<string, string>(); // codItem -> tipoItem
-  const usedItemCodes = new Set<string>();
   const whitespaceItemLines: number[] = [];
   const VALID_TIPOS_ITEM = ['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '99'];
 
@@ -346,7 +355,6 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     const cest = (r0200.fields[11] || '').trim();
 
     if (codItem) {
-      registeredItemCodes.add(codItem);
       itemTypeMap.set(codItem, tipoItem);
     }
 
@@ -415,31 +423,14 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     });
   }
 
-  // Coleta de itens usados
-  for (const line of lines) {
-    if (line.reg === 'C170' && line.fields[1]) {
-      usedItemCodes.add(line.fields[1].trim());
-    } else if (line.reg === 'D737' && line.fields[2]) {
-      usedItemCodes.add(line.fields[2].trim());
-    } else if (line.reg === 'H010' && line.fields[0]) {
-      usedItemCodes.add(line.fields[0].trim());
-    } else if (line.reg === 'K200' && line.fields[1]) {
-      usedItemCodes.add(line.fields[1].trim());
-    } else if (line.reg === 'K230' && line.fields[3]) {
-      usedItemCodes.add(line.fields[3].trim());
-    } else if (line.reg === 'K235' && line.fields[1]) {
-      usedItemCodes.add(line.fields[1].trim());
-    }
-  }
-
-  const unusedItemsCount = Array.from(registeredItemCodes).filter(code => !usedItemCodes.has(code)).length;
+  const unusedItemsCount = findUnusedSpedItems(lines).length;
   if (unusedItemsCount > 0) {
     issues.push({
       id: '0200_UNUSED_ITEMS',
       severity: 'INFO',
       code: 'REG-0200-UNUSED',
       record: '0200',
-      message: `${unusedItemsCount} produto(s) cadastrado(s) no registro 0200 não possuem movimentação em C170, H010 ou Bloco K.`,
+      message: `${unusedItemsCount} cadastro(s) do registro 0200 estão sem referência de item no arquivo.`,
       canFix: true,
       fixAction: 'clean_0200',
     });
@@ -936,6 +927,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // 6.5. VALIDAÇÃO OFICIAL PVA - BLOCO D (CONHECIMENTOS DE TRANSPORTE - D100)
   // ========================================================================
   const rD100List = regMap.get('D100') || [];
+  const participantRelinks = getD100ParticipantRelinks(lines);
   for (const rD100 of rD100List) {
     const indOper = (rD100.fields[0] || '').trim();
     const codPart = (rD100.fields[2] || '').trim();
@@ -947,7 +939,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
 
     // Regra Oficial PVA: Para documentos de entrada (IND_OPER=0), o preenchimento do campo é obrigatório se "COD_MOD" for igual a "57", "63" ou "67".
     if (indOper === '0' && ['57', '63', '67'].includes(codMod)) {
-      if (!codMunOrig || codMunOrig.length !== 7) {
+      if (!/^\d{7}$/.test(codMunOrig)) {
         issues.push({
           id: `D100_MUN_ORIG_${rD100.lineNumber}`,
           severity: 'ERRO',
@@ -957,13 +949,11 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           record: 'D100',
           line: rD100.lineNumber,
           field: '24 - COD_MUN_ORIG',
-          message: `Campo 24 (COD_MUN_ORIG) obrigatório não informado no CT-e [${numDoc}].`,
-          canFix: true,
-          fixAction: 'fix_missing_d100_municipios',
+          message: `Confira o município de origem (COD_MUN_ORIG) no XML do CT-e [${numDoc}].`,
         });
       }
 
-      if (!codMunDest || codMunDest.length !== 7) {
+      if (!/^\d{7}$/.test(codMunDest)) {
         issues.push({
           id: `D100_MUN_DEST_${rD100.lineNumber}`,
           severity: 'ERRO',
@@ -973,20 +963,19 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           record: 'D100',
           line: rD100.lineNumber,
           field: '25 - COD_MUN_DEST',
-          message: `Campo 25 (COD_MUN_DEST) obrigatório não informado no CT-e [${numDoc}].`,
-          canFix: true,
-          fixAction: 'fix_missing_d100_municipios',
+          message: `Confira o município de destino (COD_MUN_DEST) no XML do CT-e [${numDoc}].`,
         });
       }
     }
 
     // Regra Oficial PVA: O CNPJ/CPF da chave do documento eletrônico não confere com o CNPJ/CPF do participante informado.
-    if (chvCte.length === 44) {
+    if (/^\d{44}$/.test(chvCte) && rD100.fields[1]?.trim() === '1') {
       const cnpjChave = chvCte.substring(6, 20);
       const partInfo = participantMap.get(codPart);
-      const cnpjPart = partInfo?.cnpj || '';
+      const cnpjPart = partInfo?.cnpj?.replace(/[^\d]/g, '') || '';
 
-      if (cnpjPart && cnpjChave !== cnpjPart) {
+      if (cnpjChave !== cnpjPart) {
+        const canFix = participantRelinks.has(rD100.id);
         issues.push({
           id: `D100_CHV_PART_${rD100.lineNumber}`,
           severity: 'ERRO',
@@ -997,8 +986,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           line: rD100.lineNumber,
           field: '10 - CHV_CTE',
           message: `O CNPJ da chave (${cnpjChave}) não confere com o participante [${codPart} - ${partInfo?.nome || ''}] informado no CT-e [${numDoc}].`,
-          canFix: true,
-          fixAction: 'fix_d100_participant_mismatch',
+          canFix,
+          fixAction: canFix ? 'fix_d100_participant_mismatch' : undefined,
         });
       }
     }
@@ -1270,6 +1259,18 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   const rE111List = regMap.get('E111') || [];
   const rE116List = regMap.get('E116') || [];
   const rE113List = regMap.get('E113') || [];
+  const hasMultipleAssessments = hasMultipleIcmsAssessments(lines);
+  if (hasMultipleAssessments) {
+    const record = rE100List[1] ?? rE110List[1];
+    issues.push({
+      id: 'MULTIPLE_ICMS_ASSESSMENTS',
+      severity: 'ADVERTENCIA',
+      code: 'INT-E110-PERIODOS',
+      record: record.reg,
+      line: record.lineNumber,
+      message: MULTIPLE_ICMS_ASSESSMENTS_NOTICE,
+    });
+  }
 
   // Somatório global dos registros analíticos do período para confronto com o E110
   // Conforme query oficial:
@@ -1280,7 +1281,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   let calculatedDebitosIcms = 0;
   let calculatedCreditosIcms = 0;
 
-  for (const line of lines) {
+  for (const line of hasMultipleAssessments ? [] : lines) {
     let cfop = '';
     let vlIcms = 0;
 
@@ -1365,7 +1366,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     const debEsp = parseFloatSped(rE110.fields[13]);
 
     // 7.1 REGRA_VL_TOT_DEBITOS_E110_17002_V1
-    if (Math.abs(vlTotDebitos - calculatedDebitosIcms) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlTotDebitos - calculatedDebitosIcms) > 0.05) {
       const rule = getPvaRule('REGRA_VL_TOT_DEBITOS_E110_17002_V1');
       issues.push({
         id: `PVA_REGRA_VL_TOT_DEBITOS_E110_${rE110.lineNumber}`,
@@ -1382,7 +1383,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
 
     // 7.2 REGRA_VL_TOT_CREDITOS_E110_17002_V1
-    if (Math.abs(vlTotCreditos - calculatedCreditosIcms) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlTotCreditos - calculatedCreditosIcms) > 0.05) {
       const rule = getPvaRule('REGRA_VL_TOT_CREDITOS_E110_17002_V1');
       issues.push({
         id: `PVA_REGRA_VL_TOT_CREDITOS_E110_${rE110.lineNumber}`,
@@ -1476,7 +1477,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     let sumE111OutrosCred = 0;
     let sumE111EstornoDeb = 0;
 
-    for (const rE111 of rE111List) {
+    for (const rE111 of hasMultipleAssessments ? [] : rE111List) {
       const codAj = (rE111.fields[0] || '').trim();
       const vlAj = parseFloatSped(rE111.fields[2]);
       if (codAj.length >= 4) {
@@ -1491,7 +1492,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       }
     }
 
-    if (Math.abs(vlTotAjDebitos - sumE111OutrosDeb) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlTotAjDebitos - sumE111OutrosDeb) > 0.05) {
       const rule = getPvaRule('REGRA_VL_TOT_AJ_DEBITOS_E110');
       issues.push({
         id: `PVA_REGRA_VL_TOT_AJ_DEBITOS_E110_${rE110.lineNumber}`,
@@ -1506,7 +1507,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
 
-    if (Math.abs(vlEstornosCred - sumE111EstornoCred) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlEstornosCred - sumE111EstornoCred) > 0.05) {
       const rule = getPvaRule('REGRA_VL_ESTORNOS_CRED_E110');
       issues.push({
         id: `PVA_REGRA_VL_ESTORNOS_CRED_E110_${rE110.lineNumber}`,
@@ -1521,7 +1522,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
 
-    if (Math.abs(vlTotAjCreditos - sumE111OutrosCred) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlTotAjCreditos - sumE111OutrosCred) > 0.05) {
       const rule = getPvaRule('REGRA_VL_TOT_AJ_CREDITOS_E110');
       issues.push({
         id: `PVA_REGRA_VL_TOT_AJ_CREDITOS_E110_${rE110.lineNumber}`,
@@ -1536,7 +1537,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
 
-    if (Math.abs(vlEstornosDeb - sumE111EstornoDeb) > 0.05) {
+    if (!hasMultipleAssessments && Math.abs(vlEstornosDeb - sumE111EstornoDeb) > 0.05) {
       const rule = getPvaRule('REGRA_VL_ESTORNOS_DEB_E110');
       issues.push({
         id: `PVA_REGRA_VL_ESTORNOS_DEB_E110_${rE110.lineNumber}`,
@@ -1552,7 +1553,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
 
     // 7.7 REGRA_ICMS_REC_E116: Soma(E116.VL_OR) == E110.VL_ICMS_RECOLHER + E110.DEB_ESP
-    if (rE116List.length > 0 || (vlIcmsRecolher + debEsp) > 0.01) {
+    if (!hasMultipleAssessments && (rE116List.length > 0 || (vlIcmsRecolher + debEsp) > 0.01)) {
       const sumE116VlOr = rE116List.reduce((acc, l) => acc + parseFloatSped(l.fields[1]), 0);
       const expectedGuias = vlIcmsRecolher + debEsp;
       if (Math.abs(sumE116VlOr - expectedGuias) > 0.05) {

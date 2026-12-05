@@ -4,6 +4,68 @@
  */
 
 import { SpedLine, SpedMetadata, CfopSummaryItem, CfopTotals, CfopRecordDetail } from '../types';
+import { CHILD_RECORDS_MAP, SPED_LAYOUT } from './spedLayout';
+
+export function getDependentSpedLines(lines: SpedLine[], parentIndex: number): SpedLine[] {
+  const childTypes = CHILD_RECORDS_MAP[lines[parentIndex]?.reg];
+  if (!childTypes) return [];
+
+  const dependents: SpedLine[] = [];
+  // The TXT encodes the hierarchy by order. Some children have no cached parentId.
+  for (let index = parentIndex + 1; index < lines.length && childTypes.includes(lines[index].reg); index++) {
+    dependents.push(lines[index]);
+  }
+  return dependents;
+}
+
+const itemReferenceFields = new Set(['COD_ITEM', 'COD_ITEM_ORI', 'COD_ITEM_DEST', 'COD_INS_SUBST', 'IDENT_MERC', 'COD_ANT_ITEM']);
+
+export function findUnusedSpedItems(lines: SpedLine[]): Array<{ item: SpedLine; dependents: SpedLine[] }> {
+  const unused = new Set(lines.filter(line => line.reg === '0200').map(line => line.fields[0]?.trim()).filter(Boolean));
+  for (const line of lines) {
+    if (unused.size === 0) return [];
+    const layout = SPED_LAYOUT[line.reg] ?? [];
+    for (const [index, value] of line.fields.entries()) {
+      if (line.reg === '0200' && index === 0) continue;
+      // A field outside the local layout may belong to a record version the editor does not know.
+      if (value && (index >= layout.length || itemReferenceFields.has(layout[index]))) unused.delete(value.trim());
+    }
+  }
+
+  return lines.flatMap((item, index) => item.reg === '0200' && unused.has(item.fields[0]?.trim())
+    ? [{ item, dependents: getDependentSpedLines(lines, index) }]
+    : []);
+}
+
+export type C100OperationFilter = 'all' | '0' | '1';
+
+export function matchesC100Operation(line: SpedLine, filter: C100OperationFilter): boolean {
+  return filter === 'all' || (line.reg === 'C100' && line.fields[0]?.trim() === filter);
+}
+
+export function insertSpedRecord(
+  lines: SpedLine[], reg: string, afterId?: number, operation?: Exclude<C100OperationFilter, 'all'>,
+): SpedLine[] {
+  const anchor = afterId === undefined
+    ? lines.map(line => line.reg).lastIndexOf(reg)
+    : lines.findIndex(line => line.id === afterId && line.reg === reg);
+  if (anchor < 0) return lines;
+
+  const sibling = lines[anchor];
+  const insertIndex = anchor + 1 + getDependentSpedLines(lines, anchor).length;
+  const fields = new Array(SPED_LAYOUT[reg]?.length ?? sibling.fields.length).fill('');
+  if (reg === 'C100' && operation !== undefined) fields[0] = operation;
+  const newLine: SpedLine = {
+    id: lines.reduce((maxId, line) => Math.max(maxId, line.id), 0) + 1,
+    lineNumber: insertIndex + 1,
+    reg,
+    fields,
+    raw: `|${reg}|${fields.join('|')}|`,
+    parentId: sibling.parentId,
+    parentDoc: sibling.parentDoc,
+  };
+  return [...lines.slice(0, insertIndex), newLine, ...lines.slice(insertIndex)];
+}
 
 export function parseFloatSped(val: string | number | undefined): number {
   if (val === undefined || val === null || val === '') return 0;
@@ -16,6 +78,26 @@ export function parseFloatSped(val: string | number | undefined): number {
 export function formatFloatSped(num: number, decimals: number = 2): string {
   if (isNaN(num)) return '0,00';
   return num.toFixed(decimals).replace('.', ',');
+}
+
+export function allocateSpedCents(total: number, weights: number[]): number[] | undefined {
+  const target = Math.round(total * 100);
+  if (total < 0 || !Number.isSafeInteger(target) || weights.some(weight => weight < 0 || !Number.isFinite(weight))) {
+    return undefined;
+  }
+  const weightTotal = weights.reduce((sum, weight) => sum + weight, 0);
+  if (!Number.isFinite(weightTotal)) return undefined;
+
+  let cumulativeWeight = 0;
+  let allocated = 0;
+  return weights.map((weight, index) => {
+    cumulativeWeight += weight;
+    const fraction = weightTotal > 0 ? cumulativeWeight / weightTotal : (index + 1) / weights.length;
+    const next = index === weights.length - 1 ? target : Math.round(target * fraction);
+    const cents = next - allocated;
+    allocated = next;
+    return cents;
+  });
 }
 
 export function formatCurrencyBRL(val: number): string {
@@ -50,6 +132,71 @@ export function extractC100DocNum(fields: string[]): string {
   return fields[6] || '';
 }
 
+export function getParentDocumentLabel(reg: string, fields: string[], id: number): string | undefined {
+  const fallback = reg + ' #' + id;
+  switch (reg) {
+    case 'C100': return fields[6] || fields[7]?.substring(25, 34) || fallback;
+    case 'C500': return fields[8] || fallback;
+    case 'D100':
+    case 'D500': return fields[7] || fallback;
+    case 'D700': {
+      const number = fields[20]?.length === 44 ? Number.parseInt(fields[20].substring(25, 34), 10) : 0;
+      return fields[6] || (number ? String(number) : fallback);
+    }
+    case 'D750': return fields[1] ? 'Sér.' + fields[1] + ' (' + (fields[2] || '') + ')' : fallback;
+  }
+}
+
+export function getSpedFieldStructureError(value: string): string | undefined {
+  if (value.includes('|')) return 'A barra vertical (|) separa os campos do SPED. Remova esse caractere para salvar.';
+  if (/[\r\n]/.test(value)) return 'Um campo do SPED deve ficar em uma única linha. Remova a quebra de linha para salvar.';
+}
+
+export function parseSpedFileForEditing(content: string, fileName: string) {
+  const firstRecord = content.trimStart().split(/\r?\n/, 1)[0].trimEnd();
+  const fieldCount = firstRecord.split('|').length - (firstRecord.endsWith('|') ? 3 : 2);
+  // Recognize the opening record while allowing fiscal inconsistencies to be edited.
+  if (!firstRecord.startsWith('|0000|') || fieldCount < 5) {
+    throw new Error('O TXT deve começar com um registro de abertura 0000 do SPED. O arquivo atual foi mantido.');
+  }
+  return parseSpedContent(content, fileName);
+}
+
+export function getSpedMetadata(lines: SpedLine[], source: Pick<SpedMetadata, 'fileName' | 'fileSize'>): SpedMetadata {
+  const blocksCount: Record<string, number> = {};
+  const recordsCount: Record<string, number> = {};
+  let openingFields: string[] | undefined;
+  for (const { reg, fields } of lines) {
+    const block = reg.charAt(0);
+    blocksCount[block] = (blocksCount[block] || 0) + 1;
+    recordsCount[reg] = (recordsCount[reg] || 0) + 1;
+    if (reg === '0000' && !openingFields) openingFields = fields;
+  }
+
+  const [
+    codVer, codFin, periodoInicio, periodoFim, razaoSocial, cnpj, cpf, uf, ie, codMun, , , indPerfil, indAtiv,
+  ] = openingFields ?? [];
+
+  return {
+    ...source,
+    totalLines: lines.length,
+    codVer: codVer || '017',
+    codFin: codFin || '0',
+    periodoInicio: periodoInicio || '',
+    periodoFim: periodoFim || '',
+    razaoSocial: razaoSocial || 'EMPRESA NÃO IDENTIFICADA',
+    cnpj: cnpj || '',
+    cpf: cpf || '',
+    uf: uf || '',
+    ie: ie || '',
+    codMun: codMun || '',
+    indPerfil: indPerfil || 'A',
+    indAtiv: indAtiv || '0',
+    blocksCount,
+    recordsCount,
+  };
+}
+
 /**
  * Converte o conteúdo bruto de um arquivo SPED em array de SpedLine com metadados do 0000
  */
@@ -59,82 +206,38 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
 } {
   const rawLines = content.split(/\r?\n/);
   const lines: SpedLine[] = [];
-  const blocksCount: Record<string, number> = {};
-  const recordsCount: Record<string, number> = {};
 
   let currentParentId: number | undefined = undefined;
   let currentParentDoc: string | undefined = undefined;
-
-  let meta0000: Partial<SpedMetadata> = {
-    fileName,
-    fileSize: content.length,
-    totalLines: 0,
-    codVer: '',
-    codFin: '',
-    periodoInicio: '',
-    periodoFim: '',
-    razaoSocial: '',
-    cnpj: '',
-    cpf: '',
-    uf: '',
-    ie: '',
-    codMun: '',
-    indPerfil: '',
-    indAtiv: '',
-  };
+  let currentChildTypes: readonly string[] = [];
 
   for (let i = 0; i < rawLines.length; i++) {
-    const raw = rawLines[i].trim();
+    const source = rawLines[i].trimStart();
+    const trimmed = source.trimEnd();
+    const raw = trimmed.endsWith('|') ? trimmed : source;
     if (!raw || !raw.startsWith('|')) continue;
 
     const parts = raw.split('|');
     // SPED format: |REG|CAMPO1|CAMPO2|...|
-    if (parts.length < 3) continue;
+    if (!parts[1]) continue;
 
     const reg = parts[1].toUpperCase();
-    const fields = parts.slice(2, parts.length - 1);
+    const fields = parts.slice(2, raw.endsWith('|') ? -1 : undefined);
     const lineNumber = i + 1;
     const id = lineNumber;
 
-    const block = reg.charAt(0);
-    blocksCount[block] = (blocksCount[block] || 0) + 1;
-    recordsCount[reg] = (recordsCount[reg] || 0) + 1;
-
-    // Rastrear pais para registros filhos
-    if (reg === 'C100') {
+    // Os filhos de um documento são contíguos no TXT.
+    const documentLabel = getParentDocumentLabel(reg, fields, id);
+    const isChild = currentChildTypes.includes(reg);
+    if (documentLabel !== undefined) {
       currentParentId = id;
-      currentParentDoc = fields[6] || (fields[7] ? fields[7].substring(25, 34) : `C100 #${id}`);
-    } else if (reg === 'C500') {
-      currentParentId = id;
-      currentParentDoc = fields[8] || `C500 #${id}`;
-    } else if (reg === 'D100') {
-      currentParentId = id;
-      currentParentDoc = fields[7] || `D100 #${id}`;
-    } else if (reg === 'D500') {
-      currentParentId = id;
-      currentParentDoc = fields[7] || `D500 #${id}`;
-    } else if (reg === 'D700') {
-      currentParentId = id;
-      const chvNum = fields[20] && fields[20].length === 44
-        ? String(parseInt(fields[20].substring(25, 34), 10) || '')
-        : '';
-      currentParentDoc = fields[6] || chvNum || `D700 #${id}`;
-    } else if (reg === 'D750') {
-      currentParentId = id;
-      currentParentDoc = fields[1] ? `Sér.${fields[1]} (${fields[2] || ''})` : `D750 #${id}`;
-    } else if (['C001', 'D001', 'E001', 'H001', '0001', '1001', '9001', 'B001', 'G001', 'K001'].includes(reg)) {
+      currentParentDoc = documentLabel;
+      currentChildTypes = CHILD_RECORDS_MAP[reg] ?? [];
+    } else if (!isChild) {
       currentParentId = undefined;
       currentParentDoc = undefined;
+      currentChildTypes = [];
     }
-
-    const isChild = [
-      'C170', 'C190', 'C110', 'C113', 'C120', 'C195', 'C197',
-      'C510', 'C590',
-      'D110', 'D190',
-      'D510', 'D590',
-      'D730', 'D731', 'D735', 'D737',
-      'D760', 'D761',
-    ].includes(reg);
 
     lines.push({
       id,
@@ -145,48 +248,16 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
       parentId: isChild ? currentParentId : undefined,
       parentDoc: isChild ? currentParentDoc : undefined,
     });
-
-    if (reg === '0000') {
-      meta0000 = {
-        ...meta0000,
-        codVer: fields[0] || '',
-        codFin: fields[1] || '',
-        periodoInicio: fields[2] || '',
-        periodoFim: fields[3] || '',
-        razaoSocial: fields[4] || '',
-        cnpj: fields[5] || '',
-        cpf: fields[6] || '',
-        uf: fields[7] || '',
-        ie: fields[8] || '',
-        codMun: fields[9] || '',
-        indPerfil: fields[12] || '',
-        indAtiv: fields[13] || '',
-      };
-    }
   }
 
-  const metadata: SpedMetadata = {
-    fileName,
-    fileSize: content.length,
-    totalLines: lines.length,
-    codVer: meta0000.codVer || '017',
-    codFin: meta0000.codFin || '0',
-    periodoInicio: meta0000.periodoInicio || '',
-    periodoFim: meta0000.periodoFim || '',
-    razaoSocial: meta0000.razaoSocial || 'EMPRESA NÃO IDENTIFICADA',
-    cnpj: meta0000.cnpj || '',
-    cpf: meta0000.cpf || '',
-    uf: meta0000.uf || '',
-    ie: meta0000.ie || '',
-    codMun: meta0000.codMun || '',
-    indPerfil: meta0000.indPerfil || 'A',
-    indAtiv: meta0000.indAtiv || '0',
-    blocksCount,
-    recordsCount,
-  };
-
-  return { lines, metadata };
+  return { lines, metadata: getSpedMetadata(lines, { fileName, fileSize: content.length }) };
 }
+
+const parentRegByAnalytic: Record<string, string> = {
+  C190: 'C100', C590: 'C500', D190: 'D100', D590: 'D500', D730: 'D700', D760: 'D750',
+};
+
+export const CFOP_SUMMARY_SCOPE = 'Registros considerados no resumo por CFOP · ' + Object.keys(parentRegByAnalytic).join(', ');
 
 /**
  * Consolida registros analíticos (C190, C590, D190, D590, D730, D760) por CFOP em Entradas e Saídas
@@ -208,17 +279,8 @@ export function computeCfopSummary(lines: SpedLine[]): {
     valorIcmsSaidas: 0,
   };
 
-  const parentRegByAnalytic: Record<string, string> = {
-    C190: 'C100',
-    C590: 'C500',
-    D190: 'D100',
-    D590: 'D500',
-    D730: 'D700',
-    D760: 'D750',
-  };
-
   for (const line of lines) {
-    if (!['C190', 'C590', 'D190', 'D590', 'D730', 'D760'].includes(line.reg)) continue;
+    if (!Object.prototype.hasOwnProperty.call(parentRegByAnalytic, line.reg)) continue;
 
     // No C190/C590/D190/D590/D730/D760:
     // fields[0]: CST_ICMS
@@ -250,7 +312,7 @@ export function computeCfopSummary(lines: SpedLine[]): {
 
     const recordDetail: CfopRecordDetail = {
       lineNumber: line.lineNumber,
-      parentType: parentRegByAnalytic[line.reg] || `${line.reg.substring(0, 1)}100`,
+      parentType: parentRegByAnalytic[line.reg],
       sourceReg: line.reg,
       parentDoc: line.parentDoc || '-',
       cfop,

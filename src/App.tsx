@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   LayoutDashboard, 
   Table, 
@@ -11,10 +11,11 @@ import {
   GitCompareArrows
 } from 'lucide-react';
 
-import { SpedLine, SpedMetadata, CteData } from './types';
-import { parseSpedContent, computeCfopSummary } from './lib/spedParser';
+import { SpedLine, SpedMetadata, CteData, CteIcmsMode } from './types';
+import { parseSpedFileForEditing, computeCfopSummary, getParentDocumentLabel, getDependentSpedLines, getSpedFieldStructureError, getSpedMetadata, findUnusedSpedItems, insertSpedRecord } from './lib/spedParser';
+import type { C100OperationFilter } from './lib/spedParser';
 import { validateSped } from './lib/spedValidator';
-import { integrateCteIntoSped } from './lib/cteParser';
+import { getCteIcmsAssessmentNotice, integrateCteIntoSped } from './lib/cteParser';
 import { 
   recalculateAllSpedTotalizers,
   downloadSpedTxt, 
@@ -27,10 +28,11 @@ import { decodeSpedFileBuffer } from './lib/spedEncoding';
 import { SPED_LAYOUT } from './lib/spedLayout';
 
 import { Navbar } from './components/Navbar';
+import { FiscalDialog } from './components/FiscalDialog';
 import { DashboardTab } from './components/DashboardTab';
 import { RecordEditorTab } from './components/RecordEditorTab';
 import { CfopAnalysisTab } from './components/CfopAnalysisTab';
-import { ValidationTab } from './components/ValidationTab';
+import { ValidationTab, type BatchCorrectionPreview } from './components/ValidationTab';
 import { GlobalSearchTab } from './components/GlobalSearchTab';
 import { ReconciliationTab } from './components/ReconciliationTab';
 import { AccountingPdfReport } from './lib/pdfAccountingParser';
@@ -53,7 +55,6 @@ import {
   FiscalSyncResult, 
   fixAllInvoicesStructure,
   fixMissingTipoItem0200,
-  fixMissingD100Municipios,
   fixMissing0150Municipios,
   fixD100ParticipantMismatch,
   cleanUnused0150,
@@ -71,16 +72,49 @@ import {
   fixAllPvaReportErrors
 } from './lib/spedFiscalSync';
 
+const APP_SECTIONS = {
+  dashboard: 'Visão geral',
+  editor: 'Editor',
+  cfop: 'CFOP',
+  validacao: 'Validação',
+  conciliacao: 'Conciliação',
+  busca: 'Busca',
+} as const;
+
+type AppSection = keyof typeof APP_SECTIONS;
+
 export const App: React.FC = () => {
   const [lines, setLines] = useState<SpedLine[]>([]);
-  const [metadata, setMetadata] = useState<SpedMetadata | null>(null);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'editor' | 'cfop' | 'validacao' | 'conciliacao' | 'busca'>('dashboard');
+  const [fileSource, setFileSource] = useState<Pick<SpedMetadata, 'fileName' | 'fileSize'> | null>(null);
+  const [savedLines, setSavedLines] = useState<SpedLine[] | null>(null);
+  const metadata = useMemo(() => fileSource ? getSpedMetadata(lines, fileSource) : null, [fileSource, lines]);
+  const hasUnsavedChanges = savedLines !== null && lines !== savedLines;
+  const unsavedChanges = useRef(false);
+  useLayoutEffect(() => {
+    unsavedChanges.current = hasUnsavedChanges;
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warnBeforeLeaving);
+    return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
+  }, [hasUnsavedChanges]);
+  const [activeTab, setActiveTab] = useState<AppSection>('dashboard');
+  const [editorMode, setEditorMode] = useState<'grid' | 'document'>('grid');
   const [currentReg, setCurrentReg] = useState<string>('C100');
   const [pdfReport, setPdfReport] = useState<AccountingPdfReport | null>(null);
+  const spedSession = useRef(0);
+  const spedLoadRequest = useRef(0);
+  const currentSpedSession = spedSession.current;
+  const [deletion, setDeletion] = useState<{ source: SpedLine[]; records: SpedLine[] } | null>(null);
 
   // Target navigation for Editor (e.g. from Validation issue or Search)
   const [targetNavigation, setTargetNavigation] = useState<{
-    lineIdentifier: number;
+    lineId: number;
     timestamp: number;
   } | null>(null);
 
@@ -94,8 +128,8 @@ export const App: React.FC = () => {
   const [isIcmsCstModalOpen, setIsIcmsCstModalOpen] = useState(false);
   const [isZeroOutboundIcmsModalOpen, setIsZeroOutboundIcmsModalOpen] = useState(false);
   const [isUtilityModalOpen, setIsUtilityModalOpen] = useState(false);
-  const [selectedInvoiceForModal, setSelectedInvoiceForModal] = useState<string | undefined>(undefined);
-  const [selectedOutboundDocForModal, setSelectedOutboundDocForModal] = useState<string | undefined>(undefined);
+  const [selectedInvoiceForModal, setSelectedInvoiceForModal] = useState<number>();
+  const [selectedOutboundInvoiceId, setSelectedOutboundInvoiceId] = useState<number>();
   const [isPdfModalOpen, setIsPdfModalOpen] = useState(false);
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [pdfReportType, setPdfReportType] = useState<'cfop_consolidated' | 'general'>('cfop_consolidated');
@@ -115,8 +149,12 @@ export const App: React.FC = () => {
     showToast(description, 'success');
   };
 
-  const handleOpenIcmsCstModal = (docNum?: string) => {
-    setSelectedInvoiceForModal(docNum);
+  const handleOpenIcmsCstModal = (invoiceId?: number) => {
+    if (invoiceId !== undefined && !lines.some(line => line.id === invoiceId && line.reg === 'C100')) {
+      showToast('A nota selecionada não está mais no arquivo.', 'error');
+      return;
+    }
+    setSelectedInvoiceForModal(invoiceId);
     setIsIcmsCstModalOpen(true);
   };
 
@@ -124,8 +162,8 @@ export const App: React.FC = () => {
     commitLines(result.updatedLines, description);
   };
 
-  const handleOpenZeroOutboundIcmsModal = (docNum?: string) => {
-    setSelectedOutboundDocForModal(docNum);
+  const handleOpenZeroOutboundIcmsModal = (invoiceId?: number) => {
+    setSelectedOutboundInvoiceId(invoiceId);
     setIsZeroOutboundIcmsModalOpen(true);
   };
 
@@ -145,43 +183,26 @@ export const App: React.FC = () => {
   // Toast notification
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
 
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
+  const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
     setToast({ message, type });
     setTimeout(() => {
       setToast(prev => (prev?.message === message ? null : prev));
     }, 4000);
-  };
+  }, []);
 
-  // Helper to commit state changes with undo history and real-time SPED totalizer synchronization
-  const commitLines = useCallback((newLines: SpedLine[], actionDescription?: string) => {
-    // Recalcula integralmente todos os totalizadores de bloco (0990, C990, D990...) e de encerramento (9900, 9990, 9999)
-    // para manter consistência absoluta em tempo real no Editor, na Validação Fiscal e em qualquer exportação
-    const syncedLines = recalculateAllSpedTotalizers(newLines);
-
+  const commitSyncedLines = useCallback((syncedLines: SpedLine[], actionDescription?: string) => {
     setUndoStack(prev => [...prev.slice(-25), lines]); // keep up to 25 undo steps
     setRedoStack([]);
     setLines(syncedLines);
 
-    // Refresh metadata record counts
-    if (metadata) {
-      const recordsCount: Record<string, number> = {};
-      const blocksCount: Record<string, number> = {};
-      for (const l of syncedLines) {
-        recordsCount[l.reg] = (recordsCount[l.reg] || 0) + 1;
-        blocksCount[l.reg[0]] = (blocksCount[l.reg[0]] || 0) + 1;
-      }
-      setMetadata({
-        ...metadata,
-        totalLines: syncedLines.length,
-        recordsCount,
-        blocksCount,
-      });
-    }
-
     if (actionDescription) {
       showToast(actionDescription, 'success');
     }
-  }, [lines, metadata]);
+  }, [lines, showToast]);
+
+  const commitLines = useCallback((newLines: SpedLine[], actionDescription?: string) => {
+    commitSyncedLines(recalculateAllSpedTotalizers(newLines), actionDescription);
+  }, [commitSyncedLines]);
 
   // Undo Handler
   const handleUndo = useCallback(() => {
@@ -191,7 +212,7 @@ export const App: React.FC = () => {
     setUndoStack(prev => prev.slice(0, prev.length - 1));
     setLines(previous);
     showToast('Ação desfeita (Ctrl+Z)', 'info');
-  }, [undoStack, lines]);
+  }, [undoStack, lines, showToast]);
 
   // Redo Handler
   const handleRedo = useCallback(() => {
@@ -201,18 +222,23 @@ export const App: React.FC = () => {
     setRedoStack(prev => prev.slice(0, prev.length - 1));
     setLines(next);
     showToast('Ação refeita (Ctrl+Y)', 'info');
-  }, [redoStack, lines]);
+  }, [redoStack, lines, showToast]);
 
   // Keyboard shortcut listener (Ctrl+Z, Ctrl+Y)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"], dialog[open]'))) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
         if (e.shiftKey) {
           handleRedo();
         } else {
           handleUndo();
         }
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
         handleRedo();
       }
     };
@@ -220,49 +246,64 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleUndo, handleRedo]);
 
+  const replaceSped = useCallback(({ lines, metadata }: ReturnType<typeof parseSpedFileForEditing>) => {
+    if (unsavedChanges.current && !window.confirm('Há alterações sem exportar. Deseja descartá-las e abrir outro SPED?')) {
+      return false;
+    }
+    spedSession.current++;
+    setPdfReport(null);
+    setDeletion(null);
+    setLines(lines);
+    setSavedLines(lines);
+    setFileSource({ fileName: metadata.fileName, fileSize: metadata.fileSize });
+    setUndoStack([]);
+    setRedoStack([]);
+    setCurrentReg('C100');
+    setTargetNavigation(null);
+    return true;
+  }, []);
+
   // Load sample SPED file on initial start
   const loadSampleFile = useCallback(async () => {
+    const request = ++spedLoadRequest.current;
     try {
       const res = await fetch('/samples/sample_sped.txt');
       if (!res.ok) throw new Error('Não foi possível ler o arquivo de exemplo.');
       const text = await res.text();
-      const parsed = parseSpedContent(text, 'SPED_Fiscal_Exemplo_04-2026.txt');
-      setLines(parsed.lines);
-      setMetadata(parsed.metadata);
-      setUndoStack([]);
-      setRedoStack([]);
-      setCurrentReg('C100');
+      if (request !== spedLoadRequest.current) return;
+      const parsed = parseSpedFileForEditing(text, 'SPED_Fiscal_Exemplo_04-2026.txt');
+      if (!replaceSped(parsed)) return;
       showToast(`Arquivo SPED demonstrativo carregado (${parsed.lines.length} registros)!`, 'success');
-    } catch (err: any) {
-      showToast('Erro ao carregar exemplo: ' + err.message, 'error');
+    } catch (error) {
+      if (request === spedLoadRequest.current)
+        showToast(error instanceof Error ? error.message : 'Erro ao carregar exemplo.', 'error');
     }
-  }, []);
+  }, [replaceSped, showToast]);
 
   useEffect(() => {
     loadSampleFile();
   }, [loadSampleFile]);
 
   // File Upload Handler
-  const handleFileUpload = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      try {
-        const buffer = e.target?.result as ArrayBuffer;
-        const { text, encoding, wasRepaired } = decodeSpedFileBuffer(buffer);
-        const parsed = parseSpedContent(text, file.name);
-        setLines(parsed.lines);
-        setMetadata(parsed.metadata);
-        setUndoStack([]);
-        setRedoStack([]);
-        setCurrentReg('C100');
-        const repairMsg = wasRepaired ? ' (Codificação e acentuação normalizadas automaticamente)' : '';
-        showToast(`Arquivo "${file.name}" carregado com sucesso (${parsed.lines.length} linhas - ${encoding})${repairMsg}!`, 'success');
-      } catch (err: any) {
-        showToast('Erro ao ler arquivo SPED: ' + err.message, 'error');
+  const handleFileUpload = useCallback(async (file: File) => {
+    const request = ++spedLoadRequest.current;
+    try {
+      const buffer = await file.arrayBuffer();
+      if (request !== spedLoadRequest.current) return;
+      const { text, encoding, wasRepaired } = decodeSpedFileBuffer(buffer);
+      const parsed = parseSpedFileForEditing(text, file.name);
+      if (!replaceSped(parsed)) return;
+      if (parsed.lines.some(line => !line.raw.endsWith('|'))) {
+        showToast('Arquivo aberto com registros sem barra final. Os campos foram preservados. Confira as linhas em Validação.', 'info');
+        return;
       }
-    };
-    reader.readAsArrayBuffer(file);
-  };
+      const repairMsg = wasRepaired ? ' (Codificação e acentuação normalizadas automaticamente)' : '';
+      showToast(`Arquivo "${file.name}" carregado com sucesso (${parsed.lines.length} linhas - ${encoding})${repairMsg}!`, 'success');
+    } catch (error) {
+      if (request === spedLoadRequest.current)
+        showToast(error instanceof Error ? error.message : 'Erro ao ler o arquivo SPED.', 'error');
+    }
+  }, [replaceSped, showToast]);
 
   // Drag and Drop over window
   useEffect(() => {
@@ -273,8 +314,9 @@ export const App: React.FC = () => {
     const handleDrop = (e: DragEvent) => {
       e.preventDefault();
       e.stopPropagation();
+      if (document.querySelector('dialog[open]')) return;
       const file = e.dataTransfer?.files?.[0];
-      if (file && (file.name.endsWith('.txt') || file.type.includes('text'))) {
+      if (file && (/\.txt$/i.test(file.name) || file.type.includes('text'))) {
         handleFileUpload(file);
       }
     };
@@ -284,7 +326,7 @@ export const App: React.FC = () => {
       window.removeEventListener('dragover', handleDragOver);
       window.removeEventListener('drop', handleDrop);
     };
-  }, []);
+  }, [handleFileUpload]);
 
   // Computed CFOP Summary
   const { entradas, saidas, totals } = useMemo(() => {
@@ -305,7 +347,10 @@ export const App: React.FC = () => {
     return reconcileAccountingPdfWithSped(pdfReport, lines);
   }, [pdfReport, lines]);
 
+  const reconciliationCanApply = Boolean(reconciliationResult?.canApplyCorrections);
+
   const handleApplyReconciliationFix = (doc: ReconciledDocument, fix: ReconciliationFix) => {
+    if (!reconciliationCanApply) return;
     const res = applyReconciliationFixToDoc(lines, doc, fix);
     if (res.updatedLines !== lines) {
       commitLines(res.updatedLines, res.description);
@@ -315,7 +360,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplyBatchReconciliationFixes = () => {
-    if (!reconciliationResult) return;
+    if (!reconciliationCanApply || !reconciliationResult) return;
     const res = applyBatchReconciliationFixes(lines, reconciliationResult.documents);
     if (res.appliedCount > 0) {
       commitLines(res.updatedLines, res.description);
@@ -326,49 +371,64 @@ export const App: React.FC = () => {
 
   // Record Editor: Update cell
   const handleUpdateLineField = (lineId: number, fieldIndex: number, newValue: string) => {
+    const error = getSpedFieldStructureError(newValue);
+    if (error) {
+      showToast(error, 'error');
+      return;
+    }
+    const target = lines.find(line => line.id === lineId);
+    if (!target) return;
+    const fields = [...target.fields];
+    fields[fieldIndex] = newValue;
+    const parentDoc = getParentDocumentLabel(target.reg, fields, target.id);
+    const priorParentDoc = getParentDocumentLabel(target.reg, target.fields, target.id);
     const newLines = lines.map(line => {
-      if (line.id === lineId) {
-        const fields = [...line.fields];
-        fields[fieldIndex] = newValue;
-        return {
-          ...line,
-          fields,
-          raw: `|${line.reg}|${fields.join('|')}|`,
-        };
-      }
+      if (line.id === lineId) return { ...line, fields, raw: '|' + line.reg + '|' + fields.join('|') + '|' };
+      if (line.parentId === lineId && parentDoc !== priorParentDoc) return { ...line, parentDoc };
       return line;
     });
     commitLines(newLines, 'Campo atualizado com sucesso.');
   };
 
-  // Record Editor: Delete line
-  const handleDeleteLine = (lineId: number) => {
-    const target = lines.find(l => l.id === lineId);
-    const newLines = lines.filter(line => line.id !== lineId);
-    commitLines(newLines, `Linha ${target?.lineNumber || ''} (${target?.reg || ''}) removida.`);
+  const deleteRecords = (records: SpedLine[]) => {
+    const ids = new Set(records.map(record => record.id));
+    const remaining = lines.filter(line => !ids.has(line.id));
+    const parent = records[0];
+    const description = records.length === 1
+      ? 'Linha ' + parent.lineNumber + ' (' + parent.reg + ') removida.'
+      : 'Registro ' + parent.reg + ' da linha ' + parent.lineNumber + ' removido com ' + (records.length - 1) + ' vinculados.';
+    commitLines(remaining, description);
   };
 
-  // Record Editor: Add line
-  const handleAddLine = (reg: string) => {
-    const layout = SPED_LAYOUT[reg] || [];
-    const fields = new Array(layout.length).fill('');
-    const newLine: SpedLine = {
-      id: Date.now(),
-      lineNumber: lines.length + 1,
-      reg,
-      fields,
-      raw: `|${reg}|${fields.join('|')}|`,
-    };
+  const handleDeleteLine = (lineId: number) => {
+    const index = lines.findIndex(line => line.id === lineId);
+    if (index < 0) return;
+    const records = [lines[index], ...getDependentSpedLines(lines, index)];
+    if (records.length > 1) setDeletion({ source: lines, records });
+    else deleteRecords(records);
+  };
 
-    // Find insertion index for this record type
-    const lastRegIdx = lines.map(l => l.reg).lastIndexOf(reg);
-    const newLines = [...lines];
-    if (lastRegIdx >= 0) {
-      newLines.splice(lastRegIdx + 1, 0, newLine);
-    } else {
-      newLines.push(newLine);
+  const confirmDeleteRecords = () => {
+    if (!deletion) return;
+    setDeletion(null);
+    if (deletion.source !== lines) {
+      showToast('O arquivo mudou. Revise a exclusão novamente.', 'info');
+      return;
     }
+    deleteRecords(deletion.records);
+  };
+  const deletionCounts = new Map<string, number>();
+  for (const record of deletion?.records.slice(1) ?? []) {
+    deletionCounts.set(record.reg, (deletionCounts.get(record.reg) ?? 0) + 1);
+  }
+  const deletionParent = deletion?.records[0];
+  const deletionParentLabel = deletionParent &&
+    getParentDocumentLabel(deletionParent.reg, deletionParent.fields, deletionParent.id);
 
+  // Record Editor: Add line
+  const handleAddLine = (reg: string, afterId?: number, operation?: Exclude<C100OperationFilter, 'all'>) => {
+    const newLines = insertSpedRecord(lines, reg, afterId, operation);
+    if (newLines === lines) return;
     commitLines(newLines, `Novo registro ${reg} adicionado.`);
   };
 
@@ -402,32 +462,12 @@ export const App: React.FC = () => {
 
   // Quick Action: Clean unused 0200 items
   const handleCleanUnused0200 = () => {
-    const usedProductCodes = new Set<string>();
-    for (const l of lines) {
-      if (l.reg === 'C170' && l.fields[1]) usedProductCodes.add(l.fields[1].trim());
-      if (l.reg === 'D737' && l.fields[2]) usedProductCodes.add(l.fields[2].trim());
-      if (l.reg === 'H010' && l.fields[0]) usedProductCodes.add(l.fields[0].trim());
-      if (l.reg === 'K200' && l.fields[1]) usedProductCodes.add(l.fields[1].trim());
-      if (l.reg === 'K230' && l.fields[3]) usedProductCodes.add(l.fields[3].trim());
-      if (l.reg === 'K235' && l.fields[1]) usedProductCodes.add(l.fields[1].trim());
-    }
-
-    const removedCodes: string[] = [];
-    const newLines = lines.filter(l => {
-      if (l.reg === '0200') {
-        const cod = (l.fields[0] || '').trim();
-        if (!usedProductCodes.has(cod)) {
-          removedCodes.push(cod);
-          return false;
-        }
-      }
-      return true;
-    });
-
-    if (removedCodes.length > 0) {
-      commitLines(newLines, `${removedCodes.length} produto(s) sem movimentação removidos do registro 0200.`);
+    const unused = findUnusedSpedItems(lines);
+    if (unused.length > 0) {
+      const removed = new Set(unused.flatMap(({ item, dependents }) => [item, ...dependents]));
+      commitLines(lines.filter(line => !removed.has(line)), `${unused.length} cadastro(s) 0200 sem referência removidos com seus registros vinculados.`);
     } else {
-      showToast('Todos os produtos do registro 0200 possuem movimentação.', 'info');
+      showToast('Nenhum cadastro 0200 sem referência foi encontrado.', 'info');
     }
   };
 
@@ -456,23 +496,13 @@ export const App: React.FC = () => {
     }
   };
 
-  // PVA Fix: D100 missing COD_MUN_ORIG / COD_MUN_DEST
-  const handleFixMissingD100Municipios = () => {
-    const { updatedLines, fixedCount } = fixMissingD100Municipios(lines);
-    if (fixedCount > 0) {
-      commitLines(updatedLines, `Municípios de origem e destino preenchidos em ${fixedCount} campo(s) de CT-e (D100).`);
-    } else {
-      showToast('Todos os CT-es (D100) já possuem municípios de transporte preenchidos.', 'info');
-    }
-  };
-
   // PVA Fix: 0150 missing COD_MUN
   const handleFixMissing0150Municipios = () => {
     const { updatedLines, fixedCount } = fixMissing0150Municipios(lines);
     if (fixedCount > 0) {
       commitLines(updatedLines, `Código IBGE de município preenchido em ${fixedCount} participante(s) (0150).`);
     } else {
-      showToast('Todos os participantes (0150) já possuem código de município informado.', 'info');
+      showToast('Nenhum município pôde ser preenchido a partir dos dados do declarante.', 'info');
     }
   };
 
@@ -482,7 +512,7 @@ export const App: React.FC = () => {
     if (fixedCount > 0) {
       commitLines(updatedLines, `Vínculo de transportadora corrigido em ${fixedCount} CT-e(s) (D100) a partir da chave.`);
     } else {
-      showToast('Todos os participantes de CT-e (D100) conferem com o CNPJ da chave.', 'info');
+      showToast('Nenhum vínculo pôde ser corrigido com um cadastro de transportadora já confirmado.', 'info');
     }
   };
 
@@ -582,25 +612,57 @@ export const App: React.FC = () => {
   };
 
   // PVA Fix: All PVA errors & warnings batch fix
-  const handleFixAllPvaReportErrors = () => {
-    const { updatedLines, summary, stats } = fixAllPvaReportErrors(lines);
-    if (stats.totalFixed > 0) {
-      commitLines(updatedLines, summary);
-    } else {
-      showToast('Nenhuma pendência fiscal passível de correção automática encontrada.', 'info');
+  const handleFixAllPvaReportErrors = (preview: BatchCorrectionPreview) => {
+    if (preview.sourceLines !== lines) {
+      showToast('O arquivo mudou. Revise a prévia novamente antes de aplicar.', 'info');
+      return;
     }
+    commitSyncedLines(preview.updatedLines, preview.summary);
+  };
+
+  const previewBatchCorrections = (): BatchCorrectionPreview => {
+    const draft = lines.map(line => ({ ...line, fields: [...line.fields] }));
+    const { updatedLines, summary, stats } = fixAllPvaReportErrors(draft);
+    const labels: Record<Exclude<keyof typeof stats, 'totalFixed'>, string> = {
+      healedMojibake: 'Registros com caracteres reparados',
+      fixedFieldLengths: 'Campos ajustados ao limite do leiaute',
+      fixed0200: 'Tipos de item preenchidos (0200)',
+      fixed0200Cest: 'CESTs corrigidos (0200)',
+      fixed0150Ie: 'Inscrições estaduais ajustadas (0150)',
+      fixed0150Mun: 'Municípios preenchidos (0150)',
+      removedUnused0150: 'Participantes sem referência removidos (0150)',
+      fixedD100Part: 'Vínculos de transportadora ajustados (D100)',
+      normalizedCst102: 'CSTs do Simples Nacional normalizados',
+      consolidatedC190: 'Duplicidades C190 unificadas',
+      consolidatedD190: 'Duplicidades D190 unificadas',
+      consolidatedD730: 'Duplicidades D730 unificadas',
+      fixedC190VlOpr: 'Valores da operação balanceados (C190)',
+      fixedWhitespace: 'Descrições com espaços ajustados',
+      syncC100Totals: 'Totais de notas sincronizados (C100)',
+      syncD700Totals: 'Totais de NFCom sincronizados (D700)',
+    };
+    const changes = (Object.keys(labels) as Array<keyof typeof labels>)
+      .filter(key => stats[key] > 0)
+      .map(key => ({ label: labels[key], count: stats[key] }));
+    return {
+      changes,
+      before: validationIssues.length,
+      after: changes.length ? validateSped(updatedLines).length : validationIssues.length,
+      sourceLines: lines,
+      updatedLines,
+      summary,
+    };
   };
 
   // Import CT-e XML
-  const handleImportCte = (cte: CteData) => {
-    try {
-      const result = integrateCteIntoSped(lines, cte);
-      commitLines(result.updatedLines, result.message);
-      setCurrentReg('D100');
-      setActiveTab('editor');
-    } catch (err: any) {
-      showToast('Erro ao integrar CT-e: ' + err.message, 'error');
-    }
+  const handleImportCte = (cte: CteData, icmsMode: CteIcmsMode | undefined, serviceDate: string) => {
+    if (!fileSource) throw new Error('Abra um arquivo SPED antes de integrar o CT-e.');
+    const result = integrateCteIntoSped(lines, cte, icmsMode, serviceDate);
+    commitLines(result.updatedLines, result.message);
+    setCurrentReg('D100');
+    setEditorMode('grid');
+    setTargetNavigation(null);
+    setActiveTab('editor');
   };
 
   // Apply Inventory Adjustment
@@ -664,13 +726,14 @@ export const App: React.FC = () => {
   };
 
   // Export handlers
+  const exportFileName = metadata?.fileName ? metadata.fileName.replace(/\.txt$/i, '') + '_editado.txt' : 'SPED_Fiscal_Editado.txt';
   const handleExportTxt = (options?: SpedTxtExportOptions) => {
-    const name = metadata?.fileName ? metadata.fileName.replace(/\.txt$/i, '_editado.txt') : 'SPED_Fiscal_Editado.txt';
-    const result = downloadSpedTxt(lines, name, options);
+    const result = downloadSpedTxt(lines, exportFileName, options);
+    setSavedLines(lines);
     const extraMsg = result.fieldsTruncated > 0 
       ? ` (${result.fieldsTruncated} campo(s) truncados para o limite do layout)` 
       : '';
-    showToast(`SPED TXT exportado com sucesso em Windows-1252 / ANSI (1 byte/char)${extraMsg}!`, 'success');
+    showToast(`SPED TXT exportado em ${options?.encoding ?? 'WINDOWS-1252'}${extraMsg}.`, 'success');
   };
 
   const handleExportCurrentExcel = () => {
@@ -697,13 +760,15 @@ export const App: React.FC = () => {
   };
 
   const handleNavigateToRecord = (reg: string, lineId?: number) => {
+    const target = lineId === undefined ? undefined : lines.find(line => line.reg === reg && line.id === lineId);
+    setEditorMode('grid');
     setCurrentReg(reg);
-    if (lineId !== undefined && lineId !== null) {
+    if (target) {
       setTargetNavigation({
-        lineIdentifier: lineId,
+        lineId: target.id,
         timestamp: Date.now()
       });
-      showToast(`Abrindo registro ${reg} na linha ${lineId}...`, 'info');
+      showToast(`Abrindo registro ${reg} na linha ${target.lineNumber}...`, 'info');
     } else {
       setTargetNavigation(null);
     }
@@ -711,16 +776,16 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex flex-col font-sans text-slate-800 dark:text-slate-100 antialiased selection:bg-emerald-500 selection:text-white transition-colors duration-150">
+    <div className="fiscal-app min-h-screen">
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed top-20 right-6 z-50 animate-in fade-in slide-in-from-top-3 duration-200">
+        <div className="fixed bottom-4 right-4 max-w-[calc(100vw-2rem)] z-50" role={toast.type === 'error' ? 'alert' : 'status'}>
           <div className={`px-4 py-2.5 rounded-xl shadow-xl flex items-center space-x-2 text-xs font-semibold ${
             toast.type === 'error'
               ? 'bg-red-600 text-white'
               : toast.type === 'info'
               ? 'bg-slate-800 text-slate-100'
-              : 'bg-emerald-600 text-white'
+              : 'fiscal-toast'
           }`}>
             {toast.type === 'error' && <AlertCircle className="w-4 h-4" />}
             {toast.type === 'info' && <Info className="w-4 h-4 text-emerald-400" />}
@@ -735,8 +800,6 @@ export const App: React.FC = () => {
         metadata={metadata}
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
-        undoCount={undoStack.length}
-        redoCount={redoStack.length}
         onUndo={handleUndo}
         onRedo={handleRedo}
         onFileUpload={handleFileUpload}
@@ -750,118 +813,27 @@ export const App: React.FC = () => {
         onOpenIcmsCstModal={() => handleOpenIcmsCstModal()}
         onOpenZeroOutboundIcmsModal={() => handleOpenZeroOutboundIcmsModal()}
         onOpenUtilityModal={handleOpenUtilityModal}
+        onOpenInventoryModal={() => setIsInventoryModalOpen(true)}
         utilityCandidatesCount={utilityCandidatesCount}
         currentReg={currentReg}
       />
 
-      {/* App Workspace */}
-      <div className="max-w-[1600px] mx-auto w-full px-3 sm:px-5 lg:px-6 pt-4 flex-1 flex flex-col">
-        {/* Navigation Tabs Bar */}
-        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 mb-4 bg-white/70 dark:bg-slate-900/80 p-1.5 rounded-xl backdrop-blur-xs shadow-2xs">
-          <div className="flex items-center space-x-1 overflow-x-auto text-xs font-semibold">
-            <button
-              onClick={() => setActiveTab('dashboard')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap ${
-                activeTab === 'dashboard'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <LayoutDashboard className="w-4 h-4" />
-              <span>Dashboard & KPIs</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('editor')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap ${
-                activeTab === 'editor'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Table className="w-4 h-4" />
-              <span>Editor de Registros</span>
-              {currentReg && (
-                <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                  activeTab === 'editor' ? 'bg-emerald-700 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300'
-                }`}>
-                  {currentReg}
-                </span>
+      <div className="fiscal-workspace">
+        <nav className="fiscal-navigation" aria-label="Seções do aplicativo">
+          {(Object.keys(APP_SECTIONS) as AppSection[]).map(section => (
+            <button key={section} type="button" aria-current={activeTab === section ? 'page' : undefined}
+              onClick={() => setActiveTab(section)}>
+              {APP_SECTIONS[section]}
+              {section === 'validacao' && validationErrorCount > 0 && (
+                <span className="fiscal-error text-xs tabular-nums" aria-label={validationErrorCount + ' erros'}>{validationErrorCount}</span>
+              )}
+              {section === 'conciliacao' && Boolean(reconciliationResult?.kpis.divergentCount) && (
+                <span className="fiscal-warning text-xs tabular-nums">{reconciliationResult?.kpis.divergentCount}</span>
               )}
             </button>
-
-            <button
-              onClick={() => setActiveTab('cfop')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap ${
-                activeTab === 'cfop'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <PieChart className="w-4 h-4" />
-              <span>Análise por CFOP</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('validacao')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap ${
-                activeTab === 'validacao'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4" />
-              <span>Validação Fiscal</span>
-              {validationErrorCount > 0 ? (
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-red-500 text-white font-bold">
-                  {validationErrorCount}
-                </span>
-              ) : (
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300">
-                  OK
-                </span>
-              )}
-            </button>
-
-            <button
-              onClick={() => setActiveTab('conciliacao')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap shrink-0 ${
-                activeTab === 'conciliacao'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <GitCompareArrows className="w-4 h-4" />
-              <span>Conciliação Fiscal</span>
-              {reconciliationResult && (
-                reconciliationResult.kpis.divergentCount > 0 ? (
-                  <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500 text-white font-bold font-mono tabular-nums">
-                    {reconciliationResult.kpis.divergentCount}
-                  </span>
-                ) : (
-                  <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 font-semibold">
-                    OK
-                  </span>
-                )
-              )}
-            </button>
-
-            <button
-              onClick={() => setActiveTab('busca')}
-              className={`flex items-center space-x-1.5 px-3.5 py-2 rounded-lg transition whitespace-nowrap ${
-                activeTab === 'busca'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Search className="w-4 h-4" />
-              <span>Busca Global</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Tab View Content */}
-        <div className="flex-1">
+          ))}
+        </nav>
+        <main className="fiscal-main">
           {activeTab === 'dashboard' && (
             <DashboardTab
               metadata={metadata}
@@ -870,17 +842,18 @@ export const App: React.FC = () => {
               totals={totals}
               validationErrorCount={validationErrorCount}
               validationWarningCount={validationWarningCount}
-              onNavigateToTab={(tab) => {
-                setActiveTab(tab as any);
-              }}
+              onNavigateToTab={setActiveTab}
             />
           )}
 
           {activeTab === 'editor' && (
             <RecordEditorTab
+              key={currentSpedSession}
               lines={lines}
-              metadata={metadata}
               currentReg={currentReg}
+              mode={editorMode}
+              onModeChange={setEditorMode}
+              onOpenRecord={handleNavigateToRecord}
               targetNavigation={targetNavigation}
               onSelectReg={(reg) => {
                 setCurrentReg(reg);
@@ -892,8 +865,8 @@ export const App: React.FC = () => {
               onFixWhitespace0200={handleFixWhitespace0200}
               onCleanUnused0200={handleCleanUnused0200}
               onOpenInventoryModal={() => setIsInventoryModalOpen(true)}
-              onOpenIcmsCstModal={(docNum) => handleOpenIcmsCstModal(docNum)}
-              onOpenZeroOutboundIcmsModal={(docNum) => handleOpenZeroOutboundIcmsModal(docNum)}
+              onOpenIcmsCstModal={handleOpenIcmsCstModal}
+              onOpenZeroOutboundIcmsModal={handleOpenZeroOutboundIcmsModal}
               onOpenUtilityModal={handleOpenUtilityModal}
             />
           )}
@@ -917,7 +890,6 @@ export const App: React.FC = () => {
               onCleanUnused0200={handleCleanUnused0200}
               onFixInvoiceStructure={handleFixInvoiceStructure}
               onFixMissingTipoItem0200={handleFixMissingTipoItem0200}
-              onFixMissingD100Municipios={handleFixMissingD100Municipios}
               onFixMissing0150Municipios={handleFixMissing0150Municipios}
               onFixD100ParticipantMismatch={handleFixD100ParticipantMismatch}
               onCleanUnused0150={handleCleanUnused0150}
@@ -933,18 +905,24 @@ export const App: React.FC = () => {
               onFixInvalid0150Ie={handleFixInvalid0150Ie}
               onFixInvalid0200Cest={handleFixInvalid0200Cest}
               onFixAllPvaReportErrors={handleFixAllPvaReportErrors}
+              onPreviewBatch={previewBatchCorrections}
               onOpenUtilityModal={handleOpenUtilityModal}
-              onNavigateToRecord={handleNavigateToRecord}
+              onNavigateToRecord={(reg, lineNumber) => {
+                const target = lineNumber === undefined ? undefined : lines.find(line => line.lineNumber === lineNumber);
+                handleNavigateToRecord(target?.reg ?? reg, target?.id);
+              }}
             />
           )}
 
           {activeTab === 'conciliacao' && (
             <ReconciliationTab
+              key={currentSpedSession}
               lines={lines}
               metadata={metadata}
               pdfReport={pdfReport}
               reconciliation={reconciliationResult}
               onPdfLoaded={(report) => {
+                if (currentSpedSession !== spedSession.current) return;
                 setPdfReport(report);
                 showToast(`PDF "${report.fileName}" importado (${report.entries.length} lançamentos)!`, 'success');
               }}
@@ -965,14 +943,44 @@ export const App: React.FC = () => {
               onNavigateToRecord={handleNavigateToRecord}
             />
           )}
-        </div>
+        </main>
       </div>
+
+      {deletion && deletionParent && (
+        <FiscalDialog label="Excluir registro e vinculados" onClose={() => setDeletion(null)}>
+          <div className="fiscal-dialog-panel batch-review">
+            <div className="fiscal-dialog-header">
+              <h2 className="font-semibold">Excluir registro e vinculados</h2>
+            </div>
+            <div className="p-4 space-y-3">
+              <p className="text-sm">
+                O registro <strong>{deletionParent.reg}</strong> da linha <strong>{deletionParent.lineNumber}</strong>
+                {deletionParentLabel && ' · Documento ' + deletionParentLabel}
+                {' será excluído junto com os registros abaixo.'}
+              </p>
+              <ul className="overview-rank">
+                {Array.from(deletionCounts, ([reg, count]) => (
+                  <li key={reg}><code>{reg}</code><strong className="tabular-nums">{count}</strong></li>
+                ))}
+              </ul>
+            </div>
+            <div className="fiscal-dialog-footer fiscal-row justify-end">
+              <button type="button" className="fiscal-button" onClick={() => setDeletion(null)}>Cancelar</button>
+              <button type="button" className="fiscal-button fiscal-destructive" onClick={confirmDeleteRecords}>
+                Excluir {deletion.records.length} registros
+              </button>
+            </div>
+          </div>
+        </FiscalDialog>
+      )}
 
       {/* Modals */}
       <CteImportModal
+        key={currentSpedSession}
         isOpen={isCteModalOpen}
         onClose={() => setIsCteModalOpen(false)}
         onImportCte={handleImportCte}
+        assessmentNotice={isCteModalOpen ? getCteIcmsAssessmentNotice(lines) : undefined}
       />
 
       <InventoryAdjustModal
@@ -993,19 +1001,19 @@ export const App: React.FC = () => {
         initialOperationType={pdfOperationType}
       />
 
-      <IcmsCstAdjustModal
+      {isIcmsCstModalOpen && <IcmsCstAdjustModal
         isOpen={isIcmsCstModalOpen}
         onClose={() => setIsIcmsCstModalOpen(false)}
         lines={lines}
-        currentSelectedDocNum={selectedInvoiceForModal}
+        currentSelectedInvoiceId={selectedInvoiceForModal}
         onApplyAdjustment={handleApplyIcmsCstAdjustment}
-      />
+      />}
 
       <ZeroOutboundIcmsModal
         isOpen={isZeroOutboundIcmsModalOpen}
         onClose={() => setIsZeroOutboundIcmsModalOpen(false)}
         lines={lines}
-        initialDocNum={selectedOutboundDocForModal}
+        targetInvoiceId={selectedOutboundInvoiceId}
         onApply={handleApplyZeroOutboundIcms}
       />
 
@@ -1020,8 +1028,7 @@ export const App: React.FC = () => {
         isOpen={isExportModalOpen}
         onClose={() => setIsExportModalOpen(false)}
         lines={lines}
-        fileName={metadata?.fileName || 'SPED_Fiscal.txt'}
-        issues={validationIssues}
+        fileName={exportFileName}
         onExport={handleExportTxt}
       />
     </div>

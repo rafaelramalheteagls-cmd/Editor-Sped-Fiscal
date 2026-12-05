@@ -1,3 +1,4 @@
+import { ActionMenu } from './ActionMenu';
 import React, { useState, useRef, useMemo } from 'react';
 import {
   FileUp,
@@ -32,7 +33,8 @@ import {
   exportReconciliationToExcel,
   exportReconciliationToPdf,
 } from '../lib/fiscalReconciler';
-import { formatCurrencyBRL } from '../lib/spedParser';
+import { formatCnpjCpf, formatCurrencyBRL, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
+import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
 
 interface ReconciliationTabProps {
   lines: SpedLine[];
@@ -41,21 +43,13 @@ interface ReconciliationTabProps {
   reconciliation: ReconciliationResult | null;
   onPdfLoaded: (report: AccountingPdfReport) => void;
   onClearPdf: () => void;
-  onNavigateToRecord: (reg: string, lineNumber?: number) => void;
+  onNavigateToRecord: (reg: string, lineId?: number) => void;
   onApplyFix: (doc: ReconciledDocument, fix: ReconciliationFix) => void;
   onApplyBatchFixes: () => void;
-  onOpenIcmsCstModal: (docNum?: string) => void;
+  onOpenIcmsCstModal: (invoiceId: number) => void;
 }
 
-type DocStatusFilter =
-  | 'ALL'
-  | 'DIVERGENT'
-  | 'MISSING_IN_SPED'
-  | 'MISSING_IN_PDF'
-  | 'CFOP_MISMATCH'
-  | 'VALUE_MISMATCH'
-  | 'CANCELLED_MISMATCH'
-  | 'MATCH';
+type DocStatusFilter = ReconciledDocStatus | 'ALL' | 'DIVERGENT';
 
 type SubTabView = 'documentos' | 'cfop' | 'uf';
 
@@ -78,6 +72,16 @@ const STATUS_META: Record<
     textClass: 'text-amber-700 dark:text-amber-400',
     dotClass: 'bg-amber-500',
   },
+  UNCONFIRMED_IDENTITY: {
+    label: 'Identificação a conferir',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    dotClass: 'bg-amber-500',
+  },
+  SERIES_MISMATCH: {
+    label: 'Série a conferir',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    dotClass: 'bg-amber-500',
+  },
   CFOP_MISMATCH: {
     label: 'CFOP Divergente',
     textClass: 'text-orange-700 dark:text-orange-400',
@@ -87,6 +91,11 @@ const STATUS_META: Record<
     label: 'Valor / ICMS Divergente',
     textClass: 'text-rose-700 dark:text-rose-400',
     dotClass: 'bg-rose-500',
+  },
+  SPED_INTERNAL_DIFFERENCE: {
+    label: 'Diferença interna no SPED',
+    textClass: 'text-amber-700 dark:text-amber-400',
+    dotClass: 'bg-amber-500',
   },
   CANCELLED_MISMATCH: {
     label: 'Cancelada no SPED',
@@ -292,43 +301,17 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 pb-5 border-b border-slate-200 dark:border-slate-800 mb-6">
               <div>
                 <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                  Conciliação Fiscal — PDF Contábil × SPED EFD
+                  Conciliação fiscal
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Importe o relatório de escrituração fiscal enviado pela contabilidade para confrontar documento por documento, CFOPs, bases e créditos de ICMS.
+                  Compare os lançamentos do PDF contábil com o SPED.
                 </p>
               </div>
             </div>
 
-            {/* SPED Context Summary Strip */}
-            <div className="bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg px-4 py-3 mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
-              <span className="font-semibold text-slate-700 dark:text-slate-200">
-                SPED carregado:
-              </span>
-              <span className="text-slate-600 dark:text-slate-300">
-                {metadata?.razaoSocial || 'Nenhum arquivo carregado'}
-              </span>
-              {metadata?.cnpj && (
-                <>
-                  <span className="text-slate-300 dark:text-slate-700">·</span>
-                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                    CNPJ {metadata.cnpj}
-                  </span>
-                </>
-              )}
-              {metadata?.periodoInicio && (
-                <>
-                  <span className="text-slate-300 dark:text-slate-700">·</span>
-                  <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                    {metadata.periodoInicio} a {metadata.periodoFim}
-                  </span>
-                </>
-              )}
-              <span className="text-slate-300 dark:text-slate-700">·</span>
-              <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400 font-semibold">
-                {spedInboundCount} entradas · {spedOutboundCount} saídas no SPED
-              </span>
-            </div>
+            <p className="fiscal-muted text-sm mb-4">
+              {metadata?.razaoSocial || 'Nenhum SPED aberto'} · {spedInboundCount} entradas · {spedOutboundCount} saídas
+            </p>
 
             {parseError && (
               <div className="mb-5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
@@ -364,7 +347,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                 <FileUp className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
               </div>
               <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                Arraste o relatório PDF da contabilidade aqui ou clique para selecionar
+                Arraste o PDF contábil ou selecione um arquivo
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">
                 Modelos suportados: <span className="font-semibold text-slate-700 dark:text-slate-300">Entradas (Modelo P1 e P1/A)</span> e <span className="font-semibold text-slate-700 dark:text-slate-300">Saídas (Modelo P2 e P2/A)</span>
@@ -375,33 +358,14 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                   e.stopPropagation();
                   fileInputRef.current?.click();
                 }}
-                className="mt-5 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition whitespace-nowrap shrink-0"
+                className="fiscal-button fiscal-primary mt-4"
               >
                 <FileText className="w-4 h-4" />
                 <span>Selecionar PDF Contábil</span>
               </button>
             </div>
 
-            <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-600 dark:text-slate-400">
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800">
-                <p className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                  1. Cruzamento NF-e / CT-e
-                </p>
-                <p>Compara CNPJ do emitente, número, série, CFOP, base de cálculo e ICMS creditado.</p>
-              </div>
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800">
-                <p className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                  2. Resumo CFOP & UF
-                </p>
-                <p>Confronta o quadro mensal por CFOP e o demonstrativo interestadual por UF de origem.</p>
-              </div>
-              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800">
-                <p className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
-                  3. Correção Guiada
-                </p>
-                <p>Navegue para o registro C100 no Editor ou aplique ajustes de CFOP e ICMS em 1 clique.</p>
-              </div>
-            </div>
+
           </div>
         </div>
       </div>
@@ -410,9 +374,11 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
 
   const { headerChecks, kpis } = reconciliation;
   const hasHeaderMismatch = !headerChecks.cnpjMatches || !headerChecks.periodoMatches;
+  const hasMultipleAssessments = hasMultipleIcmsAssessments(lines);
+  const hasUnverifiedTotals = pdfReport.detailTotalsCheck === 'DIFFERENT';
 
   return (
-    <div className="space-y-4 pb-10">
+    <div className="space-y-4 pb-10 min-w-0">
       {hiddenFileInput}
 
       {/* Top Context & Action Bar */}
@@ -443,7 +409,8 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
             <button
               type="button"
               onClick={onApplyBatchFixes}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition whitespace-nowrap shrink-0"
+              disabled={!reconciliation.canApplyCorrections}
+              className="fiscal-button fiscal-primary"
               title="Aplicar ajustes automáticos de CFOP e ICMS em todas as notas divergentes passíveis de sincronização segura"
             >
               <Wand2 className="w-3.5 h-3.5" />
@@ -451,52 +418,32 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={() => exportReconciliationToExcel(reconciliation)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition whitespace-nowrap shrink-0"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-            <span>Exportar Excel</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => exportReconciliationToPdf(reconciliation, metadata)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition whitespace-nowrap shrink-0"
-          >
-            <Download className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
-            <span>Exportar PDF</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition whitespace-nowrap shrink-0"
-          >
-            <FileUp className="w-3.5 h-3.5" />
-            <span>Trocar PDF</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onClearPdf}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium transition whitespace-nowrap shrink-0"
-            title="Limpar relatório PDF importado"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
+          <ActionMenu label="Relatório e arquivo">{close => <>
+            <button type="button" onClick={() => { close(); exportReconciliationToExcel(reconciliation); }}>Exportar Excel</button>
+            <button type="button" onClick={() => { close(); exportReconciliationToPdf(reconciliation, metadata); }}>Exportar PDF</button>
+            <button type="button" onClick={() => { close(); fileInputRef.current?.click(); }}>Trocar PDF</button>
+            <button type="button" onClick={() => { close(); setExpandedKeys({}); setStatusFilter('DIVERGENT'); setSubTab('documentos'); onClearPdf(); }}>Remover PDF</button>
+          </>}</ActionMenu>
         </div>
       </div>
 
       {/* Header Compatibility / Parser Warnings */}
-      {(hasHeaderMismatch || pdfReport.warnings.length > 0) && (
+      <p className="fiscal-muted text-xs">{CFOP_SUMMARY_SCOPE} no SPED.</p>
+      {pdfReport.detailTotalsCheck === 'MATCH' && (
+        <p className="fiscal-muted text-xs">Os lançamentos do PDF conferem com o resumo por CFOP impresso no relatório.</p>
+      )}
+      {(hasHeaderMismatch || hasMultipleAssessments || hasUnverifiedTotals || pdfReport.warnings.length > 0) && (
         <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 text-xs text-amber-800 dark:text-amber-300 space-y-1">
+          {hasHeaderMismatch && <p className="font-semibold">Ajustes bloqueados até confirmar o mesmo CNPJ e a mesma competência no PDF e no SPED.</p>}
+          {hasUnverifiedTotals && <p className="font-semibold">Os lançamentos extraídos do PDF divergem do resumo por CFOP impresso no relatório. Confira o PDF antes de aplicar ajustes.</p>}
+          {hasMultipleAssessments && <p>{MULTIPLE_ICMS_ASSESSMENTS_NOTICE}</p>}
           {!headerChecks.cnpjMatches && (
             <div className="flex items-center gap-2 font-semibold">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
-                CNPJ do PDF (<span className="font-mono tabular-nums">{headerChecks.pdfCnpj}</span>) diverge do CNPJ do SPED carregado (<span className="font-mono tabular-nums">{headerChecks.spedCnpj}</span>).
+                {headerChecks.cnpjIdentified
+                  ? 'O CNPJ do PDF (' + headerChecks.pdfCnpj + ') diverge do CNPJ do SPED (' + headerChecks.spedCnpj + ').'
+                  : 'O CNPJ não pôde ser identificado em ambos os arquivos.'}
               </span>
             </div>
           )}
@@ -504,7 +451,9 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
             <div className="flex items-center gap-2 font-semibold">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
-                Competência do PDF (<span className="font-mono tabular-nums">{headerChecks.pdfPeriodo}</span>) diverge da competência do SPED (<span className="font-mono tabular-nums">{headerChecks.spedPeriodo}</span>).
+                {headerChecks.periodoIdentified
+                  ? 'A competência do PDF (' + headerChecks.pdfPeriodo + ') diverge da competência do SPED (' + headerChecks.spedPeriodo + ').'
+                  : 'A competência não pôde ser identificada em ambos os arquivos.'}
               </span>
             </div>
           )}
@@ -574,7 +523,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
             </span>
           </div>
           <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            <span>CFOP: {kpis.cfopMismatchCount} · Valor: {kpis.valueMismatchCount}</span>
+            <span>CFOP: {kpis.cfopMismatchCount} · Valor: {kpis.valueMismatchCount}{kpis.internalSpedDifferenceCount > 0 && ' · Internas: ' + kpis.internalSpedDifferenceCount}</span>
             <span>Falta SPED/PDF: {kpis.missingInSpedCount}/{kpis.missingInPdfCount}</span>
           </div>
         </div>
@@ -698,8 +647,17 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                   { id: 'ALL', label: `Todos (${reconciliation.documents.length})` },
                   { id: 'CFOP_MISMATCH', label: `CFOP Divergente (${kpis.cfopMismatchCount})` },
                   { id: 'VALUE_MISMATCH', label: `Valor/ICMS (${kpis.valueMismatchCount})` },
+                  ...(kpis.internalSpedDifferenceCount > 0
+                    ? [{ id: 'SPED_INTERNAL_DIFFERENCE', label: `Internas no SPED (${kpis.internalSpedDifferenceCount})` }]
+                    : []),
                   { id: 'MISSING_IN_SPED', label: `Falta no SPED (${kpis.missingInSpedCount})` },
                   { id: 'MISSING_IN_PDF', label: `Falta no PDF (${kpis.missingInPdfCount})` },
+                  ...(kpis.seriesMismatchCount > 0
+                    ? [{ id: 'SERIES_MISMATCH', label: `Série a conferir (${kpis.seriesMismatchCount})` }]
+                    : []),
+                  ...(kpis.unconfirmedIdentityCount > 0
+                    ? [{ id: 'UNCONFIRMED_IDENTITY', label: `Identificação a conferir (${kpis.unconfirmedIdentityCount})` }]
+                    : []),
                   ...(kpis.cancelledMismatchCount > 0
                     ? [
                         {
@@ -755,11 +713,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                       <th className="py-2.5 px-2 font-semibold">
                         {pdfReport.header.modelType === 'P2A_SAIDAS' ? 'Destinatário / CNPJ' : 'Emitente / CNPJ'}
                       </th>
-                      <th className="py-2.5 px-2 font-semibold">CFOP PDF × SPED</th>
-                      <th className="py-2.5 px-2 font-semibold text-right">Contábil PDF</th>
-                      <th className="py-2.5 px-2 font-semibold text-right">Contábil SPED</th>
-                      <th className="py-2.5 px-2 font-semibold text-right">ICMS PDF</th>
-                      <th className="py-2.5 px-2 font-semibold text-right">ICMS SPED</th>
+                      <th className="py-2.5 px-2 font-semibold">Diferenças</th>
                       <th className="py-2.5 pl-2 pr-4 font-semibold text-right">Ações</th>
                     </tr>
                   </thead>
@@ -811,39 +765,13 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                               </div>
                             </td>
 
-                            <td className="py-2.5 px-2 whitespace-nowrap font-mono tabular-nums">
-                              <div className="text-slate-800 dark:text-slate-200">
-                                PDF: {doc.pdfCfops.length > 0 ? doc.pdfCfops.join(', ') : '-'}
-                              </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                                SPED: {doc.spedCfops.length > 0 ? doc.spedCfops.join(', ') : '-'}
-                              </div>
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                              {formatCurrencyBRL(doc.pdfTotalContabil)}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                              <div className="text-slate-800 dark:text-slate-200">
-                                {formatCurrencyBRL(doc.spedTotalDoc)}
-                              </div>
-                              {Math.abs(doc.diffContabil) > 0.005 && (
-                                <div className="text-[11px]">{renderDiffValue(doc.diffContabil)}</div>
-                              )}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                              {formatCurrencyBRL(doc.pdfTotalIcms)}
-                            </td>
-
-                            <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                              <div className="text-slate-800 dark:text-slate-200">
-                                {formatCurrencyBRL(doc.spedTotalIcms)}
-                              </div>
-                              {Math.abs(doc.diffIcms) > 0.005 && (
-                                <div className="text-[11px]">{renderDiffValue(doc.diffIcms)}</div>
-                              )}
+                            <td className="py-2.5 px-2 min-w-28 text-xs">
+                              {Math.abs(doc.diffContabil) > 0.005 && <div>Valor {renderDiffValue(doc.diffContabil)}</div>}
+                              {Math.abs(doc.diffIcms) > 0.005 && <div>ICMS {renderDiffValue(doc.diffIcms)}</div>}
+                              {(doc.discrepancies.length > 0 || doc.matchedByOwnIssueParticipant) && <button type="button" className="fiscal-text-button"
+                                aria-expanded={isExpanded} onClick={event => { event.stopPropagation(); toggleExpand(doc.key); }}>
+                                {isExpanded ? 'Ocultar comparação' : 'Comparar PDF × SPED'}
+                              </button>}
                             </td>
 
                             <td
@@ -855,7 +783,8 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                   <button
                                     type="button"
                                     onClick={() => onApplyFix(doc, primaryFix)}
-                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition whitespace-nowrap shrink-0"
+                                    disabled={!reconciliation.canApplyCorrections}
+                                    className="fiscal-button fiscal-primary"
                                     title={primaryFix.description}
                                   >
                                     <Wand2 className="w-3 h-3" />
@@ -866,7 +795,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                   <button
                                     type="button"
                                     onClick={() =>
-                                      onNavigateToRecord(doc.spedDoc!.reg, doc.spedDoc!.lineNumber)
+                                      onNavigateToRecord(doc.spedDoc!.reg, doc.spedDoc!.lineId)
                                     }
                                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-medium transition whitespace-nowrap shrink-0"
                                     title={`Abrir registro ${doc.spedDoc.reg} (linha ${doc.spedDoc.lineNumber}) no Editor`}
@@ -882,7 +811,12 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                           {/* Expanded Side-by-Side Breakdown */}
                           {isExpanded && (
                             <tr className="bg-slate-50/80 dark:bg-slate-950/60">
-                              <td colSpan={10} className="px-6 py-4">
+                              <td colSpan={6} className="px-6 py-4">
+                                {doc.matchedByOwnIssueParticipant && (
+                                  <p className="fiscal-muted text-xs mb-3">
+                                    NF-e de emissão própria. O PDF mostra o CNPJ do participante. A chave no SPED identifica o declarante como emitente.
+                                  </p>
+                                )}
                                 {/* Discrepancies Summary */}
                                 {doc.discrepancies.length > 0 && (
                                   <div className="mb-3 space-y-1">
@@ -897,6 +831,42 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                     ))}
                                   </div>
                                 )}
+
+                                <div className="fiscal-scroll mb-4">
+                                  <table className="fiscal-table">
+                                    <thead><tr><th scope="col">Comparação</th><th scope="col" className="text-right">PDF</th><th scope="col" className="text-right">SPED</th></tr></thead>
+                                    <tbody>
+                                      {doc.status === 'SERIES_MISMATCH' && <tr>
+                                        <th scope="row">Série</th>
+                                        <td className="text-right tabular-nums">{doc.serie}</td>
+                                        <td className="text-right tabular-nums">{doc.spedDoc?.serie}</td>
+                                      </tr>}
+                                      {doc.matchedByOwnIssueParticipant && <tr>
+                                        <th scope="row">Identificação</th>
+                                        <td className="text-right">Participante {doc.cnpj}</td>
+                                        <td className="text-right">Emitente {formatCnpjCpf(doc.spedDoc?.cnpjCpf || '')}</td>
+                                      </tr>}
+                                      <tr><th scope="row">CFOP</th><td className="text-right">{doc.pdfCfops.join(', ') || '—'}</td><td className="text-right">{doc.spedCfops.join(', ') || '—'}</td></tr>
+                                      {[
+                                        { label: 'Valor contábil', pdf: doc.pdfTotalContabil, sped: doc.spedTotalDoc },
+                                        { label: 'Base de ICMS', pdf: doc.pdfTotalBcIcms, sped: doc.spedTotalBcIcms },
+                                        { label: 'ICMS', pdf: doc.pdfTotalIcms, sped: doc.spedTotalIcms },
+                                      ].map(row => (
+                                        <tr key={row.label}><th scope="row">{row.label}</th>
+                                          <td className="text-right tabular-nums">{doc.pdfEntries.length ? formatCurrencyBRL(row.pdf) : '—'}</td>
+                                          <td className="text-right tabular-nums">{doc.spedDoc ? formatCurrencyBRL(row.sped) : '—'}</td>
+                                        </tr>
+                                      ))}
+                                      {doc.status === 'SPED_INTERNAL_DIFFERENCE' && doc.spedDoc && (
+                                        <tr>
+                                          <th scope="row">Valor do cabeçalho {doc.spedDoc.reg}</th>
+                                          <td className="text-right">—</td>
+                                          <td className="text-right tabular-nums">{formatCurrencyBRL(doc.spedDoc.vlDocHeader)}</td>
+                                        </tr>
+                                      )}
+                                    </tbody>
+                                  </table>
+                                </div>
 
                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                                   {/* PDF Details */}
@@ -1042,7 +1012,8 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                         key={idx}
                                         type="button"
                                         onClick={() => onApplyFix(doc, fix)}
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition whitespace-nowrap shrink-0"
+                                        disabled={!reconciliation.canApplyCorrections}
+                                        className="fiscal-button fiscal-primary"
                                         title={fix.description}
                                       >
                                         <Wand2 className="w-3.5 h-3.5" />
@@ -1056,7 +1027,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                         onClick={() =>
                                           onNavigateToRecord(
                                             doc.spedDoc!.reg,
-                                            doc.spedDoc!.lineNumber
+                                            doc.spedDoc!.lineId
                                           )
                                         }
                                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition whitespace-nowrap shrink-0"
@@ -1068,11 +1039,14 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                       </button>
                                     )}
 
-                                    {doc.spedDoc?.reg === 'C100' && (
+                                    {doc.spedDoc?.reg === 'C100' && doc.status !== 'UNCONFIRMED_IDENTITY'
+                                      && doc.status !== 'SPED_INTERNAL_DIFFERENCE' && doc.status !== 'SERIES_MISMATCH'
+                                      && !doc.matchedByOwnIssueParticipant && (
                                       <button
                                         type="button"
-                                        onClick={() => onOpenIcmsCstModal(doc.spedDoc!.numero)}
-                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition whitespace-nowrap shrink-0"
+                                        onClick={() => onOpenIcmsCstModal(doc.spedDoc!.lineId)}
+                                        disabled={!reconciliation.canApplyCorrections}
+                                        className="fiscal-button"
                                       >
                                         <SlidersHorizontal className="w-3.5 h-3.5" />
                                         <span>Assistente ICMS / CFOP</span>
@@ -1214,9 +1188,14 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
         {/* SUB-TAB 3: DEMONSTRATIVO POR UF */}
         {subTab === 'uf' && (
           <div className="overflow-x-auto">
+            <p className="fiscal-muted text-xs px-4 py-2">
+              {pdfReport.header.ufSummaryScope === 'ALL_UFS'
+                ? 'Comparação com todas as UFs do demonstrativo.'
+                : 'Comparação restrita às operações interestaduais do demonstrativo.'}
+            </p>
             {reconciliation.ufComparison.length === 0 ? (
               <div className="py-12 px-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                Nenhuma operação interestadual (CFOPs 2.xxx / 3.xxx) ou quadro de UF identificado neste relatório.
+                Nenhum dado por UF disponível para o recorte deste relatório.
               </div>
             ) : (
               <table className="w-full text-left border-collapse text-xs">

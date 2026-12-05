@@ -30,19 +30,19 @@ export const GlobalSearchTab: React.FC<GlobalSearchTabProps> = ({
       .slice(0, 300); // limit to 300 for snappy performance
   }, [lines, query, selectedBlock]);
 
+  const highlight = (value: string) => {
+    const term = query.trim();
+    const index = value.toLowerCase().indexOf(term.toLowerCase());
+    if (!term || index < 0) return value;
+    return <>{value.slice(0, index)}<mark>{value.slice(index, index + term.length)}</mark>{value.slice(index + term.length)}</>;
+  };
+
   const blocks = ['ALL', '0', 'B', 'C', 'D', 'E', 'G', 'H', 'K', '1', '9'];
 
   return (
     <div className="space-y-6 pb-12 transition-colors">
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-6 transition-colors">
-        <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 mb-1 flex items-center space-x-2">
-          <Search className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-          <span>Busca Global no Arquivo SPED</span>
-        </h2>
-        <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
-          Localize rapidamente qualquer valor (Chave de NF-e, Número de Nota, CNPJ, Razão Social, Descrição de Produto, CFOP, CST ou Valor Monetário) em todas as linhas da escrituração.
-        </p>
-
+      <div className="fiscal-panel p-4 sm:p-5">
+        <h1 className="fiscal-heading mb-4">Busca no arquivo</h1>
         <div className="flex flex-col sm:flex-row gap-3">
           <div className="relative flex-1">
             <Search className="w-4 h-4 text-slate-400 dark:text-slate-500 absolute left-3 top-3" />
@@ -50,37 +50,27 @@ export const GlobalSearchTab: React.FC<GlobalSearchTabProps> = ({
               type="text"
               value={query}
               onChange={e => setQuery(e.target.value)}
-              placeholder="Digite ao menos 2 caracteres para pesquisar em todo o arquivo..."
+              aria-label="Buscar no arquivo SPED"
+              placeholder="Nota, CNPJ, produto, CFOP ou valor"
               className="w-full pl-9 pr-4 py-2.5 text-xs bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500 placeholder:text-slate-400 dark:placeholder:text-slate-500"
               autoFocus
             />
           </div>
 
-          <div className="flex items-center space-x-1 overflow-x-auto pb-1 sm:pb-0">
-            {blocks.map(b => (
-              <button
-                key={b}
-                onClick={() => setSelectedBlock(b)}
-                className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition shrink-0 cursor-pointer ${
-                  selectedBlock === b
-                    ? 'bg-emerald-600 text-white shadow-xs font-semibold'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700 hover:text-slate-900 dark:hover:text-slate-100'
-                }`}
-              >
-                {b === 'ALL' ? 'Todos Blocos' : `Bloco ${b}`}
-              </button>
-            ))}
-          </div>
+          <select className="fiscal-input" aria-label="Filtrar por bloco" value={selectedBlock}
+            onChange={event => setSelectedBlock(event.target.value)}>
+            {blocks.map(block => <option key={block} value={block}>{block === 'ALL' ? 'Todos os blocos' : 'Bloco ' + block}</option>)}
+          </select>
         </div>
       </div>
 
       {/* Results */}
-      <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden transition-colors">
+      <div className="fiscal-panel overflow-hidden">
         <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
           <span className="font-bold text-slate-800 dark:text-slate-200">
             Resultados da Pesquisa {query.length >= 2 && `(${searchResults.length}${searchResults.length === 300 ? '+' : ''})`}
           </span>
-          {query.length >= 2 && (
+          {searchResults.length === 300 && (
             <span className="text-slate-400 dark:text-slate-500">
               Mostrando até 300 primeiras ocorrências
             </span>
@@ -110,11 +100,17 @@ export const GlobalSearchTab: React.FC<GlobalSearchTabProps> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px] bg-white dark:bg-slate-900">
                 {searchResults.map(line => (
                   <tr key={line.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/60 transition">
-                    <td className="px-3 py-2 text-slate-400 dark:text-slate-500">{line.lineNumber}</td>
-                    <td className="px-3 py-2 font-bold text-slate-900 dark:text-slate-100">{line.reg}</td>
-                    <td className="px-3 py-2 text-indigo-700 dark:text-indigo-400 font-semibold">{line.parentDoc || '-'}</td>
+                    <td className="px-3 py-2 text-slate-400 dark:text-slate-500">{highlight(String(line.lineNumber))}</td>
+                    <td className="px-3 py-2 font-bold text-slate-900 dark:text-slate-100">{highlight(line.reg)}</td>
+                    <td className="px-3 py-2 text-indigo-700 dark:text-indigo-400 font-semibold">{highlight(line.parentDoc || '—')}</td>
                     <td className="px-3 py-2 text-slate-700 dark:text-slate-300 max-w-xl truncate font-sans">
-                      {line.fields.join(' | ')}
+                      {(() => {
+                        const raw = line.fields.join(' | ');
+                        const index = raw.toLowerCase().indexOf(query.trim().toLowerCase());
+                        const start = Math.max(0, index - 40);
+                        const end = Math.min(raw.length, start + Math.max(125, query.length + 40));
+                        return <>{start > 0 && '…'}{highlight(raw.slice(start, end))}{end < raw.length && '…'}</>;
+                      })()}
                     </td>
                     <td className="px-3 py-2 text-right">
                       <button

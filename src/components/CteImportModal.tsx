@@ -1,3 +1,4 @@
+import { FiscalDialog } from './FiscalDialog';
 import React, { useState, useRef } from 'react';
 import { 
   X, 
@@ -9,89 +10,100 @@ import {
   Sparkles,
   ArrowRight
 } from 'lucide-react';
-import { CteData } from '../types';
-import { parseCteXml } from '../lib/cteParser';
-import { formatCurrencyBRL, formatCnpjCpf } from '../lib/spedParser';
+import { CteData, CteIcmsMode } from '../types';
+import { canImportCteIcms, parseCteXml } from '../lib/cteParser';
+import { formatCurrencyBRL, formatCnpjCpf, formatFloatSped } from '../lib/spedParser';
 
 interface CteImportModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportCte: (cte: CteData) => void;
+  assessmentNotice?: string;
+  onImportCte: (cte: CteData, icmsMode: CteIcmsMode | undefined, serviceDate: string) => void;
 }
 
 export const CteImportModal: React.FC<CteImportModalProps> = ({
   isOpen,
   onClose,
+  assessmentNotice,
   onImportCte,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const requestId = useRef(0);
   const [parsedCte, setParsedCte] = useState<CteData | null>(null);
+  const [sourceName, setSourceName] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [loadingSample, setLoadingSample] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [icmsMode, setIcmsMode] = useState<CteIcmsMode>();
+  const [serviceDate, setServiceDate] = useState('');
 
   if (!isOpen) return null;
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const text = event.target?.result as string;
-        const data = parseCteXml(text);
-        setParsedCte(data);
-        setErrorMsg(null);
-      } catch (err: any) {
-        setErrorMsg(err.message || 'Erro ao processar arquivo XML do CT-e.');
-        setParsedCte(null);
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
-  const handleLoadSampleCte = async () => {
+  const loadXml = async (name: string, read: () => Promise<string>) => {
+    const request = ++requestId.current;
+    setLoading(true);
+    setParsedCte(null);
+    setIcmsMode(undefined);
+    setErrorMsg(null);
+    setSourceName(name);
     try {
-      setLoadingSample(true);
-      const res = await fetch('/samples/sample_cte.xml');
-      if (!res.ok) throw new Error('Não foi possível carregar o arquivo de exemplo.');
-      const text = await res.text();
-      const data = parseCteXml(text);
-      setParsedCte(data);
-      setErrorMsg(null);
-    } catch (err: any) {
-      setErrorMsg(err.message || 'Erro ao carregar exemplo de CT-e.');
+      const xml = await read();
+      if (request === requestId.current) {
+        const cte = parseCteXml(xml);
+        setParsedCte(cte);
+        setServiceDate(cte.dhEmi.slice(0, 10));
+      }
+    } catch (error) {
+      if (request === requestId.current) setErrorMsg(error instanceof Error ? error.message : 'Erro ao ler o XML do CT-e.');
     } finally {
-      setLoadingSample(false);
+      if (request === requestId.current) setLoading(false);
     }
   };
 
+  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (file) void loadXml(file.name, () => file.text());
+    event.target.value = '';
+  };
+  const handleLoadSampleCte = () => loadXml('sample_cte.xml', async () => {
+    const response = await fetch('/samples/sample_cte.xml');
+    if (!response.ok) throw new Error('Não foi possível carregar o exemplo de CT-e.');
+    return response.text();
+  });
+  const close = () => {
+    requestId.current++;
+    setParsedCte(null);
+    setIcmsMode(undefined);
+    setErrorMsg(null);
+    setSourceName('');
+    setLoading(false);
+    onClose();
+  };
+
   const handleConfirmImport = () => {
-    if (parsedCte) {
-      onImportCte(parsedCte);
-      onClose();
+    if (!parsedCte || !serviceDate || (parsedCte.icms && !icmsMode)) return;
+    try {
+      onImportCte(parsedCte, icmsMode, serviceDate);
+      close();
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : 'Não foi possível integrar o CT-e.');
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden animate-in fade-in zoom-in-95 duration-150 transition-colors">
+    <FiscalDialog label="Importar CT-e" onClose={close}>
+      <div className="fiscal-dialog-panel dialog-body flex flex-col" style={{ width: 'min(42rem, calc(100vw - 1rem))' }}>
         {/* Header */}
-        <div className="p-4 sm:p-5 bg-slate-900 dark:bg-slate-950 text-white flex items-center justify-between border-b border-transparent dark:border-slate-800">
+        <div className="fiscal-dialog-header flex items-start justify-between gap-3">
           <div className="flex items-center space-x-2.5">
             <div className="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center shadow-inner">
               <Truck className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h3 className="font-bold text-base text-white">Importar CT-e XML (Conhecimento de Transporte)</h3>
-              <p className="text-xs text-slate-400">Gera registros analíticos D100/D190 e cadastra participante no 0150</p>
+              <h3 className="font-semibold">Importar CT-e</h3>
+              <p className="text-xs break-all">{sourceName || 'XML de CT-e, modelo 57'}</p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
-          >
+          <button type="button" aria-label="Fechar" onClick={close} className="fiscal-icon-button shrink-0">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -108,34 +120,30 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
 
           {/* Upload / Sample trigger */}
           {!parsedCte && (
-            <div className="border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-8 text-center bg-slate-50/50 dark:bg-slate-800/40 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition">
-              <FileCode2 className="w-12 h-12 mx-auto text-indigo-500 mb-3" />
-              <h4 className="font-bold text-sm text-slate-800 dark:text-slate-200">Selecione o arquivo XML do CT-e</h4>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">
-                Padrão SEFAZ modelo 57 (Conhecimento de Transporte Eletrônico)
-              </p>
+            <div className="border border-dashed border-(--line) rounded-md p-4 text-center">
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <button
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shadow-sm transition cursor-pointer"
+                  className="fiscal-button fiscal-primary"
+                  disabled={loading}
                 >
                   <Upload className="w-4 h-4" />
                   <span>Escolher Arquivo XML</span>
                 </button>
                 <button
                   onClick={handleLoadSampleCte}
-                  disabled={loadingSample}
-                  className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 font-medium transition cursor-pointer"
+                  disabled={loading}
+                  className="fiscal-button"
                 >
                   <Sparkles className="w-4 h-4 text-amber-500" />
-                  <span>{loadingSample ? 'Carregando...' : 'Carregar Exemplo de CT-e'}</span>
+                  <span>{loading ? 'Lendo XML…' : 'Carregar exemplo de CT-e'}</span>
                 </button>
               </div>
             </div>
           )}
 
           {errorMsg && (
-            <div className="p-3 bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 rounded-lg border border-red-200 dark:border-red-800 flex items-start space-x-2">
+            <div role="alert" className="p-3 bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 rounded-lg border border-red-200 dark:border-red-800 flex items-start space-x-2">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
             </div>
@@ -179,10 +187,10 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
                   </div>
                 </div>
                 <div>
-                  <span className="text-slate-400 dark:text-slate-400 block text-[11px]">Destinatário:</span>
-                  <strong className="text-slate-900 dark:text-slate-100">{parsedCte.dest.xNome || 'Empresa'}</strong>
+                  <span className="text-slate-400 dark:text-slate-400 block text-[11px]">Tomador do serviço:</span>
+                  <strong className="text-slate-900 dark:text-slate-100">{parsedCte.tomador.nome || 'Nome indisponível'}</strong>
                   <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                    CNPJ: {formatCnpjCpf(parsedCte.dest.cnpj)}
+                    {parsedCte.tomador.documento ? formatCnpjCpf(parsedCte.tomador.documento) : 'CNPJ ou CPF indisponível'}
                   </div>
                 </div>
                 <div>
@@ -198,28 +206,59 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
                   </span>
                 </div>
               </div>
+              <label className="grid gap-1 max-w-xs">
+                <span>Data de aquisição ou prestação</span>
+                <input type="date" className="fiscal-input" value={serviceDate}
+                  onChange={event => { setServiceDate(event.target.value); setErrorMsg(null); }} />
+              </label>
+              {parsedCte.icms ? (
+                <fieldset className="grid gap-2 border-t border-(--line) pt-3 text-xs">
+                  <legend className="font-semibold px-1">ICMS no XML</legend>
+                  <p className="fiscal-muted">
+                    {parsedCte.icms.group}{parsedCte.icms.cst && ' · CST ' + parsedCte.icms.cst}
+                    {' · Base '}{parsedCte.icms.base === undefined ? '—' : formatCurrencyBRL(parsedCte.icms.base)}
+                    {' · Alíquota '}{parsedCte.icms.rate === undefined ? '—' : formatFloatSped(parsedCte.icms.rate) + '%'}
+                    {' · ICMS '}{parsedCte.icms.tax === undefined ? '—' : formatCurrencyBRL(parsedCte.icms.tax)}
+                  </p>
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="cte-icms" checked={icmsMode === 'XML'} disabled={!canImportCteIcms(parsedCte)}
+                      onChange={() => setIcmsMode('XML')} />
+                    Usar os valores do XML no D100 e no D190
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <input type="radio" name="cte-icms" checked={icmsMode === 'ZERO'} onChange={() => setIcmsMode('ZERO')} />
+                    Importar com base, alíquota e valor de ICMS zerados
+                  </label>
+                  {!canImportCteIcms(parsedCte) && (
+                    <p className="fiscal-warning">Confira o grupo de ICMS no XML para decidir se deseja integrar com valores zerados.</p>
+                  )}
+                  {icmsMode === 'XML' && (parsedCte.icms.tax ?? 0) > 0 && assessmentNotice && (
+                    <p className="fiscal-warning" role="status">{assessmentNotice}</p>
+                  )}
+                </fieldset>
+              ) : <p className="fiscal-muted text-xs">O XML não informa um grupo de ICMS. A integração usará zero nos campos de ICMS.</p>}
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="p-4 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end space-x-2">
+        <div className="fiscal-dialog-footer flex items-center justify-end">
           <button
-            onClick={onClose}
-            className="px-4 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
+            onClick={close}
+            className="fiscal-button"
           >
             Cancelar
           </button>
           <button
             onClick={handleConfirmImport}
-            disabled={!parsedCte}
-            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            disabled={!parsedCte || !serviceDate || (Boolean(parsedCte.icms) && !icmsMode)}
+            className="fiscal-button fiscal-primary"
           >
             <span>Integrar ao SPED Fiscal</span>
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
       </div>
-    </div>
+    </FiscalDialog>
   );
 };

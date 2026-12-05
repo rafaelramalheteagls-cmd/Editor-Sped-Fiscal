@@ -180,9 +180,10 @@ function extractC100DocNumber(line: SpedLine): string {
 export function previewOutboundIcmsZero(
   lines: SpedLine[],
   rawInput: string,
-  selectedC100Ids?: Set<number>
+  selectedC100Ids?: Set<number>,
+  targetInvoiceId?: number,
 ): OutboundZeroPreview {
-  const parsedTokens = parseInvoiceNumbersInput(rawInput);
+  const parsedTokens = targetInvoiceId === undefined ? parseInvoiceNumbersInput(rawInput) : [];
   const targetNormalizedSet = new Set(parsedTokens.map(t => t.normalized));
 
   // Mapa de participantes 0150 para exibir nome do destinatário
@@ -226,7 +227,10 @@ export function previewOutboundIcmsZero(
 
       if (indOper === '1' && codMod === '55') {
         totalAvailableSaidas++;
-        if (normalizedDocNum && targetNormalizedSet.has(normalizedDocNum)) {
+        const matchesRequest = targetInvoiceId === undefined
+          ? targetNormalizedSet.has(normalizedDocNum)
+          : line.id === targetInvoiceId;
+        if (matchesRequest) {
           foundSaida55Normalized.add(normalizedDocNum);
 
           const c190Lines = childLines.filter(c => c.reg === 'C190');

@@ -14,7 +14,7 @@ import {
   Printer
 } from 'lucide-react';
 import { CfopSummaryItem, CfopTotals } from '../types';
-import { formatCurrencyBRL } from '../lib/spedParser';
+import { formatCurrencyBRL, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 import { exportTableToExcel, exportTableToCsv } from '../lib/spedExporter';
 
 interface CfopAnalysisTabProps {
@@ -138,8 +138,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
     exportTableToCsv(headers, rows, `CFOP_${title}.csv`);
   };
 
-  const renderCfopTable = (items: CfopSummaryItem[], isEntrada: boolean) => {
-    const grandTotal = isEntrada ? totals.totalEntradas : totals.totalSaidas;
+  const renderCfopTable = (items: CfopSummaryItem[], grandTotal: number) => {
 
     return (
       <div className="overflow-x-auto">
@@ -159,6 +158,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
           </thead>
           <tbody className="bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 font-mono text-[11px]">
             {items.map(item => {
+              const isEntrada = item.tipo === 'ENTRADA';
               const isExpanded = expandedCfop === item.cfop;
               const pct = grandTotal > 0 ? (item.totalOperacao / grandTotal) * 100 : 0;
               const desc = CFOP_DESCRIPTIONS[item.cfop] || 'Outras operações fiscais';
@@ -171,11 +171,10 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                     className="hover:bg-slate-50 dark:hover:bg-slate-800/60 transition cursor-pointer select-none"
                   >
                     <td className="px-3 py-2 text-slate-400 dark:text-slate-500">
-                      {isExpanded ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                      ) : (
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      )}
+                      <button type="button" aria-expanded={isExpanded} aria-label={'Detalhes do CFOP ' + item.cfop}
+                        onClick={event => { event.stopPropagation(); setExpandedCfop(isExpanded ? null : item.cfop); }}>
+                        {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                      </button>
                     </td>
                     <td className="px-3 py-2 font-bold text-slate-900 dark:text-slate-100">
                       <span className={`px-1.5 py-0.5 rounded ${
@@ -226,7 +225,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                   {isExpanded && (
                     <tr>
                       <td colSpan={9} className="bg-slate-50 dark:bg-slate-800/40 p-4 border-y border-slate-200 dark:border-slate-800">
-                        <div className="text-xs font-sans font-bold text-slate-800 dark:text-slate-200 mb-2 flex items-center justify-between">
+                        <div className="text-xs font-sans font-bold text-slate-800 dark:text-slate-200 mb-2 flex flex-wrap items-center justify-between gap-2">
                           <span>Detalhamento dos Documentos vinculados ao CFOP {item.cfop} ({item.records.length} registros)</span>
                           <span className="text-[11px] text-slate-500 dark:text-slate-400 font-normal">C190 / D190 / C590 / D590 / D730 / D760</span>
                         </div>
@@ -285,10 +284,14 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
 
   return (
     <div className="space-y-6 pb-12 transition-colors">
+      <div>
+        <h1 className="fiscal-heading">Análise por CFOP</h1>
+        <p className="fiscal-muted text-xs mt-1">{CFOP_SUMMARY_SCOPE}</p>
+      </div>
       {/* Top Controls & Sub-tabs */}
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-4 flex flex-col sm:flex-row items-center justify-between gap-4 transition-colors">
         {/* Navigation buttons */}
-        <div className="flex items-center space-x-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg self-stretch sm:self-auto text-xs font-medium">
+        <div className="flex flex-wrap items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg self-stretch sm:self-auto text-xs font-medium">
           <button
             onClick={() => setActiveSubTab('geral')}
             className={`px-3 py-1.5 rounded-md transition cursor-pointer ${
@@ -297,11 +300,11 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
             }`}
           >
-            Visão Geral
+            Consolidado
           </button>
           <button
             onClick={() => setActiveSubTab('entradas')}
-            className={`px-3 py-1.5 rounded-md transition flex items-center space-x-1 cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md transition flex flex-wrap items-center gap-1 cursor-pointer ${
               activeSubTab === 'entradas' 
                 ? 'bg-white dark:bg-slate-700 text-blue-700 dark:text-blue-300 shadow-sm font-semibold' 
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -312,7 +315,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
           </button>
           <button
             onClick={() => setActiveSubTab('saidas')}
-            className={`px-3 py-1.5 rounded-md transition flex items-center space-x-1 cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md transition flex flex-wrap items-center gap-1 cursor-pointer ${
               activeSubTab === 'saidas' 
                 ? 'bg-white dark:bg-slate-700 text-emerald-700 dark:text-emerald-300 shadow-sm font-semibold' 
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
@@ -367,7 +370,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
                 onOpenPdfModal('cfop_consolidated', op);
               }}
               title="Gerar Relatório Consolidado em PDF (A4 Paisagem)"
-              className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white shadow-xs border border-transparent dark:border-slate-700 transition cursor-pointer"
+              className="inline-flex flex-wrap items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-semibold bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white shadow-xs border border-transparent dark:border-slate-700 transition cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5 text-emerald-400" />
               <span className="hidden md:inline">Relatório PDF</span>
@@ -376,74 +379,20 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
         </div>
       </div>
 
-      {/* Overview View (Geral) */}
-      {activeSubTab === 'geral' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* Entradas Card */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col transition-colors">
-            <div className="p-4 bg-blue-50/50 dark:bg-blue-950/40 border-b border-blue-100 dark:border-blue-900/40 flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <ArrowDownRight className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">Operações de Entrada (CFOPs 1.xxx, 2.xxx, 3.xxx)</h3>
-              </div>
-              <span className="font-mono font-bold text-sm text-blue-900 dark:text-blue-300 tabular-nums">
-                {formatCurrencyBRL(totals.totalEntradas)}
-              </span>
-            </div>
-            <div className="p-2 flex-1">
-              {renderCfopTable(filteredEntradas, true)}
-            </div>
-          </div>
-
-          {/* Saídas Card */}
-          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden flex flex-col transition-colors">
-            <div className="p-4 bg-emerald-50/50 dark:bg-emerald-950/40 border-b border-emerald-100 dark:border-emerald-900/40 flex items-center justify-between">
-              <div className="flex items-center space-x-2">
-                <ArrowUpRight className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-                <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">Operações de Saída (CFOPs 5.xxx, 6.xxx, 7.xxx)</h3>
-              </div>
-              <span className="font-mono font-bold text-sm text-emerald-900 dark:text-emerald-300 tabular-nums">
-                {formatCurrencyBRL(totals.totalSaidas)}
-              </span>
-            </div>
-            <div className="p-2 flex-1">
-              {renderCfopTable(filteredSaidas, false)}
-            </div>
-          </div>
+      <section className="fiscal-panel min-w-0 overflow-hidden" aria-label="Tabela de CFOP">
+        <div className="fiscal-row justify-between p-4 border-b border-(--line)">
+          <h2 className="font-semibold">
+            {activeSubTab === 'geral' ? 'CFOP consolidado' : activeSubTab === 'entradas' ? 'CFOP de entrada' : 'CFOP de saída'}
+          </h2>
+          <span className="tabular-nums">{formatCurrencyBRL(
+            activeSubTab === 'geral' ? totals.totalEntradas + totals.totalSaidas : activeSubTab === 'entradas' ? totals.totalEntradas : totals.totalSaidas
+          )}</span>
         </div>
-      )}
-
-      {/* Detailed Entradas View */}
-      {activeSubTab === 'entradas' && (
-        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-4 transition-colors">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800 mb-3">
-            <h3 className="font-bold text-base text-slate-900 dark:text-slate-100 flex items-center space-x-2">
-              <ArrowDownRight className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-              <span>Detalhamento Completo de Entradas</span>
-            </h3>
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              Total Entradas: <strong className="text-slate-800 dark:text-slate-200 font-semibold tabular-nums">{formatCurrencyBRL(totals.totalEntradas)}</strong>
-            </div>
-          </div>
-          {renderCfopTable(filteredEntradas, true)}
-        </div>
-      )}
-
-      {/* Detailed Saídas View */}
-      {activeSubTab === 'saidas' && (
-        <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-4 transition-colors">
-          <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800 mb-3">
-            <h3 className="font-bold text-base text-slate-900 dark:text-slate-100 flex items-center space-x-2">
-              <ArrowUpRight className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
-              <span>Detalhamento Completo de Saídas</span>
-            </h3>
-            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-              Total Saídas: <strong className="text-slate-800 dark:text-slate-200 font-semibold tabular-nums">{formatCurrencyBRL(totals.totalSaidas)}</strong>
-            </div>
-          </div>
-          {renderCfopTable(filteredSaidas, false)}
-        </div>
-      )}
+        {renderCfopTable(
+          activeSubTab === 'geral' ? [...filteredEntradas, ...filteredSaidas] : activeSubTab === 'entradas' ? filteredEntradas : filteredSaidas,
+          activeSubTab === 'geral' ? totals.totalEntradas + totals.totalSaidas : activeSubTab === 'entradas' ? totals.totalEntradas : totals.totalSaidas
+        )}
+      </section>
     </div>
   );
 };

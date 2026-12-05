@@ -1,7 +1,8 @@
-import React, { useState, useMemo } from 'react';
-import { X, Wand2, Calculator, Check, AlertCircle } from 'lucide-react';
-import { SpedLine } from '../types';
-import { parseFloatSped, formatFloatSped, formatCurrencyBRL } from '../lib/spedParser';
+import { useMemo, useState } from 'react';
+import { X } from 'lucide-react';
+import type { SpedLine } from '../types';
+import { parseFloatSped, formatFloatSped, formatCurrencyBRL, allocateSpedCents } from '../lib/spedParser';
+import { FiscalDialog } from './FiscalDialog';
 
 interface InventoryAdjustModalProps {
   isOpen: boolean;
@@ -10,171 +11,105 @@ interface InventoryAdjustModalProps {
   onApplyAdjustment: (newLines: SpedLine[], message: string) => void;
 }
 
-export const InventoryAdjustModal: React.FC<InventoryAdjustModalProps> = ({
-  isOpen,
-  onClose,
-  lines,
-  onApplyAdjustment,
-}) => {
-  const [targetValueInput, setTargetValueInput] = useState<string>('');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  // Compute current inventory values
-  const { currentTotal, h005Line, h010Lines } = useMemo(() => {
-    const h005 = lines.find(l => l.reg === 'H005');
-    const h010 = lines.filter(l => l.reg === 'H010');
-
-    let total = 0;
-    if (h005 && h005.fields[1]) {
-      total = parseFloatSped(h005.fields[1]); // VL_INV
-    } else {
-      total = h010.reduce((acc, l) => acc + parseFloatSped(l.fields[3]), 0); // VL_ITEM is index 3
+export function InventoryAdjustModal({ isOpen, onClose, lines, onApplyAdjustment }: InventoryAdjustModalProps) {
+  const [targetValueInput, setTargetValueInput] = useState('');
+  const inventories = useMemo(() => {
+    const inventories: Array<{ header: SpedLine; items: SpedLine[] }> = [];
+    let active: (typeof inventories)[number] | undefined;
+    for (const line of lines) {
+      if (line.reg === 'H005') {
+        active = { header: line, items: [] };
+        inventories.push(active);
+      } else if (line.reg === 'H010') {
+        active?.items.push(line);
+      } else if (!line.reg.startsWith('H') || line.reg === 'H990') {
+        active = undefined;
+      }
     }
-
-    return { currentTotal: total, h005Line: h005, h010Lines: h010 };
+    return inventories.filter(group => group.items.length);
   }, [lines]);
 
+  const items = useMemo(() => inventories.flatMap(group => group.items), [inventories]);
+  const declared = inventories.reduce((sum, group) => sum + parseFloatSped(group.header.fields[1]), 0);
+  const before = items.reduce((sum, item) => sum + parseFloatSped(item.fields[4]), 0);
+  const targetCents = Math.round(parseFloatSped(targetValueInput) * 100);
+  const after = targetCents / 100;
+  const hasTarget = before > 0 && Number.isSafeInteger(targetCents) && targetCents > 0;
+
+  const preview = useMemo(() => {
+    if (!isOpen || !hasTarget) return undefined;
+    const shares = allocateSpedCents(after, items.map(item => parseFloatSped(item.fields[4])));
+    if (!shares) return undefined;
+    const changes = new Map<number, string[]>();
+    let index = 0;
+    for (const { header, items } of inventories) {
+      let groupCents = 0;
+      for (const item of items) {
+        const fields = [...item.fields];
+        const quantity = parseFloatSped(fields[2]);
+        const cents = shares[index++];
+        if (!Number.isFinite(quantity) || quantity < 0 || (!quantity && cents > 0)) return undefined;
+        const unit = quantity ? (cents / 100) / quantity : 0;
+        fields[3] = formatFloatSped(unit, 6);
+        if (Math.round(parseFloatSped(fields[3]) * quantity * 100) !== cents) return undefined;
+        fields[4] = formatFloatSped(cents / 100);
+        changes.set(item.id, fields);
+        groupCents += cents;
+      }
+      const fields = [...header.fields];
+      fields[1] = formatFloatSped(groupCents / 100);
+      changes.set(header.id, fields);
+    }
+    return changes;
+  }, [isOpen, hasTarget, after, items, inventories]);
+
   if (!isOpen) return null;
-
-  const targetValue = parseFloatSped(targetValueInput);
-  const factor = currentTotal > 0 && targetValue > 0 ? targetValue / currentTotal : 0;
-
-  const handleApply = () => {
-    if (targetValue <= 0) {
-      setErrorMsg('Informe um valor final válido maior que zero.');
-      return;
-    }
-    if (h010Lines.length === 0) {
-      setErrorMsg('Nenhum registro H010 de inventário encontrado no arquivo.');
-      return;
-    }
-
+  const close = () => { setTargetValueInput(''); onClose(); };
+  const apply = () => {
+    if (!preview) return;
     const updatedLines = lines.map(line => {
-      if (line.reg === 'H005') {
-        const fields = [...line.fields];
-        fields[1] = formatFloatSped(targetValue); // VL_INV
-        return {
-          ...line,
-          fields,
-          raw: `|H005|${fields.join('|')}|`,
-        };
-      }
-      if (line.reg === 'H010') {
-        // Layout: ['COD_ITEM', 'UNID', 'QTD', 'VL_UNIT', 'VL_ITEM', 'IND_PROP', 'COD_PART', 'TXT_COMPL', 'COD_CTA', 'VL_ITEM_IR']
-        const fields = [...line.fields];
-        const oldVlUnit = parseFloatSped(fields[2]); // VL_UNIT is index 2 or 3
-        const oldVlItem = parseFloatSped(fields[3]); // VL_ITEM
-
-        const newVlItem = oldVlItem * factor;
-        const qtd = parseFloatSped(fields[1]);
-        const newVlUnit = qtd > 0 ? newVlItem / qtd : oldVlUnit * factor;
-
-        fields[2] = formatFloatSped(newVlUnit, 4); // VL_UNIT
-        fields[3] = formatFloatSped(newVlItem, 2); // VL_ITEM
-
-        return {
-          ...line,
-          fields,
-          raw: `|H010|${fields.join('|')}|`,
-        };
-      }
-      return line;
+      const fields = preview.get(line.id);
+      return fields ? { ...line, fields, raw: '|' + line.reg + '|' + fields.join('|') + '|' } : line;
     });
-
-    onApplyAdjustment(
-      updatedLines,
-      `Inventário ajustado com sucesso para ${formatCurrencyBRL(targetValue)} (${h010Lines.length} itens recalculados)`
-    );
-    onClose();
+    onApplyAdjustment(updatedLines, 'Inventário ajustado para ' + formatCurrencyBRL(after) + ' (' + items.length + ' itens).');
+    close();
   };
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden animate-in fade-in zoom-in-95 duration-150 transition-colors">
-        {/* Header */}
-        <div className="p-4 bg-slate-900 dark:bg-slate-950 text-white flex items-center justify-between border-b border-transparent dark:border-slate-800">
-          <div className="flex items-center space-x-2.5">
-            <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center">
-              <Calculator className="w-4 h-4 text-white" />
-            </div>
-            <div>
-              <h3 className="font-bold text-sm text-white">Ajuste de Inventário (Bloco H)</h3>
-              <p className="text-xs text-slate-400">Recálculo proporcional de itens do estoque (H005 e H010)</p>
-            </div>
-          </div>
-          <button onClick={onClose} className="text-slate-400 hover:text-white p-1 cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
+    <FiscalDialog label="Ajustar inventário" onClose={close}>
+      <div className="fiscal-dialog-panel dialog-body" style={{ width: 'min(35rem, calc(100vw - 1rem))' }}>
+        <div className="fiscal-dialog-header fiscal-row justify-between">
+          <div><h2 className="font-semibold">Ajustar inventário</h2><p className="text-xs">Bloco H · {inventories.length} inventários · {items.length} itens</p></div>
+          <button type="button" className="fiscal-icon-button" onClick={close} aria-label="Fechar"><X size={16} /></button>
         </div>
-
-        {/* Body */}
-        <div className="p-6 space-y-4 text-xs text-slate-700 dark:text-slate-300">
-          <div className="bg-slate-50 dark:bg-slate-800/80 p-4 rounded-xl border border-slate-200 dark:border-slate-700 flex items-center justify-between">
-            <div>
-              <span className="text-slate-400 dark:text-slate-400 block text-[11px]">Valor Atual do Estoque:</span>
-              <strong className="text-base text-slate-900 dark:text-slate-100 font-mono">{formatCurrencyBRL(currentTotal)}</strong>
-            </div>
-            <div className="text-right">
-              <span className="text-slate-400 dark:text-slate-400 block text-[11px]">Itens no H010:</span>
-              <strong className="text-base text-slate-900 dark:text-slate-100 font-mono">{h010Lines.length}</strong>
-            </div>
-          </div>
-
-          <div>
-            <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Novo Valor Total Desejado para o Estoque (R$):
+        <form onSubmit={event => { event.preventDefault(); apply(); }}>
+          <div className="p-4 space-y-3">
+            <label className="block text-sm">Novo total do estoque (R$)
+              <input className="fiscal-input w-full mt-1" inputMode="decimal" placeholder="Ex.: 70000,00" value={targetValueInput}
+                onChange={event => setTargetValueInput(event.target.value)} />
             </label>
-            <input
-              type="text"
-              value={targetValueInput}
-              onChange={e => setTargetValueInput(e.target.value)}
-              placeholder="Ex: 500000,00"
-              className="w-full px-3 py-2 text-sm font-mono bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
-            />
-            <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 block">
-              Cada item do registro H010 terá seu valor total e unitário recalculado proporcionalmente.
-            </span>
+            {before <= 0 ? <p className="fiscal-warning text-sm">Nenhum inventário com itens e total positivo para ajustar.</p> : <>
+              <div className="fiscal-scroll">
+                <table className="fiscal-table">
+                  <thead><tr><th scope="col">Total</th><th scope="col" className="text-right">Antes</th><th scope="col" className="text-right">Depois</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Itens H010</th><td className="text-right">{formatCurrencyBRL(before)}</td><td className="text-right">{preview ? formatCurrencyBRL(after) : '—'}</td></tr>
+                    <tr><th scope="row">Inventários H005</th><td className="text-right">{formatCurrencyBRL(declared)}</td><td className="text-right">{preview ? formatCurrencyBRL(after) : '—'}</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              {hasTarget && !preview && (
+                <p className="fiscal-warning text-sm" role="status">O total informado não fecha com as quantidades e o valor unitário de até seis casas decimais. Confira os itens H010 ou informe outro valor.</p>
+              )}
+              <p className="fiscal-muted text-xs">Os valores totais e unitários dos itens são recalculados proporcionalmente. As quantidades são preservadas.</p>
+            </>}
           </div>
-
-          {factor > 0 && (
-            <div className="p-3 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 rounded-lg border border-emerald-200 dark:border-emerald-800">
-              <div className="flex items-center justify-between font-mono">
-                <span>Fator de Ajuste:</span>
-                <strong className="text-emerald-900 dark:text-emerald-200">{factor.toFixed(6)}x</strong>
-              </div>
-              <div className="flex items-center justify-between font-mono mt-1">
-                <span>Variação:</span>
-                <strong className="text-emerald-950 dark:text-emerald-100">{((factor - 1) * 100).toFixed(2)}%</strong>
-              </div>
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="p-3 bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 rounded-lg border border-red-200 dark:border-red-800 flex items-center space-x-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-        </div>
-
-        {/* Footer */}
-        <div className="p-4 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end space-x-2">
-          <button
-            onClick={onClose}
-            className="px-4 py-2 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-700 transition cursor-pointer"
-          >
-            Cancelar
-          </button>
-          <button
-            onClick={handleApply}
-            disabled={factor <= 0}
-            className="inline-flex items-center space-x-1 px-4 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition disabled:opacity-50 cursor-pointer"
-          >
-            <Wand2 className="w-3.5 h-3.5" />
-            <span>Aplicar Novo Valor</span>
-          </button>
-        </div>
+          <div className="fiscal-dialog-footer fiscal-row justify-end">
+            <button type="button" className="fiscal-button" onClick={close}>Cancelar</button>
+            <button type="submit" className="fiscal-button fiscal-primary" disabled={!preview}>Aplicar novo valor</button>
+          </div>
+        </form>
       </div>
-    </div>
+    </FiscalDialog>
   );
-};
+}

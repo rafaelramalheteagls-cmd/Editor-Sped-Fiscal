@@ -231,12 +231,13 @@ export function encodeSpedToWindows1252(
   options?: { removeAccents?: boolean }
 ): Uint8Array {
   // Limpa mojibake antes da conversão
-  let cleanText = healMojibakeText(text);
+  const cleanText = healMojibakeText(text);
 
   if (options?.removeAccents) {
-    cleanText = cleanText
+    return new TextEncoder().encode(cleanText
       .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
+      .replace(/\p{M}/gu, '')
+      .replace(/[^\x00-\x7F]/gu, ' '));
   }
 
   const len = cleanText.length;

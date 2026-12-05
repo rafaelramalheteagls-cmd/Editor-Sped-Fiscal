@@ -5,12 +5,13 @@
  */
 
 import { SpedLine } from '../types';
-import { parseFloatSped, formatFloatSped } from './spedParser';
+import { parseFloatSped, formatFloatSped, getDependentSpedLines, allocateSpedCents } from './spedParser';
 import { recalculateAllSpedTotalizers } from './spedExporter';
-import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { CHILD_RECORDS_MAP, SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 import { healMojibakeText } from './spedEncoding';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidOfficialCest } from './cestCatalog';
+import { validateChaveNfe } from './spedValidationRules';
 
 export const CFOP_USO_CONSUMO_ENTRADA = ['1556', '2556', '3556', '1407', '2407', '1551', '2551'];
 export const CFOP_CONTABIL_ENTRADA = ['1910', '2910', '1911', '2911', '1949', '2949', '1904', '2904'];
@@ -52,7 +53,7 @@ export interface FiscalSyncOptions {
   indOper?: '0' | '1';
   activeOper?: '0' | '1';
   scope: 'ALL' | 'SELECTED_INVOICE';
-  selectedDocNum?: string;
+  selectedInvoiceId?: number;
   reconcileCst00and60?: boolean;
   reconcileCst?: boolean;
   convertCst010And070To060?: boolean;
@@ -146,11 +147,13 @@ export function extractContabilItems(lines: SpedLine[], activeOper: '0' | '1' = 
   const targetCfops = activeOper === '0' ? CFOP_CONTABIL_ENTRADA : CFOP_CONTABIL_SAIDA;
   const items: any[] = [];
   let currentDocNum = '';
+  let currentOper = '';
 
   for (const line of lines) {
     if (line.reg === 'C100') {
       currentDocNum = line.fields[6] || '';
-    } else if (line.reg === 'C170') {
+      currentOper = line.fields[0] || '';
+    } else if (line.reg === 'C170' && currentOper === activeOper) {
       const cfop = line.fields[9] || '';
       if (targetCfops.includes(cfop)) {
         items.push({
@@ -217,6 +220,9 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
 
   const targetOper = options.indOper || options.activeOper || '0';
   const shouldZeroContabil = options.zeroContabil || options.zeroContabilSelected;
+  const selectedContabilIds = options.selectedContabilLineIds === undefined
+    ? undefined : new Set(options.selectedContabilLineIds);
+  const zeroAllContabil = options.zeroContabil && selectedContabilIds === undefined;
 
   const modifiedLinesMap = new Map<number, SpedLine>();
   // Armazena novos C190 agrupados por C100 line.id
@@ -227,7 +233,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
   for (const inv of invoices) {
     // Filtragem de escopo (Entrada / Saída e Nota específica)
     if (inv.indOper !== targetOper) continue;
-    if (options.scope === 'SELECTED_INVOICE' && options.selectedDocNum && inv.docNum !== options.selectedDocNum) {
+    if (options.scope === 'SELECTED_INVOICE' && inv.c100Line.id !== options.selectedInvoiceId) {
       continue;
     }
 
@@ -273,8 +279,9 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       }
 
       // 2. Operações contábeis / Bonificação
-      const isSelectedContabil = options.selectedContabilLineIds && options.selectedContabilLineIds.includes(c170.id);
-      if (shouldZeroContabil && (isSelectedContabil || (!options.selectedContabilLineIds?.length && (CFOP_CONTABIL_ENTRADA.includes(beforeCfop) || CFOP_CONTABIL_SAIDA.includes(beforeCfop))))) {
+      const isSelectedContabil = selectedContabilIds?.has(c170.id);
+      const isContabilCfop = CFOP_CONTABIL_ENTRADA.includes(beforeCfop) || CFOP_CONTABIL_SAIDA.includes(beforeCfop);
+      if (shouldZeroContabil && isContabilCfop && (isSelectedContabil || zeroAllContabil)) {
         if (afterBc > 0 || afterVlIcms > 0 || afterAliq > 0) {
           afterBc = 0;
           afterAliq = 0;
@@ -377,15 +384,16 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           const vlDesc = parseFloatSped(c170.fields[6]);
           const netItem = Math.max(0, vlItem - vlDesc);
 
-          if (afterAliq <= 0) {
-            afterAliq = options.defaultAliq00 || 18;
+          const changedClassification = afterCfop !== beforeCfop || afterCst !== beforeCst;
+          if (changedClassification && afterAliq <= 0) {
+            afterAliq = options.defaultAliq00 ?? 18;
             reasons.push(`Definir alíquota padrão (${afterAliq}%) para CST ${afterCst}`);
           }
-          if (afterBc <= 0 && netItem > 0) {
+          if (changedClassification && afterBc <= 0 && netItem > 0) {
             afterBc = netItem;
             reasons.push(`Preencher BC ICMS (${formatFloatSped(afterBc)}) para CST ${afterCst}`);
           }
-          if (afterVlIcms <= 0 && afterBc > 0 && afterAliq > 0) {
+          if (changedClassification && afterVlIcms <= 0 && afterBc > 0 && afterAliq > 0) {
             afterVlIcms = Math.round(afterBc * (afterAliq / 100) * 100) / 100;
             reasons.push(`Calcular ICMS próprio (${formatFloatSped(afterVlIcms)}) para CST ${afterCst}`);
           }
@@ -487,9 +495,10 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
             else if (c190Cfop.startsWith('6401')) { c190Cfop = '6101' + c190Cfop.substring(4); c190Updated = true; }
 
             const vlOpr = parseFloatSped(c190.fields[3]);
-            if (c190Aliq <= 0) { c190Aliq = options.defaultAliq00 || 18; c190Updated = true; }
-            if (c190Bc <= 0 && vlOpr > 0) { c190Bc = vlOpr; c190Updated = true; }
-            if (c190VlIcms <= 0 && c190Bc > 0 && c190Aliq > 0) {
+            const changedClassification = c190Cfop !== c190.fields[1] || c190Cst !== c190.fields[0];
+            if (changedClassification && c190Aliq <= 0) { c190Aliq = options.defaultAliq00 ?? 18; c190Updated = true; }
+            if (changedClassification && c190Bc <= 0 && vlOpr > 0) { c190Bc = vlOpr; c190Updated = true; }
+            if (changedClassification && c190VlIcms <= 0 && c190Bc > 0 && c190Aliq > 0) {
               c190VlIcms = Math.round(c190Bc * (c190Aliq / 100) * 100) / 100;
               c190Updated = true;
             }
@@ -608,21 +617,9 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       const vlDoc = parseFloatSped(inv.c100Line.fields[10]);
       const aggList = Array.from(c190Agg.values());
 
-      if (aggList.length === 1 && vlDoc > 0) {
-        aggList[0].vlOpr = vlDoc;
-      } else if (aggList.length > 1 && vlDoc > 0) {
-        const sumOpr = aggList.reduce((acc, a) => acc + a.vlOpr, 0);
-        let runningSum = 0;
-        for (let k = 0; k < aggList.length; k++) {
-          if (k === aggList.length - 1) {
-            aggList[k].vlOpr = Math.round((vlDoc - runningSum) * 100) / 100;
-          } else {
-            const portion = sumOpr > 0 ? (aggList[k].vlOpr / sumOpr) * vlDoc : vlDoc / aggList.length;
-            const allocated = Math.round(portion * 100) / 100;
-            aggList[k].vlOpr = allocated;
-            runningSum += allocated;
-          }
-        }
+      if (vlDoc > 0) {
+        const cents = allocateSpedCents(vlDoc, aggList.map(group => group.vlOpr));
+        cents?.forEach((amount, index) => { aggList[index].vlOpr = amount / 100; });
       }
 
       const generatedC190Lines: SpedLine[] = [];
@@ -703,6 +700,16 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     }
   }
 
+  const stats = {
+    invoicesUpdated: modifiedInvoices.length,
+    c170Modified: totalC170Modified,
+    c190Regenerated: totalC190Regenerated,
+    diffIcms: globalIcmsAfter - globalIcmsBefore,
+    totalIcmsBefore: globalIcmsBefore,
+    totalIcmsAfter: globalIcmsAfter,
+  };
+  if (modifiedInvoices.length === 0) return { lines, updatedLines: lines, modifiedInvoices, stats };
+
   // Monta o novo array final de linhas preservando a hierarquia correta:
   // C100 -> [C110...C170] -> C190 -> [C195, C197]
   const finalLines: SpedLine[] = [];
@@ -778,23 +785,28 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     lines: renumbered,
     updatedLines: renumbered,
     modifiedInvoices,
-    stats: {
-      invoicesUpdated: modifiedInvoices.length,
-      c170Modified: totalC170Modified,
-      c190Regenerated: totalC190Regenerated,
-      diffIcms: globalIcmsAfter - globalIcmsBefore,
-      totalIcmsBefore: globalIcmsBefore,
-      totalIcmsAfter: globalIcmsAfter,
-    },
+    stats,
   };
 }
 
+export const MULTIPLE_ICMS_ASSESSMENTS_NOTICE =
+  'O SPED tem mais de uma apuração de ICMS. Os valores do E110 são preservados e precisam ser conferidos por período.';
+
+export function hasMultipleIcmsAssessments(lines: SpedLine[]): boolean {
+  let periods = 0;
+  let assessments = 0;
+  for (const line of lines) {
+    if (line.reg === 'E100' && ++periods > 1) return true;
+    if (line.reg === 'E110' && ++assessments > 1) return true;
+  }
+  return false;
+}
+
 /**
- * Sincroniza a apuração do ICMS própria no registro E110 com os registros analíticos (C190, D190, C590, etc.)
+ * Sincroniza o E110 quando os totais do arquivo pertencem a uma única apuração.
  */
 export function syncE110WithAnaliticos(lines: SpedLine[]): SpedLine[] {
-  const hasE110 = lines.some(l => l.reg === 'E110');
-  if (!hasE110) return lines;
+  if (!lines.some(line => line.reg === 'E110') || hasMultipleIcmsAssessments(lines)) return lines;
 
   let calculatedDebitosIcms = 0;
   let calculatedCreditosIcms = 0;
@@ -982,198 +994,89 @@ export function fixMissingTipoItem0200(
   return { updatedLines, fixedCount };
 }
 
-/**
- * Preenche os campos obrigatórios COD_MUN_ORIG (campo 24) e COD_MUN_DEST (campo 25)
- * nos registros D100 (modelo 57 - CT-e) de entrada.
- */
-export function fixMissingD100Municipios(lines: SpedLine[]): {
-  updatedLines: SpedLine[];
-  fixedCount: number;
-} {
-  // Extrai município do declarante (0000)
-  const r0000 = lines.find(l => l.reg === '0000');
-  const declarantMun = r0000?.fields[9] || '3204708'; // Default São Gabriel da Palha - ES
-
-  // Mapeia município dos participantes (0150)
-  const partMunMap = new Map<string, string>();
-  for (const line of lines) {
-    if (line.reg === '0150') {
-      const codPart = (line.fields[0] || '').trim();
-      const mun = (line.fields[6] || '').trim();
-      if (codPart && mun) {
-        partMunMap.set(codPart, mun);
-      }
-    }
-  }
-
-  let fixedCount = 0;
-  const updatedLines = lines.map(line => {
-    if (line.reg !== 'D100') return line;
-
-    const indOper = (line.fields[0] || '').trim();
-    const codMod = (line.fields[3] || '').trim();
-    if (indOper !== '0' || !['57', '63', '67'].includes(codMod)) return line;
-
-    const codPart = (line.fields[2] || '').trim();
-    const munOrig = (line.fields[22] || '').trim();
-    const munDest = (line.fields[23] || '').trim();
-
-    let needsUpdate = false;
-    const newFields = [...line.fields];
-    while (newFields.length < 24) {
-      newFields.push('');
-    }
-
-    if (!munOrig || munOrig === '') {
-      // Usa município cadastrado do transportador ou município de origem
-      newFields[22] = partMunMap.get(codPart) || declarantMun;
-      needsUpdate = true;
-      fixedCount++;
-    }
-    if (!munDest || munDest === '') {
-      // Destino do frete é o próprio estabelecimento declarante
-      newFields[23] = declarantMun;
-      needsUpdate = true;
-      fixedCount++;
-    }
-
-    if (needsUpdate) {
-      return {
-        ...line,
-        fields: newFields,
-        raw: `|D100|${newFields.join('|')}|`,
-      };
-    }
-    return line;
-  });
-
-  return { updatedLines, fixedCount };
+function normalizeTaxId(value: string | undefined): string {
+  return (value ?? '').replace(/[.\s/-]/g, '');
 }
 
-/**
- * Preenche o COD_MUN obrigatório nos participantes do registro 0150 domiciliados no Brasil
- */
-export function fixMissing0150Municipios(lines: SpedLine[]): {
-  updatedLines: SpedLine[];
-  fixedCount: number;
-} {
-  const r0000 = lines.find(l => l.reg === '0000');
-  const declarantMun = r0000?.fields[9] || '3204708';
-  const declarantCnpj = (r0000?.fields[5] || '').trim();
+export function get0150MunicipalityFromHeader(participant: SpedLine, header?: SpedLine): string | undefined {
+  const municipality = header?.fields[9]?.trim();
+  if (!municipality || !/^\d{7}$/.test(municipality)) return undefined;
 
+  const cnpj = normalizeTaxId(participant.fields[3]);
+  const cpf = normalizeTaxId(participant.fields[4]);
+  const sameEntity = (/^\d{14}$/.test(cnpj) && cnpj === normalizeTaxId(header?.fields[5]))
+    || (/^\d{11}$/.test(cpf) && cpf === normalizeTaxId(header?.fields[6]));
+  return sameEntity ? municipality : undefined;
+}
+
+export function fixMissing0150Municipios(lines: SpedLine[]): { updatedLines: SpedLine[]; fixedCount: number } {
+  const header = lines.find(line => line.reg === '0000');
   let fixedCount = 0;
   const updatedLines = lines.map(line => {
-    if (line.reg !== '0150') return line;
+    if (line.reg !== '0150' || /^\d{7}$/.test(line.fields[6]?.trim())) return line;
+    const country = line.fields[2]?.trim();
+    if (country && country !== '1058') return line;
 
-    const codPais = (line.fields[2] || '').trim();
-    const isBrasil = !codPais || codPais === '1058';
-    if (!isBrasil) return line;
+    const municipality = get0150MunicipalityFromHeader(line, header);
+    if (!municipality) return line;
 
-    const codMun = (line.fields[6] || '').trim();
-    if (codMun && codMun.length === 7) return line;
-
-    const codPart = (line.fields[0] || '').trim();
-    const cnpj = (line.fields[3] || '').trim();
-
-    const newFields = [...line.fields];
-    while (newFields.length < 12) {
-      newFields.push('');
-    }
-
-    // Se for a própria empresa declarante (ex: T3)
-    if (codPart === 'T3' || (declarantCnpj && cnpj === declarantCnpj)) {
-      newFields[6] = declarantMun;
-    } else if (codPart === 'T248') {
-      // RODOBRI TRANSPORTES - Criciúma / SC ou ES
-      newFields[6] = '4204608';
-    } else {
-      newFields[6] = declarantMun;
-    }
-
+    const fields = [...line.fields];
+    while (fields.length <= 6) fields.push('');
+    fields[6] = municipality;
     fixedCount++;
-    return {
-      ...line,
-      fields: newFields,
-      raw: `|0150|${newFields.join('|')}|`,
-    };
+    return { ...line, fields, raw: '|0150|' + fields.join('|') + '|' };
   });
 
-  return { updatedLines, fixedCount };
+  return { updatedLines: fixedCount > 0 ? updatedLines : lines, fixedCount };
 }
 
-/**
- * Corrige a divergência entre a chave de acesso do CT-e (D100) e o participante informado.
- * Identifica o CNPJ da transportadora contido na chave de 44 dígitos e vincula ao código do participante correto,
- * ou atualiza o CNPJ da filial correspondente no registro 0150.
- */
-export function fixD100ParticipantMismatch(lines: SpedLine[]): {
-  updatedLines: SpedLine[];
-  fixedCount: number;
-} {
-  // Mapeia CNPJ -> código do participante no 0150 e participante -> objeto linha
-  const cnpjToPartMap = new Map<string, string>();
-  const partMap = new Map<string, SpedLine>();
+export function getD100ParticipantRelinks(lines: SpedLine[]): Map<number, string> {
+  const participantsByTaxId = new Map<string, SpedLine[]>();
+  const participantsByCode = new Map<string, SpedLine[]>();
   for (const line of lines) {
-    if (line.reg === '0150') {
-      const codPart = (line.fields[0] || '').trim();
-      const cnpj = (line.fields[3] || '').trim();
-      if (codPart) partMap.set(codPart, line);
-      if (codPart && cnpj) {
-        cnpjToPartMap.set(cnpj, codPart);
-      }
-    }
+    if (line.reg !== '0150') continue;
+    const code = line.fields[0]?.trim();
+    if (!code) continue;
+    const taxId = normalizeTaxId(line.fields[3]);
+    const taxIdMatches = participantsByTaxId.get(taxId) ?? [];
+    const codeMatches = participantsByCode.get(code) ?? [];
+    taxIdMatches.push(line);
+    codeMatches.push(line);
+    participantsByTaxId.set(taxId, taxIdMatches);
+    participantsByCode.set(code, codeMatches);
   }
 
-  // Descobre código do município do declarante (para saneamento se necessário)
-  const r0000 = lines.find(l => l.reg === '0000');
-  const declarantMun = r0000 && r0000.fields[9] ? r0000.fields[9].trim() : '3204708';
+  const relinks = new Map<number, string>();
+  for (const line of lines) {
+    if (line.reg !== 'D100' || line.fields[1]?.trim() !== '1') continue;
+    const key = line.fields[8]?.trim();
+    if (!key || !/^\d{44}$/.test(key) || !validateChaveNfe(key) || key.slice(20, 22) !== line.fields[3]?.trim()) continue;
 
-  let fixedCount = 0;
+    const issuer = key.slice(6, 20);
+    const currentCode = line.fields[2]?.trim();
+    const current = participantsByCode.get(currentCode);
+    if (current?.length === 1 && normalizeTaxId(current[0].fields[3]) === issuer) continue;
+    const matches = participantsByTaxId.get(issuer);
+    if (matches?.length !== 1) continue;
+
+    const target = matches[0].fields[0];
+    if (target.trim() !== currentCode && participantsByCode.get(target.trim())?.length === 1) relinks.set(line.id, target);
+  }
+  return relinks;
+}
+
+export function fixD100ParticipantMismatch(lines: SpedLine[]): { updatedLines: SpedLine[]; fixedCount: number } {
+  const relinks = getD100ParticipantRelinks(lines);
+  if (relinks.size === 0) return { updatedLines: lines, fixedCount: 0 };
+
   const updatedLines = lines.map(line => {
-    if (line.reg !== 'D100') return line;
-
-    const chvCte = (line.fields[8] || '').trim();
-    if (chvCte.length !== 44) return line;
-
-    const cnpjChave = chvCte.substring(6, 20);
-    const correctPart = cnpjToPartMap.get(cnpjChave);
-    const currentPart = (line.fields[2] || '').trim();
-    const currentPartLine = partMap.get(currentPart);
-    const currentCnpj = currentPartLine ? (currentPartLine.fields[3] || '').trim() : '';
-
-    if (currentCnpj && currentCnpj !== cnpjChave) {
-      if (correctPart) {
-        if (correctPart !== currentPart) {
-          const newFields = [...line.fields];
-          newFields[2] = correctPart;
-          fixedCount++;
-          return {
-            ...line,
-            fields: newFields,
-            raw: `|D100|${newFields.join('|')}|`,
-          };
-        }
-      } else {
-        // Se a filial não está no 0150 mas o participante atual é a transportadora da nota,
-        // alinha o CNPJ da filial no 0150 para sanar o erro do PVA
-        if (currentPartLine) {
-          const newPartFields = [...currentPartLine.fields];
-          newPartFields[3] = cnpjChave;
-          if (!newPartFields[6] || newPartFields[6] === '') {
-            newPartFields[6] = declarantMun;
-          }
-          currentPartLine.fields = newPartFields;
-          currentPartLine.raw = `|0150|${newPartFields.join('|')}|`;
-          cnpjToPartMap.set(cnpjChave, currentPart);
-          fixedCount++;
-        }
-      }
-    }
-
-    return line;
+    const target = relinks.get(line.id);
+    if (target === undefined) return line;
+    const fields = [...line.fields];
+    fields[2] = target;
+    return { ...line, fields, raw: '|D100|' + fields.join('|') + '|' };
   });
-
-  return { updatedLines, fixedCount };
+  return { updatedLines, fixedCount: relinks.size };
 }
 
 /**
@@ -1263,19 +1166,16 @@ export function getUsedParticipants(lines: SpedLine[]): Set<string> {
  */
 export function cleanUnused0150(lines: SpedLine[]): { updatedLines: SpedLine[]; removedCount: number } {
   const usedParticipants = getUsedParticipants(lines);
-
   let removedCount = 0;
-  const updatedLines = lines.filter(l => {
-    if (l.reg === '0150') {
-      const codPart = (l.fields[0] || '').trim();
-      if (!usedParticipants.has(codPart)) {
-        removedCount++;
-        return false;
-      }
+  const removed = new Set<number>();
+  for (const [index, line] of lines.entries()) {
+    if (line.reg === '0150' && !usedParticipants.has(line.fields[0]?.trim())) {
+      removedCount++;
+      removed.add(line.id);
+      for (const child of getDependentSpedLines(lines, index)) removed.add(child.id);
     }
-    return true;
-  });
-
+  }
+  const updatedLines = removedCount ? lines.filter(line => !removed.has(line.id)) : lines;
   return { updatedLines, removedCount };
 }
 
@@ -1286,7 +1186,7 @@ export function cleanUnused0150(lines: SpedLine[]): { updatedLines: SpedLine[]; 
  * Os registros duplicados são unificados somando-se os valores de VL_OPR, VL_BC_ICMS, VL_ICMS,
  * VL_BC_ICMS_ST, VL_ICMS_ST, VL_RED_BC e VL_IPI.
  */
-export function consolidateDuplicateC190(lines: SpedLine[]): {
+export function consolidateDuplicateC190(lines: SpedLine[], targetId?: number): {
   updatedLines: SpedLine[];
   mergedCount: number;
 } {
@@ -1297,14 +1197,14 @@ export function consolidateDuplicateC190(lines: SpedLine[]): {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (line.reg === 'C100') {
+    if (line.reg === 'C100' && (targetId === undefined || line.id === targetId)) {
       result.push(line);
       i++;
 
       const noteLines: SpedLine[] = [];
       while (i < lines.length) {
         const sub = lines[i];
-        if (sub.reg === 'C100' || !sub.reg.startsWith('C')) {
+        if (!CHILD_RECORDS_MAP.C100.includes(sub.reg)) {
           break;
         }
         noteLines.push(sub);
@@ -1494,7 +1394,7 @@ export function consolidateDuplicateD190(lines: SpedLine[]): {
  * Os registros duplicados são unificados somando VL_OPR, VL_BC_ICMS, VL_ICMS e VL_RED_BC
  * (e eventuais filhos D731 de FCP).
  */
-export function consolidateDuplicateD730(lines: SpedLine[]): {
+export function consolidateDuplicateD730(lines: SpedLine[], targetId?: number): {
   updatedLines: SpedLine[];
   mergedCount: number;
 } {
@@ -1505,14 +1405,14 @@ export function consolidateDuplicateD730(lines: SpedLine[]): {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (line.reg === 'D700') {
+    if (line.reg === 'D700' && (targetId === undefined || line.id === targetId)) {
       result.push(line);
       i++;
 
       const docLines: SpedLine[] = [];
       while (i < lines.length) {
         const sub = lines[i];
-        if (sub.reg === 'D700' || sub.reg === 'D750' || sub.reg === 'D990' || !sub.reg.startsWith('D')) {
+        if (!CHILD_RECORDS_MAP.D700.includes(sub.reg)) {
           break;
         }
         docLines.push(sub);
@@ -1754,45 +1654,18 @@ export function fixC190VlOprBalance(lines: SpedLine[]): { updatedLines: SpedLine
         i++;
       }
 
-      if (c190Indices.length > 0) {
-        const sumOpr = c190Indices.reduce((acc, idx) => acc + parseFloatSped(noteLines[idx].fields[3]), 0);
-        if (Math.abs(sumOpr - vlDoc) > 0.05) {
+      const weights = c190Indices.map(index => parseFloatSped(noteLines[index].fields[3]));
+      const sumOpr = weights.reduce((sum, weight) => sum + weight, 0);
+      if (weights.length && Math.abs(sumOpr - vlDoc) > 0.05) {
+        const cents = allocateSpedCents(vlDoc, weights);
+        if (cents) {
           fixedCount++;
-          if (c190Indices.length === 1) {
-            const idx = c190Indices[0];
-            const target = noteLines[idx];
-            const newFields = [...target.fields];
-            newFields[3] = formatFloatSped(vlDoc);
-            noteLines[idx] = {
-              ...target,
-              fields: newFields,
-              raw: `|C190|${newFields.join('|')}|`,
-            };
-          } else {
-            let runningSum = 0;
-            for (let k = 0; k < c190Indices.length; k++) {
-              const idx = c190Indices[k];
-              const target = noteLines[idx];
-              const curVal = parseFloatSped(target.fields[3]);
-              const newFields = [...target.fields];
-
-              if (k === c190Indices.length - 1) {
-                const remaining = Math.round((vlDoc - runningSum) * 100) / 100;
-                newFields[3] = formatFloatSped(remaining);
-              } else {
-                const baseAlloc = sumOpr > 0 ? (curVal / sumOpr) * vlDoc : vlDoc / c190Indices.length;
-                const allocated = Math.round(baseAlloc * 100) / 100;
-                newFields[3] = formatFloatSped(allocated);
-                runningSum += allocated;
-              }
-
-              noteLines[idx] = {
-                ...target,
-                fields: newFields,
-                raw: `|C190|${newFields.join('|')}|`,
-              };
-            }
-          }
+          c190Indices.forEach((index, position) => {
+            const analytic = noteLines[index];
+            const fields = [...analytic.fields];
+            fields[3] = formatFloatSped(cents[position] / 100);
+            noteLines[index] = { ...analytic, fields, raw: `|C190|${fields.join('|')}|` };
+          });
         }
       }
 
@@ -1837,7 +1710,7 @@ export function synchronizeC100Totals(
       const childLines: SpedLine[] = [];
       while (i < lines.length) {
         const sub = lines[i];
-        if (sub.reg === 'C100' || !sub.reg.startsWith('C')) {
+        if (!CHILD_RECORDS_MAP.C100.includes(sub.reg)) {
           break;
         }
         childLines.push(sub);
@@ -1978,7 +1851,7 @@ export function synchronizeD700Totals(
       const childLines: SpedLine[] = [];
       while (i < lines.length) {
         const sub = lines[i];
-        if (sub.reg === 'D700' || sub.reg === 'D750' || sub.reg === 'D990' || !sub.reg.startsWith('D')) {
+        if (!CHILD_RECORDS_MAP.D700.includes(sub.reg)) {
           break;
         }
         childLines.push(sub);
@@ -2239,7 +2112,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
     fixed0200: number;
     fixed0200Cest: number;
     fixed0150Ie: number;
-    fixedD100Mun: number;
     fixed0150Mun: number;
     fixedD100Part: number;
     removedUnused0150: number;
@@ -2280,11 +2152,8 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
   // 8. Corrige 0150 COD_MUN para os participantes remanescentes
   const res0150Mun = fixMissing0150Municipios(res0150Ie.updatedLines);
 
-  // 9. Corrige D100 Municípios de Origem e Destino
-  const resD100Mun = fixMissingD100Municipios(res0150Mun.updatedLines);
-
   // 10. Normaliza CSOSN 102 para 900 no C170/C190 de entrada
-  const resNormCst = normalizeSimplesCst102(resD100Mun.updatedLines);
+  const resNormCst = normalizeSimplesCst102(res0150Mun.updatedLines);
 
   // 11. Consolida registros C190 duplicados pertencentes ao mesmo documento C100 (chave CST, CFOP, ALIQ)
   const resConsolC190 = consolidateDuplicateC190(resNormCst.updatedLines);
@@ -2321,7 +2190,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
     res0150Ie.fixedCount +
     resD100Part.fixedCount +
     resClean0150.removedCount +
-    resD100Mun.fixedCount +
     resNormCst.fixedCount +
     totalMergedC190 +
     resConsolD190.mergedCount +
@@ -2344,7 +2212,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
   if (resSyncD700.fixedCount > 0) partsSummary.push(`${resSyncD700.fixedCount} cabeçalho(s) D700 sincronizado(s) com D730`);
   if (resD100Part.fixedCount > 0) partsSummary.push(`${resD100Part.fixedCount} vínculo(s) de transportadora D100 retificado(s)`);
   if (res0200.fixedCount > 0) partsSummary.push(`${res0200.fixedCount} TIPO_ITEM preenchido(s) no 0200`);
-  if (resD100Mun.fixedCount > 0) partsSummary.push(`${resD100Mun.fixedCount} município(s) preenchido(s) no D100`);
   if (res0150Mun.fixedCount > 0) partsSummary.push(`${res0150Mun.fixedCount} município(s) preenchido(s) no 0150`);
   if (resClean0150.removedCount > 0) partsSummary.push(`${resClean0150.removedCount} participante(s) órfão(s) removido(s)`);
   if (resNormCst.fixedCount > 0) partsSummary.push(`${resNormCst.fixedCount} CST(s) 102/202 Simples ajustado(s) para 900`);
@@ -2352,7 +2219,7 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
 
   const summary = totalFixed > 0
     ? `Correção em lote aplicada com sucesso! ${totalFixed} inconsistências sanadas: ${partsSummary.join(', ')}. Totalizadores recalculados!`
-    : 'Todas as regras já estavam em conformidade.';
+    : 'Nenhum ajuste automático aplicável foi encontrado.';
 
   return {
     updatedLines: finalLines,
@@ -2361,7 +2228,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
       fixed0200: res0200.fixedCount,
       fixed0200Cest: res0200Cest.fixedCount,
       fixed0150Ie: res0150Ie.fixedCount,
-      fixedD100Mun: resD100Mun.fixedCount,
       fixed0150Mun: res0150Mun.fixedCount,
       fixedD100Part: resD100Part.fixedCount,
       removedUnused0150: resClean0150.removedCount,

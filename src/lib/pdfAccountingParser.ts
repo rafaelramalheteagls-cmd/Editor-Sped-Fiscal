@@ -11,7 +11,7 @@ if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
 }
 
 export type AccountingPdfModelType = 'P1A_ENTRADAS' | 'P2A_SAIDAS';
-export type AccountingPdfLayoutVariant = 'LANDSCAPE_P1A' | 'PORTRAIT_P1_P2';
+export type AccountingPdfLayoutVariant = 'LANDSCAPE_P1A' | 'LANDSCAPE_SEPARATE_TAX_COLUMNS' | 'PORTRAIT_P1_P2';
 
 export interface AccountingPdfHeader {
   modelType: AccountingPdfModelType;
@@ -93,6 +93,7 @@ export interface AccountingPdfReport {
     isentas: number;
     outras: number;
   };
+  detailTotalsCheck?: 'MATCH' | 'DIFFERENT' | 'DERIVED';
   ufSummary: AccountingPdfUfRow[];
   ufTotals: {
     valorContabil: number;
@@ -158,6 +159,11 @@ export function parsePtBrNumber(val: string): number {
   return isNaN(num) ? 0 : Math.round(num * 10000) / 10000;
 }
 
+export function getAccountingDateRange(text: string): [string, string] | undefined {
+  const match = text.match(/(\d{2}\/\d{2}\/\d{4})\s*(?:A|AT[EÉ]|-)\s*(\d{2}\/\d{2}\/\d{4})/i);
+  return match ? [match[1], match[2]] : undefined;
+}
+
 function parsePeriodoToMesAno(periodoTexto: string): string {
   if (!periodoTexto) return '';
   const clean = periodoTexto.trim().toUpperCase();
@@ -173,10 +179,8 @@ function parsePeriodoToMesAno(periodoTexto: string): string {
     return `${matchMesNum[1]}/${matchMesNum[2]}`;
   }
   // Ex: 01/10/2026 A 31/10/2026 ou 01/10/2026 - 31/10/2026
-  const matchRange = clean.match(/(\d{2})\/(\d{2})\/(\d{4})\s*(?:A|AT[EÉ]|-)\s*(\d{2})\/(\d{2})\/(\d{4})/);
-  if (matchRange) {
-    return `${matchRange[2]}/${matchRange[3]}`;
-  }
+  const range = getAccountingDateRange(clean);
+  if (range) return range[0].slice(3);
   return '';
 }
 
@@ -215,6 +219,10 @@ function detectLayoutVariant(
   const joined = items.map(i => i.str).join(' ').replace(/\s+/g, ' ').toUpperCase();
   const compact = joined.replace(/\s+/g, '');
 
+  if (pageWidth > pageHeight && compact.includes('ICMSVALORESFISCAIS') && compact.includes('IPIVALORESFISCAIS')) {
+    return 'LANDSCAPE_SEPARATE_TAX_COLUMNS';
+  }
+
   if (
     compact.includes('LIVROREGISTRODEENTRADAS-RE-MODELOP1') ||
     compact.includes('LIVROREGISTRODESAIDAS-RS-MODELOP2') ||
@@ -250,13 +258,20 @@ function detectModelFromFirstPage(items: PositionedTextItem[]): AccountingPdfMod
   return 'P1A_ENTRADAS';
 }
 
-function extractHeaderFromPage(items: PositionedTextItem[], modelType: AccountingPdfModelType): Partial<AccountingPdfHeader> & { folha?: string } {
+function extractHeaderFromPage(
+  items: PositionedTextItem[],
+  modelType: AccountingPdfModelType,
+  separateTaxColumns = false,
+): Partial<AccountingPdfHeader> & { folha?: string } {
   const headerItems = items.filter(it => it.y >= 490);
   let razaoSocial = '';
   let cnpj = '';
   let ie = '';
   let periodoTexto = '';
   let folha = '';
+  const taxpayerMinY = separateTaxColumns ? 512 : 515;
+  const periodItems = headerItems.filter(item => item.y <= 510 && item.x >= 490);
+  const explicitRange = getAccountingDateRange(joinRowText(periodItems));
 
   for (const it of headerItems) {
     const s = it.str.trim();
@@ -267,11 +282,11 @@ function extractHeaderFromPage(items: PositionedTextItem[], modelType: Accountin
       folha = s;
     }
     // Contribuinte (Razão Social)
-    if (it.y >= 515 && it.y <= 526 && it.x >= 90 && it.x <= 470 && !s.toLowerCase().includes('contribuinte')) {
+    if (it.y >= taxpayerMinY && it.y <= 526 && it.x >= 90 && it.x <= 470 && !s.toLowerCase().includes('contribuinte')) {
       razaoSocial = razaoSocial ? `${razaoSocial} ${s}` : s;
     }
     // CNPJ do contribuinte
-    if (it.y >= 515 && it.y <= 526 && it.x >= 500 && it.x <= 660 && /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(s)) {
+    if (it.y >= taxpayerMinY && it.y <= 526 && it.x >= 500 && it.x <= 660 && /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(s)) {
       cnpj = s;
     }
     // Inscrição Estadual
@@ -288,15 +303,17 @@ function extractHeaderFromPage(items: PositionedTextItem[], modelType: Accountin
 
   return {
     modelType,
-    layoutVariant: 'LANDSCAPE_P1A',
+    layoutVariant: separateTaxColumns ? 'LANDSCAPE_SEPARATE_TAX_COLUMNS' : 'LANDSCAPE_P1A',
     ufSummaryScope: 'INTERSTATE_ONLY',
-    modelLabel: modelType === 'P2A_SAIDAS' ? 'Registro de Saídas (Modelo P2/A)' : 'Registro de Entradas (Modelo P1/A)',
+    modelLabel: separateTaxColumns
+      ? (modelType === 'P2A_SAIDAS' ? 'Registro de Saídas' : 'Registro de Entradas')
+      : (modelType === 'P2A_SAIDAS' ? 'Registro de Saídas (Modelo P2/A)' : 'Registro de Entradas (Modelo P1/A)'),
     razaoSocial: razaoSocial.trim(),
     cnpj: cnpj.trim(),
     cnpjNormalizado: normalizeDigits(cnpj),
     ie: ie.trim(),
-    periodoTexto: periodoTexto.trim(),
-    mesAno: parsePeriodoToMesAno(periodoTexto),
+    periodoTexto: explicitRange?.join(' a ') ?? periodoTexto.trim(),
+    mesAno: parsePeriodoToMesAno(explicitRange?.join(' a ') ?? periodoTexto),
     folha,
   };
 }
@@ -464,14 +481,30 @@ function parseObservacoesMetadata(obsText: string): {
   return { ipiNaoCreditado, baseSt, icmsRetido };
 }
 
-/**
- * Faz o parse de uma página de lançamentos detalhados do Modelo P1/A
- */
+const LANDSCAPE_DETAIL_COLUMNS = {
+  sharedTaxColumns: {
+    received: [20, 62], type: [62, 87], series: [87, 106], number: [106, 143], issued: [143, 175],
+    issuer: [175, 227], uf: [227, 239], ie: [239, 325], amount: [325, 376], accountingCode: [376, 408],
+    cfop: [408, 440], issuerName: [175, 325], taxCode: [460, 473], taxBase: [473, 522],
+    taxRate: [522, 552], taxValue: [552, 586], observations: [586, 1000],
+  },
+  separateTaxColumns: {
+    received: [45, 95], type: [95, 117], series: [117, 145], number: [145, 176], issued: [176, 209],
+    issuer: [209, 258], uf: [258, 269], ie: [269, 355], amount: [355, 401], accountingCode: [401, 425],
+    cfop: [425, 449], issuerName: [209, 355], taxCode: [449, 459], taxBase: [459, 499],
+    taxRate: [499, 520], taxValue: [520, 562], observations: [665, 1000],
+  },
+} as const;
+
+/** Lê os lançamentos dos dois formatos com tabela em paisagem. */
 function parseP1ADetailPage(
   items: PositionedTextItem[],
   pageNum: number,
-  folha: string
+  folha: string,
+  separateTaxColumns = false,
 ): AccountingPdfEntry[] {
+  const columns: Record<keyof typeof LANDSCAPE_DETAIL_COLUMNS.sharedTaxColumns, readonly [number, number]> =
+    separateTaxColumns ? LANDSCAPE_DETAIL_COLUMNS.separateTaxColumns : LANDSCAPE_DETAIL_COLUMNS.sharedTaxColumns;
   // Identifica linha de rodapé ("A Transportar" / "TOTAL GERAL") para cortar antes das sub-linhas de totais (Cód 1/2/3)
   let footerY: number | null = null;
   for (const it of items) {
@@ -487,7 +520,8 @@ function parseP1ADetailPage(
   // Identifica linhas âncora onde inicia cada lançamento (Data de Entrada DD/MM/YYYY em x < 62)
   const anchorIndices: number[] = [];
   for (let i = 0; i < rows.length; i++) {
-    const firstDate = rows[i].items.find(it => it.x >= 20 && it.x <= 62 && /^\d{2}\/\d{2}\/\d{4}$/.test(it.str));
+    const [startX, endX] = columns.received;
+    const firstDate = rows[i].items.find(it => it.x >= startX && it.x <= endX && /^\d{2}\/\d{2}\/\d{4}$/.test(it.str));
     if (firstDate) {
       anchorIndices.push(i);
     }
@@ -509,22 +543,22 @@ function parseP1ADetailPage(
         .replace(/\s+/g, ' ')
         .trim();
 
-    const dataEntrada = findInRange(anchorRow.items, 20, 62);
-    const especie = findInRange(anchorRow.items, 62, 87);
-    const serie = findInRange(anchorRow.items, 87, 106);
-    const numero = findInRange(anchorRow.items, 106, 143);
-    const dataDocto = findInRange(anchorRow.items, 143, 175);
-    const cnpjEmitente = findInRange(anchorRow.items, 175, 227);
-    const uf = findInRange(anchorRow.items, 227, 239);
-    const ieEmitente = findInRange(anchorRow.items, 239, 325);
-    const valorContabilStr = findInRange(anchorRow.items, 325, 376);
-    const codContabil = findInRange(anchorRow.items, 376, 408);
-    const cfop = findInRange(anchorRow.items, 408, 440);
+    const dataEntrada = findInRange(anchorRow.items, ...columns.received);
+    const especie = findInRange(anchorRow.items, ...columns.type);
+    const serie = findInRange(anchorRow.items, ...columns.series);
+    const numero = findInRange(anchorRow.items, ...columns.number);
+    const dataDocto = findInRange(anchorRow.items, ...columns.issued);
+    const cnpjEmitente = findInRange(anchorRow.items, ...columns.issuer);
+    const uf = findInRange(anchorRow.items, ...columns.uf);
+    const ieEmitente = findInRange(anchorRow.items, ...columns.ie);
+    const valorContabilStr = findInRange(anchorRow.items, ...columns.amount);
+    const codContabil = findInRange(anchorRow.items, ...columns.accountingCode);
+    const cfop = findInRange(anchorRow.items, ...columns.cfop);
 
     // Nome do emitente normalmente aparece na segunda linha (logo abaixo do CNPJ) em x ∈ [175, 325]
     let nomeEmitente = '';
     for (let r = 1; r < blockRows.length && r <= 3; r++) {
-      const candidate = findInRange(blockRows[r].items, 175, 325);
+      const candidate = findInRange(blockRows[r].items, ...columns.issuerName);
       if (candidate && !/^A\s*Transportar$/i.test(candidate) && !/^TOTAL\s*GERAL$/i.test(candidate) && !/^De\s*Transporte$/i.test(candidate)) {
         nomeEmitente = nomeEmitente ? `${nomeEmitente} ${candidate}` : candidate;
         // Normalmente nome tem 1 ou 2 linhas antes de qualquer linha de rodapé
@@ -551,14 +585,22 @@ function parseP1ADetailPage(
         break;
       }
 
-      const taxLabel = findInRange(row.items, 438, 462).toUpperCase();
-      if (taxLabel === 'IPI') currentTaxType = 'IPI';
-      else if (taxLabel === 'ICMS') currentTaxType = 'ICMS';
+      if (separateTaxColumns) {
+        const ipiCode = findInRange(row.items, 562, 575);
+        if (ipiCode === '1' || !ipiCode) {
+          ipiBase += parsePtBrNumber(findInRange(row.items, 575, 619));
+          ipiCreditado += parsePtBrNumber(findInRange(row.items, 619, 665));
+        }
+      } else {
+        const taxLabel = findInRange(row.items, 438, 462).toUpperCase();
+        if (taxLabel === 'IPI') currentTaxType = 'IPI';
+        else if (taxLabel === 'ICMS') currentTaxType = 'ICMS';
+      }
 
-      const codStr = findInRange(row.items, 460, 473);
-      const baseStr = findInRange(row.items, 473, 522);
-      const aliqStr = findInRange(row.items, 522, 552);
-      const impStr = findInRange(row.items, 552, 586);
+      const codStr = findInRange(row.items, ...columns.taxCode);
+      const baseStr = findInRange(row.items, ...columns.taxBase);
+      const aliqStr = findInRange(row.items, ...columns.taxRate);
+      const impStr = findInRange(row.items, ...columns.taxValue);
 
       if (baseStr || aliqStr || impStr) {
         const baseVal = parsePtBrNumber(baseStr);
@@ -592,7 +634,7 @@ function parseP1ADetailPage(
       if (/A\s*Transportar|TOTAL\s*GERAL/i.test(footerCheck)) {
         break;
       }
-      const obsPart = findInRange(row.items, 586, 1000);
+      const obsPart = findInRange(row.items, ...columns.observations);
       if (obsPart) obsLines.push(obsPart);
     }
     const observacoes = obsLines.join(' ').replace(/\s+/g, ' ').trim();
@@ -1590,7 +1632,7 @@ export async function parseAccountingPdf(
         ? extractTermoHeaderFromPage(items, detectedModel)
         : detectedVariant === 'PORTRAIT_P1_P2'
           ? extractPortraitHeaderFromPage(items, detectedModel, viewport.width, viewport.height)
-          : extractHeaderFromPage(items, detectedModel);
+          : extractHeaderFromPage(items, detectedModel, detectedVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS');
 
       header = {
         ...header,
@@ -1599,7 +1641,7 @@ export async function parseAccountingPdf(
         totalPaginas: totalPages,
       };
 
-      if (detectedModel === 'P2A_SAIDAS' && detectedVariant === 'LANDSCAPE_P1A') {
+      if (detectedModel === 'P2A_SAIDAS' && detectedVariant !== 'PORTRAIT_P1_P2') {
         warnings.push('Detectado layout Registro de Saídas (Modelo P2/A): a extração detalhada está calibrada para Entradas P1/A e pode exigir revisão.');
       }
     }
@@ -1646,7 +1688,8 @@ export async function parseAccountingPdf(
         entries.push(...pageEntries);
       }
     } else {
-      const pageHeaderInfo = extractHeaderFromPage(items, header.modelType);
+      const separateTaxColumns = header.layoutVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS';
+      const pageHeaderInfo = extractHeaderFromPage(items, header.modelType, separateTaxColumns);
       const folha = pageHeaderInfo.folha || String(pageNum).padStart(6, '0');
 
       if (normalizedPageText.includes('RESUMO MENSAL DE OPERACOES E PRESTACOES')) {
@@ -1658,7 +1701,7 @@ export async function parseAccountingPdf(
         ufSummary = mergeSummaryRowsUf(ufSummary, parsedUf.rows);
         if (parsedUf.totals) explicitUfTotals = parsedUf.totals;
       } else {
-        const pageEntries = parseP1ADetailPage(items, pageNum, folha);
+        const pageEntries = parseP1ADetailPage(items, pageNum, folha, separateTaxColumns);
         entries.push(...pageEntries);
       }
     }
@@ -1698,6 +1741,18 @@ export async function parseAccountingPdf(
     outras: Math.round(cfopSummary.reduce((a, r) => a + r.outras, 0) * 100) / 100,
   };
 
+  let detailTotalsCheck: AccountingPdfReport['detailTotalsCheck'] = 'DERIVED';
+  if (explicitCfopTotals) {
+    const entriesTotals = entries.reduce((totals, entry) => ({
+      valorContabil: totals.valorContabil + Math.round(entry.valorContabil * 100),
+      baseCalculo: totals.baseCalculo + Math.round(entry.icmsBase * 100),
+      impostoCreditado: totals.impostoCreditado + Math.round(entry.icmsCreditado * 100),
+    }), { valorContabil: 0, baseCalculo: 0, impostoCreditado: 0 });
+    const fields = ['valorContabil', 'baseCalculo', 'impostoCreditado'] as const;
+    const agrees = fields.every(field => Math.abs(entriesTotals[field] - Math.round(cfopTotals[field] * 100)) <= 1);
+    detailTotalsCheck = agrees ? 'MATCH' : 'DIFFERENT';
+  }
+
   const ufTotals = explicitUfTotals || {
     valorContabil: Math.round(ufSummary.reduce((a, r) => a + r.valorContabil, 0) * 100) / 100,
     baseCalculo: Math.round(ufSummary.reduce((a, r) => a + r.baseCalculo, 0) * 100) / 100,
@@ -1716,6 +1771,7 @@ export async function parseAccountingPdf(
     entries,
     cfopSummary,
     cfopTotals,
+    detailTotalsCheck,
     ufSummary,
     ufTotals,
     warnings,
