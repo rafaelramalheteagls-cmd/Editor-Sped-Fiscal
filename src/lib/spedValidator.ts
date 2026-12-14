@@ -10,7 +10,7 @@ import { validateCnpj, validateCpf, validateChaveNfe, parseSpedDate } from './sp
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
-import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks } from './spedFiscalSync';
+import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
 import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
@@ -792,7 +792,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         const aliqIcms = parseFloatSped(c170.fields[12]);
         const numItem = c170.fields[0] || '';
 
-        if (indOper === '0' && (cst.endsWith('02') || cst.endsWith('15') || cst === '102' || cst === '202') && aliqIcms <= 0) {
+        if (matchesSimplesIcmsRateWarning(indOper, cst, aliqIcms)) {
           issues.push({
             id: `C170_ALIQ_SIMPLES_${c170.lineNumber}`,
             severity: 'ADVERTENCIA',
@@ -815,7 +815,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         const cst = (c190.fields[0] || '').trim();
         const aliqIcms = parseFloatSped(c190.fields[2]);
 
-        if (indOper === '0' && (cst.endsWith('02') || cst.endsWith('15') || cst === '102' || cst === '202') && aliqIcms <= 0) {
+        if (matchesSimplesIcmsRateWarning(indOper, cst, aliqIcms)) {
           issues.push({
             id: `C190_ALIQ_SIMPLES_${c190.lineNumber}`,
             severity: 'ADVERTENCIA',

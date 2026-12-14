@@ -68,17 +68,19 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   const [reconcileCst, setReconcileCst] = useState<boolean>(true);
   const [convertCst010And070To060, setConvertCst010And070To060] = useState<boolean>(true);
   const [adjustCfopSt, setAdjustCfopSt] = useState<boolean>(true);
+  const [fillMissingOwnIcms, setFillMissingOwnIcms] = useState(false);
   const [defaultAliq00, setDefaultAliq00] = useState<number>(18);
   const [customAliqStr, setCustomAliqStr] = useState<string>('18');
 
   // Uso e Consumo options (Entradas)
-  const [zeroUsoConsumo, setZeroUsoConsumo] = useState<boolean>(true);
-  const [usoConsumoCstMode, setUsoConsumoCstMode] = useState<'KEEP' | 'SET_090'>('SET_090');
+  const [zeroUsoConsumo, setZeroUsoConsumo] = useState(false);
+  const [usoConsumoCstMode, setUsoConsumoCstMode] = useState<'KEEP' | 'SET_090'>('KEEP');
 
   // Bonificações e Outras Operações (Seleção contábil granular)
   const [zeroContabil, setZeroContabil] = useState<boolean>(false);
   const [contabilCstMode, setContabilCstMode] = useState<'KEEP' | 'SET_090' | 'SET_040'>('KEEP');
   const [selectedContabilLineIds, setSelectedContabilLineIds] = useState<number[]>([]);
+  const invalidDefaultRate = reconcileCst && adjustCfopSt && fillMissingOwnIcms && !Number.isFinite(defaultAliq00);
 
   // Invoices grouped
   const invoices = useMemo(() => groupInvoicesByC100(lines), [lines]);
@@ -152,6 +154,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
       reconcileCst: reconcileCst,
       convertCst010And070To060: reconcileCst && convertCst010And070To060,
       adjustCfopSt: reconcileCst && adjustCfopSt,
+      fillMissingOwnIcms: reconcileCst && adjustCfopSt && fillMissingOwnIcms,
       defaultAliq00,
       zeroUsoConsumo: activeOper === '0' && zeroUsoConsumo,
       usoConsumoCstMode,
@@ -166,6 +169,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
     reconcileCst,
     convertCst010And070To060,
     adjustCfopSt,
+    fillMissingOwnIcms,
     defaultAliq00,
     zeroUsoConsumo,
     usoConsumoCstMode,
@@ -249,7 +253,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
   if (!isOpen) return null;
 
   const handleApply = () => {
-    if (!previewResult) return;
+    if (!previewResult || invalidDefaultRate) return;
 
     const opLabel = activeOper === '0' ? 'Entradas' : 'Saídas';
     const scopeLabel = scope === 'ALL' ? `todas as notas de ${opLabel}` : `NF #${selectedDocNum}`;
@@ -365,12 +369,12 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   </div>
                   <div>
                     <h3 className="text-xs font-bold text-(--ink)">
-                      Reconciliação CST 00 & CST 60
+                      Ajustar CST e CFOP
                     </h3>
                     <p className="text-[11px] text-(--muted)">
                       {activeOper === '0'
-                        ? 'Ajusta 1102 <-> 1403 e 2102 <-> 2403 (CST 00/20 <-> CST 60)'
-                        : 'Ajusta 5102 <-> 5405 e 6102 <-> 6403/6405 (CST 00/20 <-> CST 60)'}
+                        ? 'Regras de tributação própria e ST nas entradas'
+                        : 'Regras de tributação própria e ST nas saídas'}
                     </p>
                   </div>
                 </div>
@@ -397,7 +401,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                     </span>
                   </label>
 
-                  <label className="flex items-start space-x-2 cursor-pointer bg-(--subtle) p-2 rounded-lg border border-(--line) hover:bg-(--selected) transition">
+                  {activeOper === '0' && <label className="flex items-start space-x-2 cursor-pointer bg-(--subtle) p-2 rounded-lg border border-(--line) hover:bg-(--selected) transition">
                     <input
                       type="checkbox"
                       checked={convertCst010And070To060}
@@ -406,20 +410,27 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                     />
                     <div>
                       <span className="text-(--ink) font-semibold block">
-                        Converter CST 010 e 070 para 060 (ST)
+                        Converter CST final 10 e 70 para final 60 (ST)
                       </span>
                       <span className="text-[11px] text-(--muted) block">
-                        Zera a Base e o Valor do ICMS próprio e adequa o CFOP para ST se a opção de alternar CFOP estiver ativa.
+                        Mantém a origem da mercadoria e zera o ICMS próprio.
                       </span>
                     </div>
-                  </label>
+                  </label>}
 
-                  <div>
+                  <p className="fiscal-muted text-[11px]">O assistente preserva códigos que também podem ser CSOSN, como 500. Os CFOPs 1407 e 2407 permanecem como uso e consumo.</p>
+                  {adjustCfopSt && <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={fillMissingOwnIcms}
+                      onChange={event => setFillMissingOwnIcms(event.target.checked)} className="accent-(--accent)" />
+                    Preencher ICMS próprio em itens C170 com CST final 00 após ajuste de CFOP
+                  </label>}
+
+                  {adjustCfopSt && fillMissingOwnIcms && <div>
                     <label className="block text-[11px] font-semibold text-(--ink) mb-1">
-                      Alíquota Padrão para CST 00 (aplicada se houver alteração de CFOP ou CST):
+                      Alíquota para itens sem alíquota informada
                     </label>
                     <p className="text-[10px] text-(--muted) mb-2">
-                      Itens com CST 00 que não sofrerem alteração de CFOP/CST manterão seus valores originais intactos.
+                      A alíquota de 0% mantém os campos de ICMS quando o item está sem alíquota.
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5">
                       {standardAliqs.map(aliq => (
@@ -448,18 +459,19 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                           value={customAliqStr}
                           onChange={(e) => {
                             setCustomAliqStr(e.target.value);
-                            const val = parseFloat(e.target.value);
-                            if (!isNaN(val) && val >= 0) setDefaultAliq00(val);
+                            const val = e.target.valueAsNumber;
+                            setDefaultAliq00(val >= 0 && val <= 100 ? val : NaN);
                           }}
                           className="w-14 text-xs font-mono px-1.5 py-0.5 bg-(--surface) text-(--ink) border border-(--line) rounded text-center"
                           min="0"
                           max="100"
-                          step="0.5"
+                          step="0.01"
                         />
                         <span className="text-xs text-(--muted)">%</span>
                       </div>
                     </div>
-                  </div>
+                    {invalidDefaultRate && <p className="fiscal-error mt-2" role="alert">Informe uma alíquota entre 0% e 100%.</p>}
+                  </div>}
                 </div>
               )}
             </div>
@@ -477,7 +489,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                         Zerar ICMS de Uso e Consumo
                       </h3>
                       <p className="text-[11px] text-(--muted)">
-                        CFOPs 1556, 2556, 1407 e 2407 ({displayedUsoConsumoItems.length} item(ns) encontrados)
+                        {displayedUsoConsumoItems.length} itens C170 no escopo. Inclui os CFOPs 1407 e 2407.
                       </p>
                     </div>
                   </div>
@@ -493,7 +505,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                 {zeroUsoConsumo && (
                   <div className="space-y-2 pt-2 border-t border-(--line) text-xs">
                     <p className="text-[11px] text-(--muted)">
-                      Zera a Base de Cálculo, Alíquota e Valor do ICMS conforme legislação tributária (sem direito a crédito).
+                      Zera a base, a alíquota e o valor do ICMS próprio. Os CFOPs de uso e consumo são preservados.
                     </p>
                     <div className="pt-1">
                       <span className="block text-[11px] font-semibold text-(--ink) mb-1.5">
@@ -508,10 +520,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                             onChange={() => setUsoConsumoCstMode('SET_090')}
                             className="accent-(--accent)"
                           />
-                          <span className="text-(--ink) font-medium">Alterar CST para 090 (Outras)</span>
-                          <span className="text-[10px] font-bold text-(--accent) bg-(--selected) px-1.5 py-0.5 rounded">
-                            Recomendado PVA
-                          </span>
+                          <span className="text-(--ink) font-medium">Alterar CST convencional para final 90</span>
                         </label>
                         <label className="flex items-center space-x-1.5 cursor-pointer">
                           <input
@@ -540,7 +549,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                     </h3>
                   </div>
                   <p className="text-xs text-(--muted) leading-relaxed">
-                    Nas operações de saída, itens tributados com CST 60 migram automaticamente para o CFOP ST (5405/6405) e têm o ICMS próprio zerado, garantindo conformidade fiscal na EFD.
+                    Com o ajuste ativo, o assistente revisa CFOPs de saída previstos pela regra e zera o ICMS próprio dos registros com CST final 60.
                   </p>
                 </div>
                 <div className="mt-3 text-[11px] text-(--accent) bg-(--selected) p-2 rounded-lg font-medium">
@@ -743,6 +752,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   </dd>
                 </div>
               </dl>
+              {previewResult.stats.invoicesWithIncompleteItems > 0 && <p className="fiscal-warning px-4 py-2 text-xs" role="status">
+                {previewResult.stats.invoicesWithIncompleteItems} notas ficaram fora do ajuste por terem itens com CST ou CFOP incompleto.
+              </p>}
             </section>
           )}
 
@@ -750,9 +762,9 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
           <div className="fiscal-panel overflow-hidden">
             <div className="fiscal-row justify-between px-4 py-3 border-b border-(--line)">
               <div>
-                <h3 className="text-sm font-semibold">Notas e itens afetados</h3>
+                <h3 className="text-sm font-semibold">Notas e registros afetados</h3>
                 <p className="fiscal-muted text-xs">
-                  {previewResult?.modifiedInvoices.length ?? 0} notas · {totalModifiedItemsCount} itens
+                  {previewResult?.modifiedInvoices.length ?? 0} notas · {totalModifiedItemsCount} registros detalhados
                 </p>
               </div>
 
@@ -810,9 +822,6 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   <CheckCircle2 className="w-8 h-8 mx-auto text-(--accent) mb-2 opacity-80" />
                   <p className="text-xs font-semibold text-(--ink)">
                     Nenhuma nota fiscal ou item será alterado com as opções marcadas
-                  </p>
-                  <p className="text-[11px] text-(--muted) mt-1 max-w-md mx-auto">
-                    Todas as notas do escopo selecionado já estão em conformidade com as opções fiscais ativas ou não contêm os CFOPs/CSTs visados.
                   </p>
                 </div>
               ) : filteredModifiedInvoices.length === 0 ? (
@@ -874,7 +883,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                         <div className="fiscal-row text-xs">
                           {/* Quantidade de itens alterados */}
                           <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-(--selected) text-(--attention) border border-(--line)">
-                            {inv.modifiedItems.length} item(ns) alterado(s)
+                            {inv.modifiedItems.length} registros alterados
                           </span>
 
                           {/* Analíticos C190 */}
@@ -916,7 +925,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                             <table className="fiscal-table text-left">
                               <thead className="bg-(--subtle) text-(--ink) font-semibold border-b border-(--line)">
                                 <tr>
-                                  <th className="p-2.5 w-12 text-center">Item</th>
+                                  <th className="p-2.5 w-12 text-center">Registro</th>
                                   <th className="p-2.5">Produto</th>
                                   <th className="p-2.5">Motivo do ajuste</th>
                                   <th className="p-2.5 text-center">CFOP</th>
@@ -931,13 +940,13 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                                   <tr key={item.lineId} className="hover:bg-(--selected) transition">
                                     {/* Número do Item */}
                                     <td className="p-2.5 text-center font-mono font-bold text-(--ink) bg-(--subtle)">
-                                      #{item.numItem}
+                                      {item.record === 'C190' ? `C190 · linha ${item.numItem}` : `C170 · item ${item.numItem}`}
                                     </td>
 
                                     {/* Código e Descrição */}
                                     <td className="p-2.5 max-w-[240px]">
                                       <div className="font-mono font-semibold text-(--ink) text-[11px]">
-                                        [{item.codItem}]
+                                        {item.codItem && `[${item.codItem}]`}
                                       </div>
                                       <div className="text-(--muted) text-[11px] truncate" title={item.descrItem}>
                                         {item.descrItem || 'Produto sem descrição'}
@@ -1076,7 +1085,7 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
 
             <button
               onClick={handleApply}
-              disabled={!previewResult || (previewResult.stats.invoicesUpdated === 0 && previewResult.stats.c170Modified === 0)}
+              disabled={invalidDefaultRate || !previewResult?.stats.invoicesUpdated}
               className="fiscal-button fiscal-primary">
               <Check className="w-4 h-4" />
               <span>

@@ -12,13 +12,15 @@ import { healMojibakeText } from './spedEncoding';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidOfficialCest } from './cestCatalog';
 import { validateChaveNfe } from './spedValidationRules';
+import { getCstInfo } from './cstDatabase';
 
-export const CFOP_USO_CONSUMO_ENTRADA = ['1556', '2556', '3556', '1407', '2407', '1551', '2551'];
+export const CFOP_USO_CONSUMO_ENTRADA = ['1556', '2556', '3556', '1407', '2407'];
 export const CFOP_CONTABIL_ENTRADA = ['1910', '2910', '1911', '2911', '1949', '2949', '1904', '2904'];
 export const CFOP_CONTABIL_SAIDA = ['5910', '6910', '5911', '6911', '5949', '6949', '5904', '6904'];
 
 export interface ModifiedItemDetail {
   lineId: number;
+  record: 'C170' | 'C190';
   numItem: string;
   codItem: string;
   descrItem: string;
@@ -59,6 +61,7 @@ export interface FiscalSyncOptions {
   convertCst010And070To060?: boolean;
   adjustCfopSt?: boolean;
   defaultAliq00?: number;
+  fillMissingOwnIcms?: boolean;
   zeroUsoConsumo?: boolean;
   usoConsumoCstMode?: 'KEEP' | 'SET_090';
   zeroContabilSelected?: boolean;
@@ -78,6 +81,7 @@ export interface FiscalSyncResult {
     diffIcms: number;
     totalIcmsBefore: number;
     totalIcmsAfter: number;
+    invoicesWithIncompleteItems: number;
   };
 }
 
@@ -210,6 +214,110 @@ export function extractUsoConsumoItems(lines: SpedLine[]): any[] {
 /**
  * Aplica regras fiscais parametrizadas (Reconciliação CST/CFOP, Uso e Consumo, Bonificações)
  */
+const CFOP_TO_ST: Readonly<Record<string, string>> = {
+  '1102': '1403', '2102': '2403', '1101': '1401', '2101': '2401',
+  '5102': '5405', '6102': '6403', '5101': '5401', '6101': '6401',
+};
+
+const CFOP_FROM_ST: Readonly<Record<string, string>> = {
+  '1403': '1102', '2403': '2102', '1401': '1101', '2401': '2101',
+  '5405': '5102', '6403': '6102', '6404': '6102', '6405': '6102', '5401': '5101', '6401': '6101',
+};
+
+interface OwnIcmsFields {
+  cst: string;
+  cfop: string;
+  base: number;
+  rate: number;
+  tax: number;
+}
+
+function c190GroupKey(cst: string, cfop: string, rate: number): string {
+  return `${cst.trim()}|${cfop.trim()}|${rate.toFixed(2)}`;
+}
+
+function adjustOwnIcms(
+  before: OwnIcmsFields,
+  operationValue: number | undefined,
+  options: FiscalSyncOptions,
+  targetOper: '0' | '1',
+  zero?: { mode: 'KEEP' | 'SET_090' | 'SET_040'; reason: string },
+) {
+  const after = { ...before };
+  const reasons: string[] = [];
+  const cst = before.cst.trim();
+  const isCsosn = getCstInfo(cst)?.category === 'CSOSN';
+  if (zero) {
+    if (before.base !== 0 || before.rate !== 0 || before.tax !== 0) {
+      after.base = after.rate = after.tax = 0;
+      reasons.push(zero.reason);
+    }
+    if (zero.mode !== 'KEEP' && !isCsosn && /^\d{2,3}$/.test(cst)) {
+      const destination = zero.mode === 'SET_090' ? '90' : '40';
+      after.cst = (cst.length === 3 ? cst[0] : '0') + destination;
+      if (after.cst !== before.cst) reasons.push(`Ajustar CST para ${after.cst}`);
+    }
+    return { after, reasons };
+  }
+
+  // Alguns CSOSN coincidem com a forma origem + CST 00. O TXT sozinho não permite distingui-los com segurança.
+  if (isCsosn || !/^(?:[0-8])?\d{2}$/.test(cst)) return { after, reasons };
+  const reconcileCst = options.reconcileCst ?? options.reconcileCst00and60;
+  const adjustCfop = options.adjustCfopSt ?? reconcileCst;
+  let taxation = cst.slice(-2);
+  if (targetOper === '0' && options.convertCst010And070To060 && (taxation === '10' || taxation === '70')) {
+    taxation = '60';
+    after.cst = cst.slice(0, -2) + taxation;
+    after.base = after.rate = after.tax = 0;
+    reasons.push(`Converter CST ${before.cst} para ${after.cst} e zerar ICMS próprio`);
+  } else if ((reconcileCst ?? adjustCfop) && taxation === '60' && (after.base !== 0 || after.rate !== 0 || after.tax !== 0)) {
+    after.base = after.rate = after.tax = 0;
+    reasons.push('Zerar ICMS próprio para CST 60');
+  }
+
+  const cfop = before.cfop.trim();
+  const matchesOperation = targetOper === '0' ? /^[123]\d{3}$/.test(cfop) : /^[567]\d{3}$/.test(cfop);
+  if (!adjustCfop || !matchesOperation) return { after, reasons };
+  const destination = taxation === '60' || taxation === '10' ? CFOP_TO_ST[cfop]
+    : taxation === '00' || taxation === '20' ? CFOP_FROM_ST[cfop] : undefined;
+  if (!destination) return { after, reasons };
+  after.cfop = destination;
+  reasons.push(`Converter CFOP ${cfop} para ${destination} (CST ${after.cst})`);
+
+  const defaultRate = options.defaultAliq00 ?? 0;
+  if (operationValue !== undefined && options.fillMissingOwnIcms && taxation === '00' && defaultRate >= 0 && defaultRate <= 100) {
+    // Com alíquota zero, há apenas a alteração de CFOP.
+    const rate = after.rate > 0 ? after.rate : defaultRate;
+    if (rate > 0 && rate <= 100 && (after.base > 0 || operationValue > 0)) {
+      if (after.rate <= 0) after.rate = rate;
+      if (after.base <= 0 && operationValue > 0) after.base = operationValue;
+      if (after.tax <= 0 && after.base > 0) after.tax = Math.round(after.base * rate) / 100;
+      if (before.rate !== after.rate || before.base !== after.base || before.tax !== after.tax) {
+        reasons.push('Preencher valores de ICMS próprio para CST 00');
+      }
+    }
+  }
+  return { after, reasons };
+}
+
+function describeIcmsChange(line: SpedLine, before: OwnIcmsFields, after: OwnIcmsFields, changeReasons: string[]): ModifiedItemDetail {
+  const change = <T,>(before: T, after: T) => ({ before, after, changed: before !== after });
+  const isItem = line.reg === 'C170';
+  return {
+    lineId: line.id,
+    record: isItem ? 'C170' : 'C190',
+    numItem: isItem ? line.fields[0] || '' : String(line.lineNumber),
+    codItem: isItem ? line.fields[1] || '' : '',
+    descrItem: isItem ? line.fields[2] || '' : 'Analítico C190',
+    changeReasons,
+    cfop: change(before.cfop, after.cfop),
+    cst: change(before.cst, after.cst),
+    bcIcms: change(before.base, after.base),
+    aliqIcms: change(before.rate, after.rate),
+    vlIcms: change(before.tax, after.tax),
+  };
+}
+
 export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): FiscalSyncResult {
   const invoices = groupInvoicesByC100(lines);
   const modifiedInvoices: ModifiedInvoiceDetail[] = [];
@@ -217,6 +325,8 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
   let totalC190Regenerated = 0;
   let globalIcmsBefore = 0;
   let globalIcmsAfter = 0;
+  let invoicesWithIncompleteItems = 0;
+  let nextId = lines.reduce((max, line) => Math.max(max, line.id), 0) + 1;
 
   const targetOper = options.indOper || options.activeOper || '0';
   const shouldZeroContabil = options.zeroContabil || options.zeroContabilSelected;
@@ -237,6 +347,15 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       continue;
     }
 
+    if (inv.c170Lines.some(line => !/^\d{2,3}$/.test(line.fields[8]?.trim() ?? '')
+      || !/^\d{4}$/.test(line.fields[9]?.trim() ?? ''))) {
+      invoicesWithIncompleteItems++;
+      const originalIcms = inv.c170Lines.reduce((sum, line) => sum + parseFloatSped(line.fields[13]), 0);
+      globalIcmsBefore += originalIcms;
+      globalIcmsAfter += originalIcms;
+      continue;
+    }
+
     const modifiedItems: ModifiedItemDetail[] = [];
     const updatedC170s: SpedLine[] = [];
 
@@ -244,287 +363,79 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     let invIcmsAfter = 0;
 
     for (const c170 of inv.c170Lines) {
-      const numItem = c170.fields[0];
-      const codItem = c170.fields[1];
-      const descrItem = c170.fields[2];
+      const before: OwnIcmsFields = {
+        cst: c170.fields[8] || '',
+        cfop: c170.fields[9] || '',
+        base: parseFloatSped(c170.fields[11]),
+        rate: parseFloatSped(c170.fields[12]),
+        tax: parseFloatSped(c170.fields[13]),
+      };
+      const cfop = before.cfop.trim();
+      const isContabilCfop = targetOper === '0' ? CFOP_CONTABIL_ENTRADA.includes(cfop) : CFOP_CONTABIL_SAIDA.includes(cfop);
+      const zero = options.zeroUsoConsumo && targetOper === '0' && CFOP_USO_CONSUMO_ENTRADA.includes(cfop)
+        ? { mode: options.usoConsumoCstMode ?? 'KEEP', reason: 'Zerar ICMS próprio de uso/consumo' } as const
+        : shouldZeroContabil && isContabilCfop && (zeroAllContabil || selectedContabilIds?.has(c170.id))
+          ? { mode: options.contabilCstMode ?? 'KEEP', reason: 'Zerar ICMS próprio em operação contábil' } as const
+          : undefined;
+      const netValue = Math.max(0, parseFloatSped(c170.fields[5]) - parseFloatSped(c170.fields[6]));
+      const { after, reasons } = adjustOwnIcms(before, netValue, options, targetOper, zero);
+      invIcmsBefore += before.tax;
+      invIcmsAfter += after.tax;
 
-      const beforeCfop = c170.fields[9] || '';
-      const beforeCst = c170.fields[8] || '';
-      const beforeBc = parseFloatSped(c170.fields[11]);
-      const beforeAliq = parseFloatSped(c170.fields[12]);
-      const beforeVlIcms = parseFloatSped(c170.fields[13]);
-
-      invIcmsBefore += beforeVlIcms;
-
-      let afterCfop = beforeCfop;
-      let afterCst = beforeCst;
-      let afterBc = beforeBc;
-      let afterAliq = beforeAliq;
-      let afterVlIcms = beforeVlIcms;
-
-      const reasons: string[] = [];
-
-      // 1. Uso e Consumo
-      if (options.zeroUsoConsumo && CFOP_USO_CONSUMO_ENTRADA.includes(beforeCfop)) {
-        if (afterBc > 0 || afterVlIcms > 0 || afterAliq > 0) {
-          afterBc = 0;
-          afterAliq = 0;
-          afterVlIcms = 0;
-          reasons.push('Zerar crédito ICMS de Uso/Consumo');
-        }
-        if (options.usoConsumoCstMode === 'SET_090' && afterCst !== '090') {
-          afterCst = '090';
-          reasons.push('Ajustar CST para 090 (Outras - sem crédito)');
-        }
-      }
-
-      // 2. Operações contábeis / Bonificação
-      const isSelectedContabil = selectedContabilIds?.has(c170.id);
-      const isContabilCfop = CFOP_CONTABIL_ENTRADA.includes(beforeCfop) || CFOP_CONTABIL_SAIDA.includes(beforeCfop);
-      if (shouldZeroContabil && isContabilCfop && (isSelectedContabil || zeroAllContabil)) {
-        if (afterBc > 0 || afterVlIcms > 0 || afterAliq > 0) {
-          afterBc = 0;
-          afterAliq = 0;
-          afterVlIcms = 0;
-          reasons.push('Zerar crédito/débito em operação contábil');
-        }
-        if (options.contabilCstMode === 'SET_090' && afterCst !== '090') {
-          afterCst = '090';
-          reasons.push('Ajustar CST para 090');
-        } else if (options.contabilCstMode === 'SET_040' && afterCst !== '040') {
-          afterCst = '040';
-          reasons.push('Ajustar CST para 040');
-        }
-      }
-
-      // 3. Conversão CST 010/070 para 060 nas Entradas (ST cobrada anteriormente)
-      if (options.convertCst010And070To060 && targetOper === '0') {
-        const cstClean = afterCst.trim();
-        const cstLast2 = cstClean.length >= 2 ? cstClean.slice(-2) : cstClean.padStart(2, '0');
-        if (cstLast2 === '10' || cstLast2 === '70') {
-          afterCst = afterCst.length === 2 ? '60' : `${afterCst[0]}60`;
-          afterBc = 0;
-          afterAliq = 0;
-          afterVlIcms = 0;
-          reasons.push(`Converter CST entrada ST (${beforeCst}) para ${afterCst} e zerar ICMS próprio`);
-        }
-      }
-
-      // 4. Se CST for 60, zera valores de ICMS
-      const cstTrimmed = afterCst.trim();
-      const cstLast2 = cstTrimmed.length >= 2 ? cstTrimmed.slice(-2) : cstTrimmed.padStart(2, '0');
-      if (cstLast2 === '60') {
-        if (afterBc > 0 || afterVlIcms > 0 || afterAliq > 0) {
-          afterBc = 0;
-          afterAliq = 0;
-          afterVlIcms = 0;
-          reasons.push('CST 60 exige BC e ICMS zerados');
-        }
-      }
-
-      // 5. Reconciliação CFOP com CST (ST x Tributação Própria)
-      const shouldReconcileCfop = options.adjustCfopSt ?? (options.reconcileCst || options.reconcileCst00and60);
-      if (shouldReconcileCfop) {
-        if (cstLast2 === '60' || cstLast2 === '10') {
-          if (afterCfop.startsWith('1102')) {
-            afterCfop = '1403' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 1102 para 1403 (revenda ST - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('2102')) {
-            afterCfop = '2403' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 2102 para 2403 (revenda ST interestadual - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('1101')) {
-            afterCfop = '1401' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 1101 para 1401 (industrialização ST - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('2101')) {
-            afterCfop = '2401' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 2101 para 2401 (industrialização ST interestadual - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('5102')) {
-            afterCfop = '5405' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída 5102 para 5405 (substituído - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('6102')) {
-            afterCfop = '6403' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída interestadual 6102 para 6403 (substituído - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('5101')) {
-            afterCfop = '5401' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída 5101 para 5401 (produção ST - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('6101')) {
-            afterCfop = '6401' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída interestadual 6101 para 6401 (produção ST - CST ${afterCst})`);
-          }
-        } else if (cstLast2 === '00' || cstLast2 === '20') {
-          // CFOPs de entrada: 2403 -> 2102, 1403 -> 1102, 2401 -> 2101, 1401 -> 1101
-          if (afterCfop.startsWith('2403')) {
-            afterCfop = '2102' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 2403 para 2102 (revenda com tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('1403')) {
-            afterCfop = '1102' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 1403 para 1102 (revenda com tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('2401')) {
-            afterCfop = '2101' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 2401 para 2101 (industrialização com tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('1401')) {
-            afterCfop = '1101' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP 1401 para 1101 (industrialização com tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('5405')) {
-            afterCfop = '5102' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída 5405 para 5102 (tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('6403') || afterCfop.startsWith('6404') || afterCfop.startsWith('6405')) {
-            afterCfop = '6102' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída interestadual ST para 6102 (tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('5401')) {
-            afterCfop = '5101' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída 5401 para 5101 (tributação própria - CST ${afterCst})`);
-          } else if (afterCfop.startsWith('6401')) {
-            afterCfop = '6101' + afterCfop.substring(4);
-            reasons.push(`Converter CFOP saída interestadual 6401 para 6101 (tributação própria - CST ${afterCst})`);
-          }
-
-          // Se CST for 00 ou 20 e não tiver base ou alíquota preenchida, calcula valor com base na alíquota padrão
-          const vlItem = parseFloatSped(c170.fields[5]);
-          const vlDesc = parseFloatSped(c170.fields[6]);
-          const netItem = Math.max(0, vlItem - vlDesc);
-
-          const changedClassification = afterCfop !== beforeCfop || afterCst !== beforeCst;
-          if (changedClassification && afterAliq <= 0) {
-            afterAliq = options.defaultAliq00 ?? 18;
-            reasons.push(`Definir alíquota padrão (${afterAliq}%) para CST ${afterCst}`);
-          }
-          if (changedClassification && afterBc <= 0 && netItem > 0) {
-            afterBc = netItem;
-            reasons.push(`Preencher BC ICMS (${formatFloatSped(afterBc)}) para CST ${afterCst}`);
-          }
-          if (changedClassification && afterVlIcms <= 0 && afterBc > 0 && afterAliq > 0) {
-            afterVlIcms = Math.round(afterBc * (afterAliq / 100) * 100) / 100;
-            reasons.push(`Calcular ICMS próprio (${formatFloatSped(afterVlIcms)}) para CST ${afterCst}`);
-          }
-        }
-      }
-
-      invIcmsAfter += afterVlIcms;
-
-      const hasChanged =
-        afterCfop !== beforeCfop ||
-        afterCst !== beforeCst ||
-        Math.abs(afterBc - beforeBc) > 0.001 ||
-        Math.abs(afterAliq - beforeAliq) > 0.001 ||
-        Math.abs(afterVlIcms - beforeVlIcms) > 0.001;
-
-      if (hasChanged) {
-        const updatedFields = [...c170.fields];
-        updatedFields[8] = afterCst;
-        updatedFields[9] = afterCfop;
-        updatedFields[11] = formatFloatSped(afterBc);
-        updatedFields[12] = formatFloatSped(afterAliq);
-        updatedFields[13] = formatFloatSped(afterVlIcms);
-
-        const updatedLine: SpedLine = {
-          ...c170,
-          fields: updatedFields,
-          raw: `|C170|${updatedFields.join('|')}|`,
-        };
-        modifiedLinesMap.set(c170.id, updatedLine);
-        updatedC170s.push(updatedLine);
-
-        modifiedItems.push({
-          lineId: c170.id,
-          numItem,
-          codItem,
-          descrItem,
-          changeReasons: reasons,
-          cfop: { before: beforeCfop, after: afterCfop, changed: afterCfop !== beforeCfop },
-          cst: { before: beforeCst, after: afterCst, changed: afterCst !== beforeCst },
-          bcIcms: { before: beforeBc, after: afterBc, changed: Math.abs(afterBc - beforeBc) > 0.001 },
-          aliqIcms: { before: beforeAliq, after: afterAliq, changed: Math.abs(afterAliq - beforeAliq) > 0.001 },
-          vlIcms: { before: beforeVlIcms, after: afterVlIcms, changed: Math.abs(afterVlIcms - beforeVlIcms) > 0.001 },
-        });
-        totalC170Modified++;
-      } else {
+      if (reasons.length === 0) {
         updatedC170s.push(c170);
+        continue;
       }
+      const fields = [...c170.fields];
+      fields[8] = after.cst;
+      fields[9] = after.cfop;
+      if (before.base !== after.base) fields[11] = formatFloatSped(after.base);
+      if (before.rate !== after.rate) fields[12] = formatFloatSped(after.rate);
+      if (before.tax !== after.tax) fields[13] = formatFloatSped(after.tax);
+      const updated = { ...c170, fields, raw: '|C170|' + fields.join('|') + '|' };
+      modifiedLinesMap.set(c170.id, updated);
+      updatedC170s.push(updated);
+      modifiedItems.push(describeIcmsChange(c170, before, after, reasons));
+      totalC170Modified++;
     }
 
-    // Tratamento para notas SEM C170 (ajuste direto no C190 se aplicável)
     if (inv.c170Lines.length === 0 && inv.c190Lines.length > 0) {
-      let c190Updated = false;
+      let c190Updated = 0;
       const updatedC190List: SpedLine[] = [];
-      const shouldReconcileCfop = options.adjustCfopSt ?? (options.reconcileCst || options.reconcileCst00and60);
-
       for (const c190 of inv.c190Lines) {
-        let c190Cfop = c190.fields[1] || '';
-        let c190Cst = c190.fields[0] || '';
-        let c190Bc = parseFloatSped(c190.fields[4]);
-        let c190Aliq = parseFloatSped(c190.fields[2]);
-        let c190VlIcms = parseFloatSped(c190.fields[5]);
+        const before: OwnIcmsFields = {
+          cst: c190.fields[0] || '',
+          cfop: c190.fields[1] || '',
+          base: parseFloatSped(c190.fields[4]),
+          rate: parseFloatSped(c190.fields[2]),
+          tax: parseFloatSped(c190.fields[5]),
+        };
+        const zero = options.zeroUsoConsumo && targetOper === '0' && CFOP_USO_CONSUMO_ENTRADA.includes(before.cfop.trim())
+          ? { mode: options.usoConsumoCstMode ?? 'KEEP', reason: 'Zerar ICMS próprio de uso/consumo' } as const
+          : undefined;
+        const { after, reasons } = adjustOwnIcms(before, undefined, options, targetOper, zero);
+        invIcmsBefore += before.tax;
+        invIcmsAfter += after.tax;
 
-        invIcmsBefore += c190VlIcms;
-
-        if (options.zeroUsoConsumo && CFOP_USO_CONSUMO_ENTRADA.includes(c190Cfop)) {
-          if (c190Bc > 0 || c190VlIcms > 0 || c190Aliq > 0) {
-            c190Bc = 0;
-            c190Aliq = 0;
-            c190VlIcms = 0;
-            c190Updated = true;
-          }
-          if (options.usoConsumoCstMode === 'SET_090' && c190Cst !== '090') {
-            c190Cst = '090';
-            c190Updated = true;
-          }
+        if (reasons.length === 0) {
+          updatedC190List.push(c190);
+          continue;
         }
-
-        const c190CstTrimmed = c190Cst.trim();
-        const c190CstLast2 = c190CstTrimmed.length >= 2 ? c190CstTrimmed.slice(-2) : c190CstTrimmed.padStart(2, '0');
-
-        if (shouldReconcileCfop) {
-          if (c190CstLast2 === '60' || c190CstLast2 === '10') {
-            if (c190Cfop.startsWith('1102')) { c190Cfop = '1403' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('2102')) { c190Cfop = '2403' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('1101')) { c190Cfop = '1401' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('2101')) { c190Cfop = '2401' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('5102')) { c190Cfop = '5405' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('6102')) { c190Cfop = '6403' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('5101')) { c190Cfop = '5401' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('6101')) { c190Cfop = '6401' + c190Cfop.substring(4); c190Updated = true; }
-          } else if (c190CstLast2 === '00' || c190CstLast2 === '20') {
-            if (c190Cfop.startsWith('2403')) { c190Cfop = '2102' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('1403')) { c190Cfop = '1102' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('2401')) { c190Cfop = '2101' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('1401')) { c190Cfop = '1101' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('5405')) { c190Cfop = '5102' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('6403') || c190Cfop.startsWith('6404') || c190Cfop.startsWith('6405')) { c190Cfop = '6102' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('5401')) { c190Cfop = '5101' + c190Cfop.substring(4); c190Updated = true; }
-            else if (c190Cfop.startsWith('6401')) { c190Cfop = '6101' + c190Cfop.substring(4); c190Updated = true; }
-
-            const vlOpr = parseFloatSped(c190.fields[3]);
-            const changedClassification = c190Cfop !== c190.fields[1] || c190Cst !== c190.fields[0];
-            if (changedClassification && c190Aliq <= 0) { c190Aliq = options.defaultAliq00 ?? 18; c190Updated = true; }
-            if (changedClassification && c190Bc <= 0 && vlOpr > 0) { c190Bc = vlOpr; c190Updated = true; }
-            if (changedClassification && c190VlIcms <= 0 && c190Bc > 0 && c190Aliq > 0) {
-              c190VlIcms = Math.round(c190Bc * (c190Aliq / 100) * 100) / 100;
-              c190Updated = true;
-            }
-          }
-        }
-        invIcmsAfter += c190VlIcms;
-
-        const f = [...c190.fields];
-        f[0] = c190Cst;
-        f[1] = c190Cfop;
-        f[2] = formatFloatSped(c190Aliq);
-        f[4] = formatFloatSped(c190Bc);
-        f[5] = formatFloatSped(c190VlIcms);
-        if (c190Bc === 0 && c190VlIcms === 0) {
-          f[8] = '0,00';
-        }
-        updatedC190List.push({
-          ...c190,
-          fields: f,
-          raw: `|C190|${f.join('|')}|`,
-        });
+        const fields = [...c190.fields];
+        fields[0] = after.cst;
+        fields[1] = after.cfop;
+        if (before.rate !== after.rate) fields[2] = formatFloatSped(after.rate);
+        if (before.base !== after.base) fields[4] = formatFloatSped(after.base);
+        if (before.tax !== after.tax) fields[5] = formatFloatSped(after.tax);
+        if (before.cst !== after.cst && !['20', '70'].includes(after.cst.slice(-2))) fields[8] = '0,00';
+        updatedC190List.push({ ...c190, fields, raw: '|C190|' + fields.join('|') + '|' });
+        modifiedItems.push(describeIcmsChange(c190, before, after, reasons));
+        c190Updated++;
       }
 
       if (c190Updated) {
         newC190Map.set(inv.c100Line.id, updatedC190List);
-        totalC190Regenerated += updatedC190List.length;
+        totalC190Regenerated += c190Updated;
 
         // Atualiza cabeçalho C100
         const sumBcIcms = updatedC190List.reduce((acc, l) => acc + parseFloatSped(l.fields[4]), 0);
@@ -542,7 +453,6 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     }
 
     // Se houve alterações nos itens C170, regenera os C190 da nota e sincroniza C100
-    let c190GeneratedCount = 0;
     if (inv.c170Lines.length > 0 && modifiedItems.length > 0) {
       // Agrupa os itens da nota por (CST_ICMS, CFOP, ALIQ_ICMS)
       interface C190Group {
@@ -560,10 +470,18 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       }
 
       const c190Agg = new Map<string, C190Group>();
+      const changedGroups = new Set(modifiedItems.flatMap(({ cst, cfop, aliqIcms }) => [
+        c190GroupKey(cst.before, cfop.before, aliqIcms.before),
+        c190GroupKey(cst.after, cfop.after, aliqIcms.after),
+      ]));
+      const preservedC190s = inv.c190Lines.filter(line => getCstInfo(line.fields[0])?.category === 'CSOSN'
+        && !changedGroups.has(c190GroupKey(line.fields[0], line.fields[1] || '', parseFloatSped(line.fields[2]))));
+      const preservedGroups = new Set(preservedC190s.map(line =>
+        c190GroupKey(line.fields[0], line.fields[1] || '', parseFloatSped(line.fields[2]))));
 
       for (const item of updatedC170s) {
-        const cst = (item.fields[8] || '090').trim();
-        const cfop = (item.fields[9] || '1102').trim();
+        const cst = item.fields[8].trim();
+        const cfop = item.fields[9].trim();
         const aliq = parseFloatSped(item.fields[12]);
         const vlItem = parseFloatSped(item.fields[5]);
         const vlDesc = parseFloatSped(item.fields[6]);
@@ -580,7 +498,8 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
         const netOpr = Math.max(0, vlItem - vlDesc);
 
         // Chave oficial de consolidação analítica C190: CST + CFOP + ALIQ
-        const key = `${cst}|${cfop}|${aliq.toFixed(2)}`;
+        const key = c190GroupKey(cst, cfop, aliq);
+        if (preservedGroups.has(key)) continue;
 
         // Preserva COD_OBS se existente no C190 original para o mesmo CST/CFOP
         const matchingOrigC190 = inv.c190Lines.find(orig => {
@@ -616,9 +535,10 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       // Garante balanceamento de VL_OPR com o VL_DOC do cabeçalho C100 (REGRA_C190_SOMA_VL_OPR)
       const vlDoc = parseFloatSped(inv.c100Line.fields[10]);
       const aggList = Array.from(c190Agg.values());
+      const preservedValue = preservedC190s.reduce((sum, line) => sum + parseFloatSped(line.fields[3]), 0);
 
-      if (vlDoc > 0) {
-        const cents = allocateSpedCents(vlDoc, aggList.map(group => group.vlOpr));
+      if (vlDoc > preservedValue) {
+        const cents = allocateSpedCents(vlDoc - preservedValue, aggList.map(group => group.vlOpr));
         cents?.forEach((amount, index) => { aggList[index].vlOpr = amount / 100; });
       }
 
@@ -639,7 +559,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           agg.codObs || '',
         ];
         generatedC190Lines.push({
-          id: Date.now() + Math.random() + c190GeneratedCount,
+          id: nextId++,
           lineNumber: 0,
           reg: 'C190',
           fields: f,
@@ -647,32 +567,30 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           parentId: inv.c100Line.id,
           parentDoc: inv.docNum,
         });
-        c190GeneratedCount++;
       }
 
-      newC190Map.set(inv.c100Line.id, generatedC190Lines);
+      const analytics = [...generatedC190Lines, ...preservedC190s];
+      newC190Map.set(inv.c100Line.id, analytics);
       totalC190Regenerated += generatedC190Lines.length;
 
       // Sincroniza o cabeçalho C100 com os C190 regenerados (Bases, ICMS, ICMS-ST, IPI)
-      const sumBcIcms = Math.round(generatedC190Lines.reduce((acc, l) => acc + parseFloatSped(l.fields[4]), 0) * 100) / 100;
-      const sumVlIcms = Math.round(generatedC190Lines.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0) * 100) / 100;
-      const sumBcIcmsSt = Math.round(generatedC190Lines.reduce((acc, l) => acc + parseFloatSped(l.fields[6]), 0) * 100) / 100;
-      const sumVlIcmsSt = Math.round(generatedC190Lines.reduce((acc, l) => acc + parseFloatSped(l.fields[7]), 0) * 100) / 100;
-      const sumVlIpi = Math.round(generatedC190Lines.reduce((acc, l) => acc + parseFloatSped(l.fields[9]), 0) * 100) / 100;
+      const sumField = (index: number) => formatFloatSped(analytics.reduce((sum, line) => sum + parseFloatSped(line.fields[index]), 0));
 
       const c100Fields = [...inv.c100Line.fields];
       while (c100Fields.length < 28) c100Fields.push('');
-      c100Fields[19] = formatFloatSped(sumBcIcms);
-      c100Fields[20] = formatFloatSped(sumVlIcms);
-      c100Fields[21] = formatFloatSped(sumBcIcmsSt);
-      c100Fields[22] = formatFloatSped(sumVlIcmsSt);
-      c100Fields[23] = formatFloatSped(sumVlIpi);
+      c100Fields[19] = sumField(4);
+      c100Fields[20] = sumField(5);
+      c100Fields[21] = sumField(6);
+      c100Fields[22] = sumField(7);
+      c100Fields[23] = sumField(9);
 
       modifiedC100Map.set(inv.c100Line.id, {
         ...inv.c100Line,
         fields: c100Fields,
         raw: `|C100|${c100Fields.join('|')}|`,
       });
+      if (inv.c190Lines.length > 0) invIcmsBefore = inv.c190Lines.reduce((sum, line) => sum + parseFloatSped(line.fields[5]), 0);
+      invIcmsAfter = analytics.reduce((sum, line) => sum + parseFloatSped(line.fields[5]), 0);
     }
 
     globalIcmsBefore += invIcmsBefore;
@@ -707,6 +625,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     diffIcms: globalIcmsAfter - globalIcmsBefore,
     totalIcmsBefore: globalIcmsBefore,
     totalIcmsAfter: globalIcmsAfter,
+    invoicesWithIncompleteItems,
   };
   if (modifiedInvoices.length === 0) return { lines, updatedLines: lines, modifiedInvoices, stats };
 
@@ -773,7 +692,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
   flushPendingC190();
 
   // Sincroniza a apuração do ICMS no registro E110 com os novos analíticos C190
-  const syncedE110 = syncE110WithAnaliticos(finalLines);
+  const syncedE110 = Math.abs(stats.diffIcms) >= 0.005 ? syncE110WithAnaliticos(finalLines) : finalLines;
 
   // Renumera
   const renumbered = syncedE110.map((l, idx) => ({
@@ -1186,7 +1105,7 @@ export function cleanUnused0150(lines: SpedLine[]): { updatedLines: SpedLine[]; 
  * Os registros duplicados são unificados somando-se os valores de VL_OPR, VL_BC_ICMS, VL_ICMS,
  * VL_BC_ICMS_ST, VL_ICMS_ST, VL_RED_BC e VL_IPI.
  */
-export function consolidateDuplicateC190(lines: SpedLine[], targetId?: number): {
+export function consolidateDuplicateC190(lines: SpedLine[], target?: number | ReadonlyMap<number, ReadonlySet<string>>): {
   updatedLines: SpedLine[];
   mergedCount: number;
 } {
@@ -1196,8 +1115,9 @@ export function consolidateDuplicateC190(lines: SpedLine[], targetId?: number): 
 
   while (i < lines.length) {
     const line = lines[i];
+    const targetGroups = typeof target === 'object' ? target.get(line.id) : undefined;
 
-    if (line.reg === 'C100' && (targetId === undefined || line.id === targetId)) {
+    if (line.reg === 'C100' && (target === undefined || line.id === target || targetGroups !== undefined)) {
       result.push(line);
       i++;
 
@@ -1230,22 +1150,23 @@ export function consolidateDuplicateC190(lines: SpedLine[], targetId?: number): 
       if (c190Lines.length <= 1) {
         noteLines.forEach(l => result.push(l));
       } else {
-        const c190GroupMap = new Map<string, SpedLine>();
+        const c190GroupIndexes = new Map<string, number>();
         const consolidatedC190s: SpedLine[] = [];
 
         for (const c190 of c190Lines) {
-          const cst = (c190.fields[0] || '').trim();
-          const cfop = (c190.fields[1] || '').trim();
-          const aliqVal = parseFloatSped(c190.fields[2]);
-          const aliq = formatFloatSped(aliqVal);
-          const key = `${cst}|${cfop}|${aliq}`;
+          const key = c190GroupKey(c190.fields[0] || '', c190.fields[1] || '', parseFloatSped(c190.fields[2]));
+          if (targetGroups && !targetGroups.has(key)) {
+            consolidatedC190s.push(c190);
+            continue;
+          }
+          const existingIndex = c190GroupIndexes.get(key);
 
-          if (!c190GroupMap.has(key)) {
-            c190GroupMap.set(key, c190);
+          if (existingIndex === undefined) {
+            c190GroupIndexes.set(key, consolidatedC190s.length);
             consolidatedC190s.push(c190);
           } else {
             mergedCount++;
-            const existing = c190GroupMap.get(key)!;
+            const existing = consolidatedC190s[existingIndex];
             const existingFields = [...existing.fields];
 
             while (existingFields.length < 11) existingFields.push('');
@@ -1265,8 +1186,9 @@ export function consolidateDuplicateC190(lines: SpedLine[], targetId?: number): 
               existingFields[10] = dupFields[10];
             }
 
-            existing.fields = existingFields;
-            existing.raw = `|C190|${existingFields.join('|')}|`;
+            consolidatedC190s[existingIndex] = {
+              ...existing, fields: existingFields, raw: `|C190|${existingFields.join('|')}|`,
+            };
           }
         }
 
@@ -1517,83 +1439,53 @@ export function consolidateDuplicateD730(lines: SpedLine[], targetId?: number): 
   return { updatedLines, mergedCount };
 }
 
-/**
- * Normaliza o CSOSN 102/202 (e quaisquer CSTs terminados em 02 ou 15 com alíquota zero)
- * para CST 900 no C170 e C190 de entrada em notas de aquisição (IND_OPER = 0),
- * sanando a advertência do PVA referente a alíquota em CST terminado em 02 ou 15.
- * Imediatamente consolida quaisquer registros C190 que ficarem com a mesma chave (CST, CFOP, ALIQ).
- */
-export function normalizeSimplesCst102(lines: SpedLine[]): { 
-  updatedLines: SpedLine[]; 
+export type SimplesCstDestination = '900' | '090';
+
+export function matchesSimplesIcmsRateWarning(indOper: string, cst: string, rate: number): boolean {
+  return indOper === '0' && (cst.endsWith('02') || cst.endsWith('15')) && rate <= 0;
+}
+
+/** Ajusta C170/C190 de entrada com a advertência de alíquota e reúne os C190 resultantes. */
+export function normalizeSimplesCst102(lines: SpedLine[], destination: SimplesCstDestination = '900'): {
+  updatedLines: SpedLine[];
   fixedCount: number;
   mergedDuplicates: number;
 } {
-  let fixedC170Count = 0;
-  let fixedC190Count = 0;
-  let currentIndOper = '0';
+  const changedGroups = new Map<number, Set<string>>();
+  let fixedCount = 0;
+  let invoice: SpedLine | undefined;
 
   const mappedLines = lines.map(line => {
     if (line.reg === 'C100') {
-      currentIndOper = (line.fields[0] || '0').trim();
+      invoice = line;
       return line;
     }
+    if (!CHILD_RECORDS_MAP.C100.includes(line.reg)) invoice = undefined;
+    if (!invoice || (line.reg !== 'C170' && line.reg !== 'C190')) return line;
 
-    if (line.reg === 'C170') {
-      const cst = (line.fields[8] || '').trim();
-      const aliqIcms = parseFloatSped(line.fields[12]);
-      const isTargetCst = 
-        cst === '102' || 
-        cst === '202' || 
-        cst === '302' || 
-        cst === '402' || 
-        cst === '502' || 
-        cst === '902' || 
-        ((cst.endsWith('02') || cst.endsWith('15')) && currentIndOper === '0');
+    const cstIndex = line.reg === 'C170' ? 8 : 0;
+    const rate = parseFloatSped(line.fields[line.reg === 'C170' ? 12 : 2]);
+    const cst = (line.fields[cstIndex] ?? '').trim();
+    if (!matchesSimplesIcmsRateWarning(invoice.fields[0]?.trim() ?? '', cst, rate)) return line;
 
-      if (isTargetCst && aliqIcms <= 0) {
-        const newFields = [...line.fields];
-        newFields[8] = '900';
-        fixedC170Count++;
-        return {
-          ...line,
-          fields: newFields,
-          raw: `|C170|${newFields.join('|')}|`,
-        };
-      }
-    } else if (line.reg === 'C190') {
-      const cst = (line.fields[0] || '').trim();
-      const aliqIcms = parseFloatSped(line.fields[2]);
-      const isTargetCst = 
-        cst === '102' || 
-        cst === '202' || 
-        cst === '302' || 
-        cst === '402' || 
-        cst === '502' || 
-        cst === '902' || 
-        ((cst.endsWith('02') || cst.endsWith('15')) && currentIndOper === '0');
-
-      if (isTargetCst && aliqIcms <= 0) {
-        const newFields = [...line.fields];
-        newFields[0] = '900';
-        fixedC190Count++;
-        return {
-          ...line,
-          fields: newFields,
-          raw: `|C190|${newFields.join('|')}|`,
-        };
-      }
+    const fields = [...line.fields];
+    fields[cstIndex] = destination;
+    fixedCount++;
+    if (line.reg === 'C190') {
+      const groups = changedGroups.get(invoice.id) ?? new Set<string>();
+      groups.add(c190GroupKey(destination, fields[1] || '', rate));
+      changedGroups.set(invoice.id, groups);
     }
-    return line;
+    return { ...line, fields, raw: '|' + line.reg + '|' + fields.join('|') + '|' };
   });
 
-  // Consolida duplicidades de C190 geradas pela conversão de 102/202 para 900
-  const consolidated = consolidateDuplicateC190(mappedLines);
-  const fixedCount = fixedC170Count > 0 ? fixedC170Count : fixedC190Count;
-
-  return { 
-    updatedLines: consolidated.updatedLines, 
+  if (!fixedCount) return { updatedLines: lines, fixedCount, mergedDuplicates: 0 };
+  if (!changedGroups.size) return { updatedLines: mappedLines, fixedCount, mergedDuplicates: 0 };
+  const consolidated = consolidateDuplicateC190(mappedLines, changedGroups);
+  return {
+    updatedLines: consolidated.updatedLines,
     fixedCount,
-    mergedDuplicates: consolidated.mergedCount 
+    mergedDuplicates: consolidated.mergedCount,
   };
 }
 
@@ -2105,7 +1997,7 @@ export function fixInvalid0200Cest(lines: SpedLine[]): {
 /**
  * Executa em lote a resolução de todos os erros e advertências do PVA
  */
-export function fixAllPvaReportErrors(lines: SpedLine[]): {
+export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstDestination | null = '900'): {
   updatedLines: SpedLine[];
   summary: string;
   stats: {
@@ -2152,8 +2044,9 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
   // 8. Corrige 0150 COD_MUN para os participantes remanescentes
   const res0150Mun = fixMissing0150Municipios(res0150Ie.updatedLines);
 
-  // 10. Normaliza CSOSN 102 para 900 no C170/C190 de entrada
-  const resNormCst = normalizeSimplesCst102(res0150Mun.updatedLines);
+  // 10. Usa o código escolhido para a correção de alíquota em entradas.
+  const resNormCst = simplesCst ? normalizeSimplesCst102(res0150Mun.updatedLines, simplesCst)
+    : { updatedLines: res0150Mun.updatedLines, fixedCount: 0, mergedDuplicates: 0 };
 
   // 11. Consolida registros C190 duplicados pertencentes ao mesmo documento C100 (chave CST, CFOP, ALIQ)
   const resConsolC190 = consolidateDuplicateC190(resNormCst.updatedLines);
@@ -2214,7 +2107,7 @@ export function fixAllPvaReportErrors(lines: SpedLine[]): {
   if (res0200.fixedCount > 0) partsSummary.push(`${res0200.fixedCount} TIPO_ITEM preenchido(s) no 0200`);
   if (res0150Mun.fixedCount > 0) partsSummary.push(`${res0150Mun.fixedCount} município(s) preenchido(s) no 0150`);
   if (resClean0150.removedCount > 0) partsSummary.push(`${resClean0150.removedCount} participante(s) órfão(s) removido(s)`);
-  if (resNormCst.fixedCount > 0) partsSummary.push(`${resNormCst.fixedCount} CST(s) 102/202 Simples ajustado(s) para 900`);
+  if (resNormCst.fixedCount > 0) partsSummary.push(`${resNormCst.fixedCount} registro(s) de entrada ajustado(s) para ${simplesCst}`);
   if (resWs.fixedCount > 0) partsSummary.push(`${resWs.fixedCount} produto(s) com espaços ajustados`);
 
   const summary = totalFixed > 0

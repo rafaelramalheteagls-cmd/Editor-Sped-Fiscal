@@ -602,9 +602,9 @@ export const PVA_RULES_CATALOG: Record<string, PvaRuleDefinition> = {
     officialMessage:
       'Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero).',
     guidance:
-      'No PVA, códigos de CST terminados em 02 ou 15 ativam a regra de validação de alíquota em entradas. Quando um item de aquisição é escriturado com CSOSN 102 ou 202 (Simples Nacional sem crédito) e alíquota 0,00, o PVA emite esta advertência ressaltando que optantes pelo Simples Nacional podem desconsiderá-la. Para eliminar completamente o aviso no PVA, padroniza-se o CST do C170 e C190 para 900.',
+      'A advertência é exibida para entradas com alíquota de ICMS igual ou inferior a zero e código terminado em 02 ou 15, incluindo 102 e 202. Confira com a contabilidade qual código deve ser adotado no arquivo.',
     solution:
-      'Trata-se de uma advertência oficial que não impede a transmissão. Para zerar o aviso no PVA, o editor normaliza o CST do item e do analítico C190 para 900 e unifica duplicidades.',
+      'No acerto automático, escolha 900 ou 090 conforme a orientação da contabilidade. O editor aplica o código escolhido aos registros C170 e C190 de entrada com a advertência e unifica os C190 que ficarem com a mesma chave.',
     category: 'DOCUMENTO_FISCAL'
   },
 

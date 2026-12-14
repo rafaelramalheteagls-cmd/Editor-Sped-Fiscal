@@ -17,6 +17,7 @@ import { SpedLine, ValidationIssue } from '../types';
 import { CST_ICMS_CATALOG } from '../lib/cstDatabase';
 import { PVA_RULES_CATALOG, PvaRuleDefinition, getPvaRule } from '../lib/pvaRulesCatalog';
 import { formatCurrencyBRL } from '../lib/spedParser';
+import type { SimplesCstDestination } from '../lib/spedFiscalSync';
 import { ActionMenu } from './ActionMenu';
 import { FiscalDialog } from './FiscalDialog';
 
@@ -29,6 +30,26 @@ export interface BatchCorrectionPreview {
   summary: string;
 }
 
+function SimplesCstChoice({ value, onChange }: {
+  value?: SimplesCstDestination;
+  onChange: (value: SimplesCstDestination) => void;
+}) {
+  return (
+    <fieldset className="space-y-2">
+      <legend className="mb-2 text-sm font-semibold">Código para os registros de entrada</legend>
+      <div className="fiscal-row">
+        {(['900', '090'] as const).map(code => (
+          <label key={code} className="fiscal-button">
+            <input type="radio" name="simples-cst-destination" value={code} checked={code === value}
+              onChange={() => onChange(code)} className="accent-(--accent)" />
+            <span><strong>{code}</strong> · {code === '900' ? 'Outros (Simples Nacional)' : 'Outras (CST com origem 0)'}</span>
+          </label>
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
 interface ValidationTabProps {
   issues: ValidationIssue[];
   onRevalidate: () => void;
@@ -39,7 +60,7 @@ interface ValidationTabProps {
   onFixMissing0150Municipios?: () => void;
   onFixD100ParticipantMismatch?: () => void;
   onCleanUnused0150?: () => void;
-  onNormalizeSimplesCst102?: () => void;
+  onNormalizeSimplesCst102?: (destination: SimplesCstDestination) => void;
   onFixC190VlOprBalance?: () => void;
   onConsolidateDuplicateC190?: () => void;
   onConsolidateDuplicateD190?: () => void;
@@ -51,7 +72,7 @@ interface ValidationTabProps {
   onFixInvalid0150Ie?: () => void;
   onFixInvalid0200Cest?: () => void;
   onFixAllPvaReportErrors: (preview: BatchCorrectionPreview) => void;
-  onPreviewBatch: () => BatchCorrectionPreview;
+  onPreviewBatch: (destination?: SimplesCstDestination) => BatchCorrectionPreview;
   onOpenUtilityModal?: () => void;
   onNavigateToRecord: (reg: string, lineNumber?: number) => void;
 }
@@ -99,6 +120,19 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   const [selectedPvaRule, setSelectedPvaRule] = useState<PvaRuleDefinition | null>(null);
 
   const [batchPreview, setBatchPreview] = useState<BatchCorrectionPreview | null>(null);
+  const [showSimplesCorrection, setShowSimplesCorrection] = useState(false);
+  const [simplesCst, setSimplesCst] = useState<SimplesCstDestination>();
+  const hasSimplesWarning = Boolean(onNormalizeSimplesCst102 &&
+    issues.some(issue => issue.canFix && issue.fixAction === 'normalize_simples_cst102'));
+  const openSimplesCorrection = () => {
+    setSelectedPvaRule(null);
+    setSimplesCst(undefined);
+    setShowSimplesCorrection(true);
+  };
+  const openBatchPreview = () => {
+    setSimplesCst(undefined);
+    setBatchPreview(onPreviewBatch());
+  };
   const count = { ALL: issues.length, ERRO: 0, ADVERTENCIA: 0, INFO: 0 };
   for (const issue of issues) count[issue.severity]++;
 
@@ -110,7 +144,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
     fix_missing_0150_municipios: onFixMissing0150Municipios,
     fix_d100_participant_mismatch: onFixD100ParticipantMismatch,
     clean_unused_0150: onCleanUnused0150,
-    normalize_simples_cst102: onNormalizeSimplesCst102,
+    normalize_simples_cst102: onNormalizeSimplesCst102 ? openSimplesCorrection : undefined,
     consolidate_c190_duplicates: onConsolidateDuplicateC190,
     consolidate_d190_duplicates: onConsolidateDuplicateD190,
     consolidate_d730_duplicates: onConsolidateDuplicateD730,
@@ -122,7 +156,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
     fix_invalid_0150_ie: onFixInvalid0150Ie,
     fix_invalid_0200_cest: onFixInvalid0200Cest,
     convert_utility_to_c500: onOpenUtilityModal,
-    fix_all_pva_errors: () => setBatchPreview(onPreviewBatch()),
+    fix_all_pva_errors: openBatchPreview,
   };
   const severityLabels = { ALL: 'Todas', ERRO: 'Erros', ADVERTENCIA: 'Advertências', INFO: 'Informativos' } as const;
   const severityStyle = { ERRO: 'fiscal-error', ADVERTENCIA: 'fiscal-warning', INFO: 'fiscal-muted' };
@@ -202,7 +236,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
             </>}</ActionMenu>
             <button type="button" className="fiscal-button" onClick={onRevalidate}>Revalidar</button>
             {canReviewBatch && <button type="button" className="fiscal-button fiscal-primary"
-              onClick={() => setBatchPreview(onPreviewBatch())}>Revisar correções em lote</button>}
+              onClick={openBatchPreview}>Revisar correções em lote</button>}
           </div>
         </div>
       </header>
@@ -240,7 +274,8 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                   </button>}
                   {groupFix && <button type="button" className="fiscal-button" onClick={() => groupFix()}>
                     {first.fixAction === 'convert_utility_to_c500' ? 'Revisar conversão' :
-                      first.fixAction === 'fix_all_pva_errors' ? 'Revisar correções em lote' : 'Aplicar correção ao arquivo'}
+                      first.fixAction === 'fix_all_pva_errors' ? 'Revisar correções em lote' :
+                        first.fixAction === 'normalize_simples_cst102' ? 'Escolher código para correção' : 'Aplicar correção ao arquivo'}
                   </button>}
                 </div>
                 {group.map(issue => {
@@ -275,21 +310,49 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
         })}
       </div>
 
+      {showSimplesCorrection && (
+        <FiscalDialog label="Corrigir CST ou CSOSN de entrada" onClose={() => setShowSimplesCorrection(false)}>
+          <div className="fiscal-dialog-panel batch-review">
+            <div className="fiscal-dialog-header"><h2 className="font-semibold">Corrigir CST ou CSOSN de entrada</h2></div>
+            <div className="p-4 space-y-3">
+              <p className="text-sm fiscal-muted">O código escolhido será aplicado aos C170 e C190 com esta advertência no arquivo aberto.</p>
+              <SimplesCstChoice value={simplesCst} onChange={setSimplesCst} />
+            </div>
+            <div className="fiscal-dialog-footer fiscal-row justify-end">
+              <button type="button" className="fiscal-button" onClick={() => setShowSimplesCorrection(false)}>Cancelar</button>
+              <button type="button" className="fiscal-button fiscal-primary" disabled={!simplesCst}
+                onClick={() => {
+                  if (!simplesCst) return;
+                  onNormalizeSimplesCst102?.(simplesCst);
+                  setShowSimplesCorrection(false);
+                }}>Aplicar correção</button>
+            </div>
+          </div>
+        </FiscalDialog>
+      )}
+
       {batchPreview && (
         <FiscalDialog label="Prévia das correções em lote" onClose={() => setBatchPreview(null)}>
           <div className="fiscal-dialog-panel batch-review">
             <div className="fiscal-dialog-header"><h2 className="font-semibold">Prévia das correções em lote</h2></div>
             <div className="p-4 space-y-3">
+              {hasSimplesWarning && <SimplesCstChoice value={simplesCst} onChange={destination => {
+                setSimplesCst(destination);
+                setBatchPreview(onPreviewBatch(destination));
+              }} />}
               {batchPreview.changes.length ? <>
                 <p className="text-sm">Pendências antes: <strong>{batchPreview.before}</strong> · Depois: <strong>{batchPreview.after}</strong></p>
                 <ul className="overview-rank">{batchPreview.changes.map(change => (
                   <li key={change.label}><span>{change.label}</span><strong className="tabular-nums">{change.count}</strong></li>
                 ))}</ul>
-              </> : <p className="text-sm">Nenhuma alteração disponível para aplicação em lote.</p>}
+              </> : <p className="text-sm">{hasSimplesWarning && !simplesCst
+                ? 'Escolha um código para calcular a prévia.'
+                : 'Nenhuma alteração disponível para aplicação em lote.'}</p>}
             </div>
             <div className="fiscal-dialog-footer fiscal-row justify-end">
               <button type="button" className="fiscal-button" onClick={() => setBatchPreview(null)}>Cancelar</button>
-              {batchPreview.changes.length > 0 && <button type="button" className="fiscal-button fiscal-primary"
+              {(batchPreview.changes.length > 0 || hasSimplesWarning) && <button type="button" className="fiscal-button fiscal-primary"
+                disabled={!batchPreview.changes.length || (hasSimplesWarning && !simplesCst)}
                 onClick={() => { setBatchPreview(null); onFixAllPvaReportErrors(batchPreview); }}>Aplicar correções</button>}
             </div>
           </div>
@@ -364,7 +427,12 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
               </div>
             </div>
 
-            <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/80 flex items-center justify-end">
+            <div className="fiscal-dialog-footer fiscal-row justify-end">
+              {selectedPvaRule.id === 'REGRA_ALIQ_ICMS_C170_SIMPLES' && hasSimplesWarning && (
+                <button type="button" className="fiscal-button fiscal-primary" onClick={openSimplesCorrection}>
+                  Escolher código para correção
+                </button>
+              )}
               <button
                 onClick={() => setSelectedPvaRule(null)}
                 className="px-4 py-1.5 rounded-md bg-slate-900 dark:bg-slate-800 text-white font-medium hover:bg-slate-800 dark:hover:bg-slate-700 transition cursor-pointer"

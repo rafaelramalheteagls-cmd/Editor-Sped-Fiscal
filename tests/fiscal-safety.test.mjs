@@ -20,7 +20,7 @@ const {
 const { recalculateAllSpedTotalizers } = await vite.ssrLoadModule('/src/lib/spedExporter.ts');
 const {
   applyFiscalSync, syncE110WithAnaliticos, fixD100ParticipantMismatch, cleanUnused0150,
-  fixMissing0150Municipios, fixC190VlOprBalance,
+  fixMissing0150Municipios, fixC190VlOprBalance, normalizeSimplesCst102, fixAllPvaReportErrors,
 } = await vite.ssrLoadModule('/src/lib/spedFiscalSync.ts');
 const { reconcileAccountingPdfWithSped, applyBatchReconciliationFixes, applyReconciliationFixToDoc } =
   await vite.ssrLoadModule('/src/lib/fiscalReconciler.ts');
@@ -428,13 +428,141 @@ test('o assistente preserva uma alíquota de 0% e preenche apenas quando altera 
   fields[9] = '1102';
   fields[11] = fields[12] = fields[13] = '0,00';
   const build = () => lines.map(line => line === first ? { ...first, fields, raw: '|C170|' + fields.join('|') + '|' } : line);
-  const options = { indOper: '0', scope: 'SELECTED_INVOICE', selectedInvoiceId: invoice.id, adjustCfopSt: true, defaultAliq00: 0 };
+  const options = { indOper: '0', scope: 'SELECTED_INVOICE', selectedInvoiceId: invoice.id, adjustCfopSt: true };
   assert.deepEqual(applyFiscalSync(build(), options).updatedLines.find(line => line.id === first.id).fields.slice(11, 14),
     ['0,00', '0,00', '0,00']);
   fields[9] = '1403';
   const adjusted = applyFiscalSync(build(), options).updatedLines.find(line => line.id === first.id);
   assert.equal(adjusted.fields[9], '1102');
-  assert.deepEqual(adjusted.fields.slice(11, 14), ['100,00', '0,00', '0,00']);
+  assert.deepEqual(adjusted.fields.slice(11, 14), ['0,00', '0,00', '0,00']);
+  const withRate = rate => applyFiscalSync(build(), { ...options, fillMissingOwnIcms: true, defaultAliq00: rate })
+    .updatedLines.find(line => line.id === first.id).fields.slice(11, 14);
+  assert.deepEqual(withRate(0), ['0,00', '0,00', '0,00']);
+  assert.deepEqual(withRate(18), ['100,00', '18,00', '18,00']);
+  fields[8] = '020';
+  assert.deepEqual(withRate(18), ['0,00', '0,00', '0,00']);
+});
+
+test('o ajuste preserva 500 com CFOP de ST ou uso e consumo em itens e analíticos', () => {
+  const { lines } = parseSpedContent(sample);
+  const invoice = lines.find(line => line.reg === 'C100');
+  const item = lines.find(line => line.reg === 'C170' && line.parentId === invoice.id);
+  const analytic = lines.find(line => line.reg === 'C190' && line.parentId === invoice.id);
+  const options = {
+    scope: 'SELECTED_INVOICE', selectedInvoiceId: invoice.id, indOper: '0',
+    reconcileCst: true, adjustCfopSt: true, fillMissingOwnIcms: true, defaultAliq00: 18,
+    zeroUsoConsumo: true, usoConsumoCstMode: 'SET_090',
+  };
+  for (const cfop of ['1403', '1407', '2403', '2407']) {
+    const itemFields = [...item.fields];
+    itemFields.splice(8, 6, '500', cfop, '', '0,00', '0,00', '0,00');
+    const analyticFields = ['500', cfop, '', '100,00', '', '', '', '', '', '', 'OBS1'];
+    const c170 = { ...item, fields: itemFields, raw: '|C170|' + itemFields.join('|') + '|' };
+    const c190 = { ...analytic, fields: analyticFields, raw: '|C190|' + analyticFields.join('|') + '|' };
+    for (const data of [[invoice, c170, c190], [invoice, c190]]) {
+      const result = applyFiscalSync(data, options);
+      assert.equal(result.updatedLines, data);
+      assert.equal(result.stats.diffIcms, 0);
+    }
+  }
+});
+
+test('a prévia detalha o ajuste direto no C190 e preserva os valores analíticos dos demais registros', () => {
+  const { lines } = parseSpedContent(sample);
+  const invoice = lines.find(line => line.reg === 'C100');
+  const fields = ['000', '1403', '', '100,00', '', '', '11,00', '1,00', '', '12,00', 'OBS1'];
+  const regular = { id: 501, lineNumber: 2, reg: 'C190', fields, raw: '|C190|' + fields.join('|') + '|' };
+  const protectedFields = ['500', '1407', '', '100,00', '', '', '', '', '', '', 'OBS2'];
+  const protectedRow = { ...regular, id: 502, lineNumber: 3, fields: protectedFields, raw: '|C190|' + protectedFields.join('|') + '|' };
+  const result = applyFiscalSync([{ ...invoice, lineNumber: 1 }, regular, protectedRow], {
+    scope: 'ALL', indOper: '0', adjustCfopSt: true, fillMissingOwnIcms: true, defaultAliq00: 18,
+  });
+  const changed = result.modifiedInvoices[0].modifiedItems[0];
+  assert.equal(changed.record, 'C190');
+  assert.deepEqual(changed.cfop, { before: '1403', after: '1102', changed: true });
+  assert.deepEqual(result.updatedLines[1].fields.slice(2), fields.slice(2));
+  assert.equal(result.updatedLines[2].raw, protectedRow.raw);
+  assert.equal(result.stats.c190Regenerated, 1);
+});
+
+test('um ajuste em outro item da nota preserva o analítico 500 e o ICMS do ativo imobilizado', () => {
+  const { lines } = parseSpedContent(sample);
+  const invoice = lines.find(line => line.reg === 'C100');
+  const item = lines.find(line => line.reg === 'C170' && line.parentId === invoice.id);
+  const fields = [...invoice.fields];
+  fields[10] = '300,00';
+  const newItem = (id, classification, cfop, base, rate, tax) => {
+    const itemFields = [...item.fields];
+    itemFields.splice(5, 2, '100,00', '0,00');
+    itemFields.splice(8, 6, classification, cfop, '', base, rate, tax);
+    return { ...item, id, fields: itemFields, raw: '|C170|' + itemFields.join('|') + '|' };
+  };
+  const protectedItem = newItem(502, '500', '1407', '', '', '');
+  const assetItem = newItem(503, '000', '1551', '100,00', '18,00', '18,00');
+  const protectedAnalyticFields = ['500', '1407', '', '110,00', '', '', '20,00', '2,00', '', '', 'OBS'];
+  const protectedAnalytic = { id: 504, lineNumber: 5, reg: 'C190', fields: protectedAnalyticFields,
+    parentId: invoice.id, raw: '|C190|' + protectedAnalyticFields.join('|') + '|' };
+  const source = [{ ...invoice, fields }, newItem(501, '000', '1403', '', '', ''), protectedItem, assetItem, protectedAnalytic];
+  const result = applyFiscalSync(source, { scope: 'ALL', indOper: '0', adjustCfopSt: true, zeroUsoConsumo: true, usoConsumoCstMode: 'SET_090' });
+  assert.deepEqual(result.modifiedInvoices[0].modifiedItems.map(detail => detail.lineId), [501]);
+  for (const record of [protectedItem, assetItem, protectedAnalytic]) {
+    assert.equal(result.updatedLines.find(line => line.id === record.id).raw, record.raw);
+  }
+  const analytics = result.updatedLines.filter(line => line.reg === 'C190');
+  assert.equal(analytics.filter(line => line.fields[0] === '500').length, 1);
+  assert.equal(analytics.reduce((sum, line) => sum + Number(line.fields[3].replace(',', '.')), 0), 300);
+});
+
+test('o ajuste deixa notas com itens incompletos fora da regeneração do C190', () => {
+  const { lines } = parseSpedContent(sample);
+  const invoice = lines.find(line => line.reg === 'C100');
+  const item = lines.find(line => line.reg === 'C170' && line.parentId === invoice.id);
+  const fields = [...item.fields];
+  fields[9] = '';
+  const input = [invoice, { ...item, fields }];
+  const result = applyFiscalSync(input, { scope: 'ALL', indOper: '0', adjustCfopSt: true });
+  assert.equal(result.updatedLines, input);
+  assert.equal(result.stats.invoicesWithIncompleteItems, 1);
+});
+
+test('a correção de alíquota aplica 900 ou 090 em C170 e C190 de entrada sem alterar o original', () => {
+  const { lines } = parseSpedContent(sample);
+  const entry = lines.find(line => line.reg === 'C100');
+  const item = lines.find(line => line.reg === 'C170' && line.parentId === entry.id);
+  const outbound = { ...entry, id: 600, fields: entry.fields.map((field, i) => i === 0 ? '1' : field) };
+  const makeItem = (id, cst, rate) => {
+    const fields = item.fields.map((field, i) => i === 8 ? cst : i === 12 ? rate : field);
+    return { ...item, id, fields, raw: '|C170|' + fields.join('|') + '|' };
+  };
+  const makeAnalytic = (id, cst, value, cfop = '1102') => {
+    const fields = [cst, cfop, '0,00', value, '0,00', '0,00', '0,00', '0,00', '0,00', '0,00', ''];
+    return { id, lineNumber: id, reg: 'C190', fields, raw: '|C190|' + fields.join('|') + '|' };
+  };
+  const records = [entry, makeItem(511, '102', '0,00'), makeItem(512, '215', '0,00'), makeItem(513, '102', '1,00'),
+    makeAnalytic(521, '090', '30,00'), makeAnalytic(522, '900', '40,00'), makeAnalytic(523, '202', '10,00'),
+    makeAnalytic(524, '115', '20,00'), makeAnalytic(525, '000', '15,00'), makeAnalytic(526, '000', '15,00'),
+    outbound, makeItem(601, '102', '0,00'), makeAnalytic(602, '202', '10,00')];
+  const original = structuredClone(records);
+  for (const [code, amount] of [['090', '60,00'], ['900', '70,00']]) {
+    const result = normalizeSimplesCst102(records, code);
+    const find = id => result.updatedLines.find(line => line.id === id);
+    assert.equal(result.fixedCount, 4);
+    assert.equal(result.mergedDuplicates, 2);
+    assert.deepEqual([find(511).fields[8], find(512).fields[8], find(513).fields[8]], [code, code, '102']);
+    assert.deepEqual([find(601).fields[8], find(602).fields[0]], ['102', '202']);
+    assert.deepEqual(find(code === '090' ? 521 : 522).fields.slice(0, 4), [code, '1102', '0,00', amount]);
+    assert.deepEqual([find(525).fields[3], find(526).fields[3]], ['15,00', '15,00']);
+    assert.equal(normalizeSimplesCst102(result.updatedLines, code).updatedLines, result.updatedLines);
+  }
+  assert.deepEqual(records, original);
+
+  const batchWithoutChoice = fixAllPvaReportErrors(structuredClone(records), null);
+  assert.equal(batchWithoutChoice.stats.normalizedCst102, 0);
+  assert.equal(batchWithoutChoice.updatedLines.find(line => line.id === 511).fields[8], '102');
+  const batch090 = fixAllPvaReportErrors(structuredClone(records), '090');
+  assert.equal(batch090.stats.normalizedCst102, 4);
+  assert.equal(batch090.updatedLines.find(line => line.id === 511).fields[8], '090');
+  assert.match(batch090.summary, /ajustado\(s\) para 090/);
 });
 
 test('a correção do CT-e só vincula um 0150 existente, com chave válida e cadastro único', () => {

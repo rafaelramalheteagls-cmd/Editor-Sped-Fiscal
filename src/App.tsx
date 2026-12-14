@@ -71,6 +71,7 @@ import {
   fixInvalid0200Cest,
   fixAllPvaReportErrors
 } from './lib/spedFiscalSync';
+import type { SimplesCstDestination } from './lib/spedFiscalSync';
 
 const APP_SECTIONS = {
   dashboard: 'Visão geral',
@@ -526,13 +527,12 @@ export const App: React.FC = () => {
     }
   };
 
-  // PVA Fix: Normalize Simples CST 102/202 to 900
-  const handleNormalizeSimplesCst102 = () => {
-    const { updatedLines, fixedCount } = normalizeSimplesCst102(lines);
+  const handleNormalizeSimplesCst102 = (destination: SimplesCstDestination) => {
+    const { updatedLines, fixedCount } = normalizeSimplesCst102(lines, destination);
     if (fixedCount > 0) {
-      commitLines(updatedLines, `${fixedCount} item(ns) com CST 102/202 (Simples Nacional) ajustados para CST 900.`);
+      commitLines(updatedLines, `${fixedCount} registro(s) C170/C190 de entrada ajustado(s) para ${destination}.`);
     } else {
-      showToast('Nenhum item com CST 102/202 pendente de ajuste.', 'info');
+      showToast('Nenhum registro com essa advertência está pendente de ajuste.', 'info');
     }
   };
 
@@ -620,9 +620,9 @@ export const App: React.FC = () => {
     commitSyncedLines(preview.updatedLines, preview.summary);
   };
 
-  const previewBatchCorrections = (): BatchCorrectionPreview => {
+  const previewBatchCorrections = (simplesCst?: SimplesCstDestination): BatchCorrectionPreview => {
     const draft = lines.map(line => ({ ...line, fields: [...line.fields] }));
-    const { updatedLines, summary, stats } = fixAllPvaReportErrors(draft);
+    const { updatedLines, summary, stats } = fixAllPvaReportErrors(draft, simplesCst ?? null);
     const labels: Record<Exclude<keyof typeof stats, 'totalFixed'>, string> = {
       healedMojibake: 'Registros com caracteres reparados',
       fixedFieldLengths: 'Campos ajustados ao limite do leiaute',
@@ -632,7 +632,7 @@ export const App: React.FC = () => {
       fixed0150Mun: 'Municípios preenchidos (0150)',
       removedUnused0150: 'Participantes sem referência removidos (0150)',
       fixedD100Part: 'Vínculos de transportadora ajustados (D100)',
-      normalizedCst102: 'CSTs do Simples Nacional normalizados',
+      normalizedCst102: `Registros C170/C190 de entrada ajustados para ${simplesCst}`,
       consolidatedC190: 'Duplicidades C190 unificadas',
       consolidatedD190: 'Duplicidades D190 unificadas',
       consolidatedD730: 'Duplicidades D730 unificadas',
@@ -882,6 +882,7 @@ export const App: React.FC = () => {
 
           {activeTab === 'validacao' && (
             <ValidationTab
+              key={currentSpedSession}
               issues={validationIssues}
               onRevalidate={() => {
                 showToast('Validação atualizada!', 'info');
