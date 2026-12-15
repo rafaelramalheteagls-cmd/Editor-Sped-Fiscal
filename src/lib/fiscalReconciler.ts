@@ -414,7 +414,11 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           cnpjNormalizado,
           ownIssueParticipantId,
           verifiedKeyModel,
-          nomeParticipante: (isOwnIssue ? header?.fields[4] : partInfo?.nome) || `Participante ${codPart}`,
+          nomeParticipante:
+            (indOper === '0' && isOwnIssue
+              ? header?.fields[4]
+              : partInfo?.nome || (isOwnIssue ? header?.fields[4] : undefined)) ||
+            (indOper === '1' && !codPart ? 'Consumidor Final' : `Participante ${codPart}`),
           uf: resolvedUf,
           serie,
           serieNormalizada: normalizeSerie(serie),
@@ -545,7 +549,7 @@ function findSeriesReviewMatches(
   }
 
   // Este leiaute usa NFE também para notas eletrônicas de energia.
-  const pdfModels: Record<string, string[]> = { NFE: ['55', '66'], NF3E: ['66'], CTE: ['57'], CTEOS: ['67'] };
+  const pdfModels: Record<string, string[]> = { NFE: ['55', '66'], NVCE: ['65'], NFCE: ['65'], NF3E: ['66'], CTE: ['57'], CTEOS: ['67'] };
   const byNumber = new Map<string, SpedExtractedDoc[]>();
   for (const doc of spedDocs) {
     if (!doc.verifiedKeyModel || doc.isCancelled || reserved.has(doc.lineId)) continue;
@@ -743,7 +747,7 @@ export function reconcileAccountingPdfWithSped(
   const ambiguousSpedIds = new Set<number>();
   const documents: ReconciledDocument[] = [];
   const seriesReview = headerChecks.cnpjMatches && headerChecks.periodoMatches
-    && pdfReport.header.layoutVariant === 'LANDSCAPE_P1A'
+    && (pdfReport.header.layoutVariant === 'LANDSCAPE_P1A' || pdfReport.header.layoutVariant === 'LANDSCAPE_P2A')
     ? findSeriesReviewMatches(pdfDocs, spedDocs, spedByKey)
     : new Map<string, SpedExtractedDoc>();
 

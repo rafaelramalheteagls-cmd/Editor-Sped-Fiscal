@@ -861,3 +861,128 @@ test('diferença entre o cabeçalho e o analítico do SPED tem classificação p
   assert.equal(external.kpis.valueMismatchCount, 1);
   assert.ok(external.documents[0].discrepancies.some(message => message.includes('Diferença dentro do SPED')));
 });
+
+test('o registro de saídas Modelo P2/A lê lançamentos, resumo CFOP e demonstrativo por UF de destino', async () => {
+  const { lines, metadata } = parseSpedContent(sample);
+  const opening = lines.find(line => line.reg === '0000').raw;
+  const part = lines.find(line => line.reg === '0150');
+  const sampleC100 = lines.find(line => line.reg === 'C100');
+  const buildOutbound = (mod, ser, num, vlDoc, bc, icms, cfops) => {
+    const f = [...sampleC100.fields];
+    f[0] = '1';
+    f[1] = '0';
+    f[2] = mod === '65' ? '' : part.fields[0];
+    f[3] = mod;
+    f[4] = '00';
+    f[5] = ser;
+    f[6] = num;
+    f[7] = '';
+    f[8] = '03042026';
+    f[9] = '03042026';
+    f[10] = vlDoc;
+    f[19] = bc;
+    f[20] = icms;
+    return [
+      '|C100|' + f.join('|') + '|',
+      ...cfops.map(([cfop, aliq, opr, b, imp]) => `|C190|000|${cfop}|${aliq}|${opr}|${b}|${imp}|0,00|0,00|0,00|0,00||`),
+    ];
+  };
+  const spedLines = parseSpedContent([
+    opening,
+    part.raw,
+    ...buildOutbound('55', '1', '338461', '653,00', '420,00', '71,40', [
+      ['5102', '17,00', '420,00', '420,00', '71,40'],
+      ['5405', '0,00', '233,00', '0,00', '0,00'],
+    ]),
+    ...buildOutbound('65', '0', '379356', '22,85', '22,85', '3,87', [
+      ['5102', '17,00', '22,85', '22,85', '3,87'],
+    ]),
+  ].join('\n')).lines;
+
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  const toPdfY = topDownY => 595 - topDownY;
+  const drawHeaders = (folha) => {
+    doc.setFontSize(6);
+    doc.text('MODELO P2/A', 746, toPdfY(561));
+    doc.text('R E G I S T R O   D E   S A Í D A S', 270, toPdfY(542));
+    doc.text('Folha:', 731, toPdfY(546));
+    doc.text(folha, 756, toPdfY(545));
+    doc.text('Contribuinte:', 95, toPdfY(518));
+    doc.text(metadata.razaoSocial, 147, toPdfY(519));
+    doc.text(metadata.cnpj.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5'), 521, toPdfY(519));
+    doc.text('ABRIL/2026', 522, toPdfY(505));
+    for (const [x, y, label] of [
+      [77, 455, 'Espécie'], [103, 456, 'Série-SSer.'], [141, 455, 'N. Inicial'], [167, 455, '/'], [175, 455, 'N. Final'],
+      [208, 456, 'Dia'], [221, 459, 'UF'], [220, 452, 'Dest'], [244, 461, 'Contábil'], [282, 487, 'Codificação'],
+      [302, 461, 'Fiscal'], [342, 453, 'Base de Cálculo'], [402, 462, 'Alíquota'], [441, 447, 'Debitado'],
+      [475, 447, 'Não Tributadas'], [524, 455, 'Outras'], [661, 466, 'Observações'],
+    ]) doc.text(label, x, toPdfY(y));
+  };
+
+  drawHeaders('000001');
+  for (const [x, y, val] of [
+    [183, 433, 'De Transporte'], [251, 433, '999,99'], [380, 432, '999,99'],
+    [80, 417, 'NF-E'], [113, 417, '1'], [134, 417, '0000338461'], [172, 417, '0000338461'], [209, 417, '03'], [221, 417, 'SP'],
+    [258, 417, '420,00'], [282, 417, '0000'], [305, 417, '5102'], [383, 417, '420,00'], [408, 417, '17,0000'],
+    [457, 417, '71,40'], [503, 417, '0,00'], [545, 417, '0,00'],
+    [80, 410, 'NF-E'], [113, 410, '1'], [134, 410, '0000338461'], [172, 410, '0000338461'], [209, 410, '03'], [221, 410, 'SP'],
+    [258, 410, '233,00'], [282, 410, '0001'], [305, 410, '5405'], [389, 410, '0,00'], [410, 410, '0,0000'],
+    [460, 410, '0,00'], [503, 410, '0,00'], [540, 410, '233,00'],
+    [78, 395, 'NVC-E'], [113, 395, '0'], [134, 395, '0000379356'], [172, 395, '0000379356'], [209, 395, '03'], [221, 395, 'SP'],
+    [261, 395, '22,85'], [282, 395, '0000'], [305, 395, '5102'], [386, 395, '22,85'], [408, 395, '17,0000'],
+    [460, 395, '3,87'], [503, 395, '0,00'], [545, 395, '0,00'],
+    [178, 300, 'TOTAL GERAL'], [246, 300, '675,85'], [375, 299, '442,85'], [448, 299, '75,27'], [504, 299, '0,00'], [540, 299, '233,00'],
+  ]) doc.text(val, x, toPdfY(y));
+
+  doc.addPage();
+  drawHeaders('000002');
+  doc.text('RESUMO MENSAL DE OPERAÇÕES E PRESTAÇÕES POR CÓDIGO FISCAL', 277, toPdfY(425));
+  for (const [x, y, val] of [
+    [82, 409, 'Código Fiscal'], [445, 408, 'Valor Contábil'], [517, 408, 'Base de Cálculo'],
+    [584, 408, 'Imposto Debitado'], [655, 409, 'Isentas/Não Tributadas'], [747, 408, 'Outras'],
+    [94, 386, '5102 - Venda de mercadoria'], [457, 386, '442,85'], [533, 386, '442,85'], [610, 386, '75,27'], [700, 386, '0,00'], [744, 386, '0,00'],
+    [94, 376, '5405 - Venda com ST'], [457, 376, '233,00'], [552, 376, '0,00'], [626, 376, '0,00'], [700, 376, '0,00'], [740, 376, '233,00'],
+    [351, 255, 'TOTAL GERAL'], [452, 256, '675,85'], [533, 256, '442,85'], [610, 256, '75,27'], [700, 256, '0,00'], [740, 256, '233,00'],
+  ]) doc.text(val, x, toPdfY(y));
+
+  doc.addPage();
+  drawHeaders('000003');
+  doc.text('DEMONSTRATIVO POR ESTADO DE DESTINO DA MERCADORIA OU DA PRESTAÇÃO DO SERVIÇO', 221, toPdfY(422));
+  for (const [x, y, val] of [
+    [277, 404, 'UF'], [371, 404, 'Valor Contábil'], [456, 404, 'Base de Cálculo'], [549, 405, 'Imposto Retido'],
+    [322, 386, 'OPERAÇÕES REALIZADAS COM CONTRIBUINTES'],
+    [276, 375, 'MG'], [391, 375, '100,00'], [488, 375, '50,00'], [588, 375, '0,00'],
+    [276, 260, 'TOTAIS'], [387, 261, '100,00'], [482, 261, '50,00'], [588, 261, '0,00'],
+  ]) doc.text(val, x, toPdfY(y));
+
+  doc.addPage();
+  drawHeaders('000004');
+  doc.text('DEMONSTRATIVO POR ESTADO DE DESTINO DA MERCADORIA OU DA PRESTAÇÃO DO SERVIÇO', 220, toPdfY(420));
+  for (const [x, y, val] of [
+    [276, 402, 'UF'], [370, 402, 'Valor Contábil'], [455, 402, 'Base de Cálculo'], [572, 402, 'Imposto'],
+    [310, 385, 'OPERAÇÕES REALIZADAS COM NÃO CONTRIBUINTES'],
+    [275, 358, 'MG'], [391, 358, '50,00'], [488, 358, '25,00'], [588, 358, '0,00'],
+    [277, 284, 'TOTAIS'], [387, 285, '50,00'], [482, 285, '25,00'], [588, 285, '0,00'],
+  ]) doc.text(val, x, toPdfY(y));
+
+  const report = await parseAccountingPdf(doc.output('arraybuffer'), 'saidas-p2a.pdf');
+  assert.equal(report.header.modelType, 'P2A_SAIDAS');
+  assert.equal(report.header.layoutVariant, 'LANDSCAPE_P2A');
+  assert.equal(report.header.mesAno, '04/2026');
+  assert.equal(report.entries.length, 3);
+  assert.equal(report.detailTotalsCheck, 'MATCH');
+  assert.deepEqual(report.warnings, []);
+  assert.deepEqual(report.cfopTotals, {
+    valorContabil: 675.85, baseCalculo: 442.85, impostoCreditado: 75.27, isentas: 0, outras: 233,
+  });
+  assert.deepEqual(report.ufSummary, [
+    { uf: 'MG', valorContabil: 150, baseCalculo: 75, outras: 0, impostoRetido: 0 },
+  ]);
+  assert.deepEqual(report.ufTotals, { valorContabil: 150, baseCalculo: 75, outras: 0, impostoRetido: 0 });
+
+  const reconciliation = reconcileAccountingPdfWithSped(report, spedLines);
+  assert.equal(reconciliation.canApplyCorrections, true);
+  assert.equal(reconciliation.kpis.pdfDocCount, 2);
+  assert.equal(reconciliation.kpis.matchCount, 2);
+  assert.equal(reconciliation.kpis.divergentCount, 0);
+});

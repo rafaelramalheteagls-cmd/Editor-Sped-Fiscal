@@ -11,7 +11,11 @@ if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
 }
 
 export type AccountingPdfModelType = 'P1A_ENTRADAS' | 'P2A_SAIDAS';
-export type AccountingPdfLayoutVariant = 'LANDSCAPE_P1A' | 'LANDSCAPE_SEPARATE_TAX_COLUMNS' | 'PORTRAIT_P1_P2';
+export type AccountingPdfLayoutVariant =
+  | 'LANDSCAPE_P1A'
+  | 'LANDSCAPE_P2A'
+  | 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+  | 'PORTRAIT_P1_P2';
 
 export interface AccountingPdfHeader {
   modelType: AccountingPdfModelType;
@@ -240,6 +244,15 @@ function detectLayoutVariant(
     return 'PORTRAIT_P1_P2';
   }
 
+  if (
+    pageWidth > pageHeight &&
+    (compact.includes('MODELOP2/A') ||
+      ((compact.includes('REGISTRODESAIDAS') || compact.includes('REGISTRODESAÍDAS')) &&
+        (compact.includes('N.INICIAL') || compact.includes('UFDEST'))))
+  ) {
+    return 'LANDSCAPE_P2A';
+  }
+
   return 'LANDSCAPE_P1A';
 }
 
@@ -261,8 +274,9 @@ function detectModelFromFirstPage(items: PositionedTextItem[]): AccountingPdfMod
 function extractHeaderFromPage(
   items: PositionedTextItem[],
   modelType: AccountingPdfModelType,
-  separateTaxColumns = false,
+  layoutVariant: 'LANDSCAPE_P1A' | 'LANDSCAPE_P2A' | 'LANDSCAPE_SEPARATE_TAX_COLUMNS' = 'LANDSCAPE_P1A',
 ): Partial<AccountingPdfHeader> & { folha?: string } {
+  const separateTaxColumns = layoutVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS';
   const headerItems = items.filter(it => it.y >= 490);
   let razaoSocial = '';
   let cnpj = '';
@@ -303,7 +317,7 @@ function extractHeaderFromPage(
 
   return {
     modelType,
-    layoutVariant: separateTaxColumns ? 'LANDSCAPE_SEPARATE_TAX_COLUMNS' : 'LANDSCAPE_P1A',
+    layoutVariant,
     ufSummaryScope: 'INTERSTATE_ONLY',
     modelLabel: separateTaxColumns
       ? (modelType === 'P2A_SAIDAS' ? 'Registro de Saídas' : 'Registro de Entradas')
@@ -680,13 +694,230 @@ function parseP1ADetailPage(
 }
 
 /**
+ * Lê lançamentos detalhados do Registro de Saídas — Modelo P2/A (Paisagem 841x595)
+ */
+function parseP2ADetailPage(
+  items: PositionedTextItem[],
+  pageNum: number,
+  folha: string,
+  header: AccountingPdfHeader,
+): AccountingPdfEntry[] {
+  const tableHeaderItems = items.filter(it => it.y >= 442 && it.y <= 495);
+  const lowestHeaderY = tableHeaderItems.reduce((min, it) => {
+    const t = it.str.trim();
+    if (/^(Esp[eé]cie|S[eé]rie|N\.\s*Inicial|N\.\s*Final|Dia|UF|Dest|Base\s+de\s+C[aá]lculo|Al[ií]quota|%|Imposto|Debitado|Isentas|N[aã]o\s+Tributadas|Outras|Cont[aá]bil|Fiscal)$/i.test(t)) {
+      return Math.min(min, it.y);
+    }
+    return min;
+  }, 445);
+  const bodyTopY = Math.min(444, Math.max(436, lowestHeaderY - 3));
+
+  const findHeaderX = (pattern: RegExp) =>
+    tableHeaderItems.find(it => pattern.test(it.str.trim()))?.x;
+
+  const especieX = findHeaderX(/^Esp[eé]cie$/i);
+  const serieX = findHeaderX(/^S[eé]rie/i);
+  const numIniX = findHeaderX(/^N\.\s*Inicial$/i);
+  const numFinX = findHeaderX(/^N\.\s*Final$/i);
+  const diaX = findHeaderX(/^Dia$/i);
+  const ufX = findHeaderX(/^UF$/i);
+  const codContX = findHeaderX(/^Codifica[cç][aã]o$/i);
+  const fiscalX = findHeaderX(/^Fiscal$/i);
+  const aliqX = findHeaderX(/^Al[ií]quota$/i);
+  const impX = findHeaderX(/^Debitado$/i);
+  const isentasX = findHeaderX(/^N[aã]o\s+Tributadas$/i);
+  const outrasX = findHeaderX(/^Outras$/i);
+  const obsX = findHeaderX(/^Observa[cç][õo]es$/i);
+
+  const especieMin = especieX ? Math.max(40, especieX - 18) : 60;
+  const serieMin = serieX ? Math.max(especieMin + 30, serieX - 4) : 100;
+  const numIniMin = numIniX ? Math.max(serieMin + 18, numIniX - 13) : 128;
+  const numFinMin = numFinX ? Math.max(numIniMin + 28, numFinX - 8) : 167;
+  const diaMin = diaX ? Math.max(numFinMin + 25, diaX - 4) : 204;
+  const ufMin = ufX ? Math.max(diaMin + 10, ufX - 4) : 217;
+  const valContabilMin = ufX ? ufX + 15 : 236;
+  const codContabilMin = codContX ? Math.max(valContabilMin + 28, codContX - 7) : 275;
+  const cfopMin = fiscalX ? Math.max(codContabilMin + 18, fiscalX - 4) : 299;
+  const baseMin = cfopMin + 30;
+  const aliqMin = aliqX ? Math.max(baseMin + 55, aliqX - 3) : 399;
+  const impMin = impX ? Math.max(aliqMin + 25, impX - 5) : 436;
+  const isentasMin = isentasX ? Math.max(impMin + 28, isentasX - 3) : 472;
+  const outrasMin = outrasX ? Math.max(isentasMin + 35, outrasX - 6) : 518;
+  const obsMin = obsX ? Math.min(590, Math.max(outrasMin + 45, obsX - 80)) : 575;
+
+  let footerY: number | null = null;
+  for (const it of items) {
+    if (it.y < bodyTopY && it.x >= 140 && it.x <= 340 && /^(A\s*Transportar|TOTAL\s*GERAL)$/i.test(it.str.trim())) {
+      footerY = footerY === null ? it.y : Math.max(footerY, it.y);
+    }
+  }
+
+  const bodyItems = items.filter(it => it.y < bodyTopY && (footerY === null || it.y > footerY + 4));
+  const rows = groupItemsByY(bodyItems, 2.5);
+
+  const findInRange = (rowItems: PositionedTextItem[], minX: number, maxX: number) =>
+    rowItems
+      .filter(it => it.x >= minX && it.x < maxX)
+      .map(it => it.str)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const entries: AccountingPdfEntry[] = [];
+  let lastAnchor: {
+    especie: string;
+    serie: string;
+    numero: string;
+    dataDocto: string;
+    uf: string;
+    codContabil: string;
+  } | null = null;
+
+  for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+    const row = rows[rIdx];
+    const fullRowText = joinRowText(row.items);
+    if (/\bDe\s+Transporte\b|\bA\s+Transportar\b|\bTOTAL\s+GERAL\b/i.test(fullRowText)) {
+      continue;
+    }
+
+    const especie = findInRange(row.items, especieMin, serieMin);
+    const serie = findInRange(row.items, serieMin, numIniMin);
+    const numInicial = findInRange(row.items, numIniMin, numFinMin);
+    const numFinal = findInRange(row.items, numFinMin, diaMin);
+    const diaRaw = findInRange(row.items, diaMin, ufMin);
+    const ufRaw = findInRange(row.items, ufMin, valContabilMin).toUpperCase();
+    const valorContabilStr = findInRange(row.items, valContabilMin, codContabilMin);
+    const codContabil = findInRange(row.items, codContabilMin, cfopMin);
+    const cfopRaw = findInRange(row.items, cfopMin, baseMin);
+    const baseStr = findInRange(row.items, baseMin, aliqMin);
+    const aliqStr = findInRange(row.items, aliqMin, impMin);
+    const impStr = findInRange(row.items, impMin, isentasMin);
+    const isentasStr = findInRange(row.items, isentasMin, outrasMin);
+    const outrasStr = findInRange(row.items, outrasMin, obsMin);
+    const obsPart = findInRange(row.items, obsMin, 1200);
+
+    const cleanCfop = normalizeDigits(cfopRaw).slice(0, 4);
+    const hasDocHeader = Boolean(especie || numInicial);
+
+    if (!hasDocHeader && cleanCfop.length !== 4) {
+      if (obsPart && entries.length > 0) {
+        const last = entries[entries.length - 1];
+        last.observacoes = `${last.observacoes} ${obsPart}`.replace(/\s+/g, ' ').trim();
+        const meta = parseObservacoesMetadata(last.observacoes);
+        last.ipiNaoCreditado = Math.round(meta.ipiNaoCreditado * 100) / 100;
+        last.baseSt = Math.round(meta.baseSt * 100) / 100;
+        last.icmsRetido = Math.round(meta.icmsRetido * 100) / 100;
+      }
+      continue;
+    }
+
+    if (cleanCfop.length !== 4) continue;
+
+    let numero = numInicial || numFinal;
+    if (numInicial && numFinal) {
+      const iniDigits = normalizeDigits(numInicial);
+      const finDigits = normalizeDigits(numFinal);
+      if (iniDigits && finDigits && parseInt(iniDigits, 10) !== parseInt(finDigits, 10)) {
+        numero = `${numInicial}-${numFinal}`;
+      }
+    }
+
+    let dataDocto = '';
+    const dayDigits = normalizeDigits(diaRaw);
+    const dayNum = parseInt(dayDigits, 10);
+    if (dayDigits && dayNum >= 1 && dayNum <= 31 && /^\d{2}\/\d{4}$/.test(header.mesAno)) {
+      dataDocto = `${String(dayNum).padStart(2, '0')}/${header.mesAno}`;
+    } else if (/^\d{2}\/\d{2}\/\d{4}$/.test(diaRaw)) {
+      dataDocto = diaRaw;
+    }
+
+    const activeEspecie: string = hasDocHeader ? (especie || 'NF-E') : (lastAnchor?.especie || 'NF-E');
+    const activeSerie: string = hasDocHeader ? serie : (lastAnchor?.serie || '');
+    const activeNumero: string = hasDocHeader ? numero : (lastAnchor?.numero || '');
+    const activeDate: string = hasDocHeader ? dataDocto : (lastAnchor?.dataDocto || dataDocto);
+    const activeUf: string = hasDocHeader ? (VALID_UFS.has(ufRaw) ? ufRaw : '') : (lastAnchor?.uf || '');
+    const activeCodContabil: string = codContabil || (hasDocHeader ? '' : (lastAnchor?.codContabil || ''));
+
+    if (!activeNumero) continue;
+
+    if (hasDocHeader) {
+      lastAnchor = {
+        especie: activeEspecie,
+        serie: activeSerie,
+        numero: activeNumero,
+        dataDocto: activeDate,
+        uf: activeUf,
+        codContabil: activeCodContabil,
+      };
+    }
+
+    const observacoes = obsPart.replace(/\s+/g, ' ').trim();
+    const { ipiNaoCreditado, baseSt, icmsRetido } = parseObservacoesMetadata(observacoes);
+
+    entries.push({
+      id: `p${pageNum}-r${rIdx}-${normalizeDigits(activeNumero)}-${cleanCfop}`,
+      folha,
+      pagina: pageNum,
+      dataEntrada: activeDate,
+      especie: activeEspecie,
+      serie: activeSerie,
+      serieNormalizada: normalizeSerie(activeSerie),
+      numero: activeNumero,
+      numeroNormalizado: normalizeDocNumber(activeNumero),
+      dataDocto: activeDate,
+      cnpjEmitente: header.cnpj,
+      cnpjNormalizado: header.cnpjNormalizado,
+      uf: activeUf,
+      ieEmitente: '',
+      nomeEmitente: '',
+      valorContabil: Math.round(parsePtBrNumber(valorContabilStr) * 100) / 100,
+      codContabil: activeCodContabil,
+      cfop: cleanCfop,
+      icmsBase: Math.round(parsePtBrNumber(baseStr) * 100) / 100,
+      icmsAliq: Math.round(parsePtBrNumber(aliqStr) * 100) / 100,
+      icmsCreditado: Math.round(parsePtBrNumber(impStr) * 100) / 100,
+      valorIsentas: Math.round(parsePtBrNumber(isentasStr) * 100) / 100,
+      valorOutras: Math.round(parsePtBrNumber(outrasStr) * 100) / 100,
+      ipiBase: 0,
+      ipiAliq: 0,
+      ipiCreditado: 0,
+      ipiNaoCreditado: Math.round(ipiNaoCreditado * 100) / 100,
+      baseSt: Math.round(baseSt * 100) / 100,
+      icmsRetido: Math.round(icmsRetido * 100) / 100,
+      observacoes,
+    });
+  }
+
+  return entries;
+}
+
+/**
  * Faz o parse da página "RESUMO MENSAL DE OPERAÇÕES E PRESTAÇÕES POR CÓDIGO FISCAL"
  */
 function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
   rows: AccountingPdfCfopRow[];
   totals?: { valorContabil: number; baseCalculo: number; impostoCreditado: number; isentas: number; outras: number };
 } {
-  const bodyItems = items.filter(it => it.y < 415);
+  const titleY = items.find(it => /RESUMO\s+MENSAL\s+DE\s+OPERA/i.test(it.str))?.y ?? 430;
+  const hdrZone = items.filter(it => it.y < titleY && it.y >= titleY - 35);
+  const vcHdr = hdrZone.find(it => /^Valor\s+Cont[aá]bil$/i.test(it.str.trim()));
+  const bcHdr = hdrZone.find(it => /^Base\s+de\s+C[aá]lculo$/i.test(it.str.trim()));
+  const impHdr = hdrZone.find(it => /^Imposto\s+(Creditado|Debitado)$/i.test(it.str.trim()));
+  const isentasHdr = hdrZone.find(it => /^Isentas/i.test(it.str.trim()));
+  const outrasHdr = hdrZone.find(it => /^Outras$/i.test(it.str.trim()));
+
+  const hasDynamicCols = Boolean(vcHdr && bcHdr && impHdr && isentasHdr && outrasHdr);
+  const vcBounds: [number, number] = hasDynamicCols ? [vcHdr!.x - 18, bcHdr!.x - 18] : [385, 465];
+  const bcBounds: [number, number] = hasDynamicCols ? [bcHdr!.x - 18, impHdr!.x - 18] : [465, 540];
+  const impBounds: [number, number] = hasDynamicCols ? [impHdr!.x - 18, isentasHdr!.x - 18] : [540, 615];
+  const isentasBounds: [number, number] = hasDynamicCols ? [isentasHdr!.x - 18, outrasHdr!.x - 18] : [615, 690];
+  const outrasBounds: [number, number] = hasDynamicCols ? [outrasHdr!.x - 18, 845] : [690, 800];
+  const leftMaxX = Math.min(390, vcBounds[0]);
+
+  const bodyTopY = hasDynamicCols
+    ? Math.min(vcHdr!.y, bcHdr!.y, impHdr!.y, isentasHdr!.y, outrasHdr!.y) - 3
+    : 415;
+  const bodyItems = items.filter(it => it.y < bodyTopY);
   const grouped = groupItemsByY(bodyItems, 3.0);
 
   const rows: AccountingPdfCfopRow[] = [];
@@ -695,7 +926,7 @@ function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
   for (let i = 0; i < grouped.length; i++) {
     const row = grouped[i];
     const leftText = row.items
-      .filter(it => it.x < 390)
+      .filter(it => it.x < leftMaxX)
       .map(it => it.str)
       .join(' ')
       .trim();
@@ -708,14 +939,14 @@ function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
       // Verifica se a descrição continuou na linha imediatamente abaixo sem números à direita
       if (i + 1 < grouped.length) {
         const nextRow = grouped[i + 1];
-        const nextHasRightNums = nextRow.items.some(it => it.x >= 390);
-        const nextLeft = nextRow.items.filter(it => it.x < 390).map(it => it.str).join(' ').trim();
+        const nextHasRightNums = nextRow.items.some(it => it.x >= leftMaxX);
+        const nextLeft = nextRow.items.filter(it => it.x < leftMaxX).map(it => it.str).join(' ').trim();
         if (!nextHasRightNums && nextLeft && !/^\d{4}\s*-/.test(nextLeft) && !/^SUB-?TOTAL|^TOTAL/i.test(nextLeft)) {
           descricao = `${descricao} ${nextLeft}`.trim();
         }
       }
 
-      const numIn = (minX: number, maxX: number) => {
+      const numIn = ([minX, maxX]: [number, number]) => {
         const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
         return Math.round(parsePtBrNumber(str) * 100) / 100;
       };
@@ -723,11 +954,11 @@ function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
       const firstChar = cfop.charAt(0);
       const grupo = (['1', '2', '3', '5', '6', '7'].includes(firstChar) ? `${firstChar}000` : 'OUTRO') as AccountingPdfCfopRow['grupo'];
 
-      const valorContabil = numIn(385, 465);
-      const baseCalculo = numIn(465, 540);
-      const impostoCreditado = numIn(540, 615);
-      const isentas = numIn(615, 690);
-      const outras = numIn(690, 800);
+      const valorContabil = numIn(vcBounds);
+      const baseCalculo = numIn(bcBounds);
+      const impostoCreditado = numIn(impBounds);
+      const isentas = numIn(isentasBounds);
+      const outras = numIn(outrasBounds);
 
       // Ignora linhas de título de grupo (ex: "1000 - ENTRADAS...", "2000 - ENTRADAS...") sem valores
       if (
@@ -752,16 +983,16 @@ function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
         outras,
       });
     } else if (/^TOTAL\s+GERAL$/i.test(leftText)) {
-      const numIn = (minX: number, maxX: number) => {
+      const numIn = ([minX, maxX]: [number, number]) => {
         const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
         return Math.round(parsePtBrNumber(str) * 100) / 100;
       };
       totals = {
-        valorContabil: numIn(385, 465),
-        baseCalculo: numIn(465, 540),
-        impostoCreditado: numIn(540, 615),
-        isentas: numIn(615, 690),
-        outras: numIn(690, 800),
+        valorContabil: numIn(vcBounds),
+        baseCalculo: numIn(bcBounds),
+        impostoCreditado: numIn(impBounds),
+        isentas: numIn(isentasBounds),
+        outras: numIn(outrasBounds),
       };
     }
   }
@@ -770,13 +1001,38 @@ function parseP1ACfopSummaryPage(items: PositionedTextItem[]): {
 }
 
 /**
- * Faz o parse da página "DEMONSTRATIVO POR ESTADO DE ORIGEM DA MERCADORIA OU DE INÍCIO DA PRESTAÇÃO DE SERVIÇO"
+ * Faz o parse da página "DEMONSTRATIVO POR ESTADO DE ORIGEM..." ou "...DE DESTINO..."
  */
 function parseP1AUfSummaryPage(items: PositionedTextItem[]): {
   rows: AccountingPdfUfRow[];
   totals?: { valorContabil: number; baseCalculo: number; outras: number; impostoRetido: number };
 } {
-  const bodyItems = items.filter(it => it.y < 410);
+  const titleY = items.find(it => /DEMONSTRATIVO\s+POR\s+ESTADO/i.test(it.str))?.y ?? 425;
+  const hdrZone = items.filter(it => it.y < titleY && it.y >= titleY - 35);
+  const ufHdr = hdrZone.find(it => /^UF$/i.test(it.str.trim()));
+  const vcHdr = hdrZone.find(it => /^Valor\s+Cont[aá]bil$/i.test(it.str.trim()));
+  const bcHdr = hdrZone.find(it => /^Base\s+de\s+C[aá]lculo$/i.test(it.str.trim()));
+  const outrasHdr = hdrZone.find(it => /^Outras$/i.test(it.str.trim()));
+  const impHdr = hdrZone.find(it => /^Imposto(\s+Retido)?$/i.test(it.str.trim()));
+
+  const hasDynamicCols = Boolean(ufHdr && vcHdr && bcHdr);
+  const labelBounds: [number, number] = hasDynamicCols ? [ufHdr!.x - 20, vcHdr!.x - 15] : [180, 300];
+  const vcBounds: [number, number] = hasDynamicCols ? [vcHdr!.x - 15, bcHdr!.x - 15] : [300, 385];
+  const bcMaxX = hasDynamicCols
+    ? (outrasHdr ? outrasHdr.x - 15 : impHdr ? impHdr.x - 15 : bcHdr!.x + 90)
+    : 470;
+  const bcBounds: [number, number] = hasDynamicCols ? [bcHdr!.x - 15, bcMaxX] : [385, 470];
+  const outrasBounds: [number, number] | null = hasDynamicCols
+    ? (outrasHdr ? [outrasHdr.x - 15, impHdr ? impHdr.x - 15 : outrasHdr.x + 90] : null)
+    : [470, 555];
+  const impBounds: [number, number] | null = hasDynamicCols
+    ? (impHdr ? [impHdr.x - 15, impHdr.x + 100] : null)
+    : [555, 660];
+
+  const bodyTopY = hasDynamicCols
+    ? Math.min(ufHdr!.y, vcHdr!.y, bcHdr!.y) - 3
+    : 410;
+  const bodyItems = items.filter(it => it.y < bodyTopY);
   const grouped = groupItemsByY(bodyItems, 3.0);
 
   const rows: AccountingPdfUfRow[] = [];
@@ -784,13 +1040,15 @@ function parseP1AUfSummaryPage(items: PositionedTextItem[]): {
 
   for (const row of grouped) {
     const label = row.items
-      .filter(it => it.x >= 180 && it.x < 300)
+      .filter(it => it.x >= labelBounds[0] && it.x < labelBounds[1])
       .map(it => it.str)
       .join(' ')
       .trim()
       .toUpperCase();
 
-    const numIn = (minX: number, maxX: number) => {
+    const numIn = (bounds: [number, number] | null) => {
+      if (!bounds) return 0;
+      const [minX, maxX] = bounds;
       const str = row.items.filter(it => it.x >= minX && it.x < maxX).map(it => it.str).join('').trim();
       return Math.round(parsePtBrNumber(str) * 100) / 100;
     };
@@ -798,17 +1056,17 @@ function parseP1AUfSummaryPage(items: PositionedTextItem[]): {
     if (VALID_UFS.has(label)) {
       rows.push({
         uf: label,
-        valorContabil: numIn(300, 385),
-        baseCalculo: numIn(385, 470),
-        outras: numIn(470, 555),
-        impostoRetido: numIn(555, 660),
+        valorContabil: numIn(vcBounds),
+        baseCalculo: numIn(bcBounds),
+        outras: numIn(outrasBounds),
+        impostoRetido: numIn(impBounds),
       });
     } else if (/^TOTAIS$/i.test(label)) {
       totals = {
-        valorContabil: numIn(300, 385),
-        baseCalculo: numIn(385, 470),
-        outras: numIn(470, 555),
-        impostoRetido: numIn(555, 660),
+        valorContabil: numIn(vcBounds),
+        baseCalculo: numIn(bcBounds),
+        outras: numIn(outrasBounds),
+        impostoRetido: numIn(impBounds),
       };
     }
   }
@@ -1632,7 +1890,15 @@ export async function parseAccountingPdf(
         ? extractTermoHeaderFromPage(items, detectedModel)
         : detectedVariant === 'PORTRAIT_P1_P2'
           ? extractPortraitHeaderFromPage(items, detectedModel, viewport.width, viewport.height)
-          : extractHeaderFromPage(items, detectedModel, detectedVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS');
+          : extractHeaderFromPage(
+              items,
+              detectedModel,
+              detectedVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+                ? 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+                : detectedVariant === 'LANDSCAPE_P2A'
+                  ? 'LANDSCAPE_P2A'
+                  : 'LANDSCAPE_P1A'
+            );
 
       header = {
         ...header,
@@ -1641,7 +1907,7 @@ export async function parseAccountingPdf(
         totalPaginas: totalPages,
       };
 
-      if (detectedModel === 'P2A_SAIDAS' && detectedVariant !== 'PORTRAIT_P1_P2') {
+      if (detectedModel === 'P2A_SAIDAS' && detectedVariant !== 'PORTRAIT_P1_P2' && detectedVariant !== 'LANDSCAPE_P2A') {
         warnings.push('Detectado layout Registro de Saídas (Modelo P2/A): a extração detalhada está calibrada para Entradas P1/A e pode exigir revisão.');
       }
     }
@@ -1688,20 +1954,54 @@ export async function parseAccountingPdf(
         entries.push(...pageEntries);
       }
     } else {
-      const separateTaxColumns = header.layoutVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS';
-      const pageHeaderInfo = extractHeaderFromPage(items, header.modelType, separateTaxColumns);
+      const landscapeVariant =
+        header.layoutVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+          ? 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+          : header.layoutVariant === 'LANDSCAPE_P2A'
+            ? 'LANDSCAPE_P2A'
+            : 'LANDSCAPE_P1A';
+      const pageHeaderInfo = extractHeaderFromPage(items, header.modelType, landscapeVariant);
+      if (!header.razaoSocial && pageHeaderInfo.razaoSocial) header.razaoSocial = pageHeaderInfo.razaoSocial;
+      if (!header.cnpj && pageHeaderInfo.cnpj) {
+        header.cnpj = pageHeaderInfo.cnpj;
+        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeDigits(pageHeaderInfo.cnpj);
+      }
+      if (!header.ie && pageHeaderInfo.ie) header.ie = pageHeaderInfo.ie;
+      if (!header.periodoTexto && pageHeaderInfo.periodoTexto) header.periodoTexto = pageHeaderInfo.periodoTexto;
+      if (!header.mesAno && pageHeaderInfo.mesAno) header.mesAno = pageHeaderInfo.mesAno;
+
       const folha = pageHeaderInfo.folha || String(pageNum).padStart(6, '0');
 
       if (normalizedPageText.includes('RESUMO MENSAL DE OPERACOES E PRESTACOES')) {
         const parsedSummary = parseP1ACfopSummaryPage(items);
         cfopSummary = mergeSummaryRowsCfop(cfopSummary, parsedSummary.rows);
         if (parsedSummary.totals) explicitCfopTotals = parsedSummary.totals;
-      } else if (normalizedPageText.includes('DEMONSTRATIVO POR ESTADO DE ORIGEM')) {
+      } else if (
+        normalizedPageText.includes('DEMONSTRATIVO POR ESTADO DE ORIGEM') ||
+        normalizedPageText.includes('DEMONSTRATIVO POR ESTADO DE DESTINO')
+      ) {
         const parsedUf = parseP1AUfSummaryPage(items);
         ufSummary = mergeSummaryRowsUf(ufSummary, parsedUf.rows);
-        if (parsedUf.totals) explicitUfTotals = parsedUf.totals;
+        if (parsedUf.totals) {
+          explicitUfTotals = explicitUfTotals
+            ? {
+                valorContabil: Math.round((explicitUfTotals.valorContabil + parsedUf.totals.valorContabil) * 100) / 100,
+                baseCalculo: Math.round((explicitUfTotals.baseCalculo + parsedUf.totals.baseCalculo) * 100) / 100,
+                outras: Math.round((explicitUfTotals.outras + parsedUf.totals.outras) * 100) / 100,
+                impostoRetido: Math.round((explicitUfTotals.impostoRetido + parsedUf.totals.impostoRetido) * 100) / 100,
+              }
+            : parsedUf.totals;
+        }
+      } else if (header.layoutVariant === 'LANDSCAPE_P2A') {
+        const pageEntries = parseP2ADetailPage(items, pageNum, folha, header);
+        entries.push(...pageEntries);
       } else {
-        const pageEntries = parseP1ADetailPage(items, pageNum, folha, separateTaxColumns);
+        const pageEntries = parseP1ADetailPage(
+          items,
+          pageNum,
+          folha,
+          header.layoutVariant === 'LANDSCAPE_SEPARATE_TAX_COLUMNS'
+        );
         entries.push(...pageEntries);
       }
     }

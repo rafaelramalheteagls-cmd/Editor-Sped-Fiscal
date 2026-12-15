@@ -957,7 +957,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                     </div>
                                     {!doc.spedDoc ? (
                                       <p className="text-xs text-slate-400 italic">
-                                        Nota não encontrada nos registros de entrada do SPED carregado.
+                                        Nota não encontrada nos registros de {pdfReport.header.modelType === 'P2A_SAIDAS' ? 'saída' : 'entrada'} do SPED carregado.
                                       </p>
                                     ) : doc.spedDoc.analyticBuckets.length === 0 ? (
                                       <p className="text-xs text-slate-400 italic">
@@ -1201,7 +1201,9 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-slate-950/40">
-                    <th className="py-2.5 pl-4 pr-2 font-semibold">UF Origem</th>
+                    <th className="py-2.5 pl-4 pr-2 font-semibold">
+                      {pdfReport.header.modelType === 'P2A_SAIDAS' ? 'UF Destino' : 'UF Origem'}
+                    </th>
                     <th className="py-2.5 px-2 font-semibold">Status</th>
                     <th className="py-2.5 px-2 font-semibold text-right">Contábil PDF</th>
                     <th className="py-2.5 px-2 font-semibold text-right">Operação SPED</th>
