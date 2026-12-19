@@ -83,4 +83,4 @@ public/
 
 ## Histórico
 
-As versões anteriores deste projeto eram um aplicativo desktop em PyQt6. Elas foram descontinuadas e continuam acessíveis apenas no histórico do Git (commits anteriores a `4f3fb86`).
+As versões anteriores deste projeto eram um aplicativo desktop em PyQt6. Elas foram descontinuadas e continuam acessíveis apenas no histórico do Git: o código Python (`app.py`, `sped/` e `legacy/`) está no commit `7480e9f` e nos anteriores.
