@@ -12,6 +12,7 @@ import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
 import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
 import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { validatePvaLayout } from './pvaLayoutValidator';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
 export function validateSped(lines: SpedLine[]): ValidationIssue[] {
@@ -2031,6 +2032,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
   }
+
+  // 10. Leiaute do PVA: formato, obrigatoriedade, valores, referências, hierarquia e duplicidade
+  issues.push(...validatePvaLayout(lines));
 
   return issues;
 }
