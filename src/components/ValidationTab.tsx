@@ -263,7 +263,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 <span>
                   <span className={severityStyle[first.severity]}>{first.severity === 'ERRO' ? 'Erro' : first.severity === 'ADVERTENCIA' ? 'Advertência' : 'Informativo'}</span>
                   {' · '}{first.record}{first.field ? ' · ' + first.field : ''}
-                  <strong>{rule ? rule.name : group.length === 1 ? first.message : first.pvaRuleId || first.code}</strong>
+                  <strong>{rule ? rule.name : group.length === 1 ? first.message : first.title || first.pvaRuleId || first.code}</strong>
                 </span>
                 <span className="fiscal-muted tabular-nums">{group.length} {group.length === 1 ? 'ocorrência' : 'ocorrências'}</span>
               </summary>

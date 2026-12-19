@@ -73,6 +73,8 @@ export interface ValidationIssue {
   field?: string;
   line?: number;
   message: string;
+  /** Título do grupo na tela de validação quando há várias ocorrências. */
+  title?: string;
   pvaRuleId?: string;
   pvaGuidance?: string;
   difference?: {
