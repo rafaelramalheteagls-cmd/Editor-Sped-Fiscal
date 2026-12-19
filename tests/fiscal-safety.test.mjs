@@ -132,7 +132,7 @@ test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   assert.throws(() => integrateCteIntoSped(lines, { ...cte, chvCte: '' }), /44 dígitos/);
 });
 
-test('a conciliação confirma emitente, número e série, sem reutilizar documento ambíguo', () => {
+test('a conciliação confirma emitente e número sem depender da série e sem reutilizar documento ambíguo', () => {
   const { lines, metadata } = parseSpedContent(sample);
   const invoice = lines.find(line => line.reg === 'C100');
   const issuer = '11111111000191';
@@ -149,21 +149,26 @@ test('a conciliação confirma emitente, número e série, sem reutilizar docume
   }, source).documents.filter(doc => doc.pdfEntries.length > 0);
 
   const result = compare([entry, { ...entry, serie: '99', valorContabil: 1000 }]);
-  assert.equal(result.length, 2);
-  const matched = result.find(doc => doc.serie === '001');
+  assert.equal(result.length, 1);
+  const matched = result[0];
   assert.equal(matched.spedDoc.lineId, invoice.id);
-  assert.equal(matched.pdfTotalContabil, 500);
+  assert.equal(matched.pdfTotalContabil, 1500);
   assert.ok(matched.suggestedFixes.length > 0);
-  const unmatched = result.find(doc => doc.serie === '99');
-  assert.equal(unmatched.pdfTotalContabil, 1000);
+
+  const otherNumero = String(Number(invoice.fields[6]) + 999);
+  const unmatched = compare([{ ...entry, numero: otherNumero, numeroNormalizado: otherNumero }])[0];
+  assert.equal(unmatched.pdfTotalContabil, 500);
   assert.equal(unmatched.status, 'MISSING_IN_SPED');
-  assert.match(unmatched.discrepancies[0], /série diferente.*99.*1/i);
+
+  const blankSeries = compare([{ ...entry, serie: '' }])[0];
+  assert.notEqual(blankSeries.status, 'UNCONFIRMED_IDENTITY');
+  assert.equal(blankSeries.spedDoc.lineId, invoice.id);
+  assert.equal(blankSeries.pdfTotalContabil, 500);
 
   const duplicate = { ...invoice, id: 10000, lineNumber: 10000 };
   const ambiguousCases = [
     compare([entry], [...lines, duplicate])[0],
     compare([{ ...entry, cnpjNormalizado: '' }])[0],
-    compare([{ ...entry, serie: '' }])[0],
     compare([{ ...entry, numero: '10-01' }])[0],
     compare([{ ...entry, dataDocto: '02/04/2026' }, { ...entry, dataDocto: '03/04/2026' }])[0],
   ];
@@ -811,18 +816,13 @@ test('NF-e de emissão própria pode ser conciliada pelo participante no leiaute
   assert.equal(withExact.kpis.missingInSpedCount, 1);
   assert.ok(!withExact.documents.some(doc => doc.matchedByOwnIssueParticipant));
   assert.equal(compare([entry], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
-  const seriesReview = compare([{ ...entry, serie: '2' }], 'LANDSCAPE_P1A');
-  assert.equal(seriesReview.documents.length, 1);
-  assert.equal(seriesReview.documents[0].status, 'SERIES_MISMATCH');
-  assert.deepEqual(seriesReview.documents[0].suggestedFixes, []);
-  assert.equal(seriesReview.kpis.seriesMismatchCount, 1);
-  assert.equal(seriesReview.kpis.missingInSpedCount, 0);
-  const conflictingSeries = compare([{ ...entry, serie: '2' }, { ...entry, serie: '3' }], 'LANDSCAPE_P1A');
-  assert.equal(conflictingSeries.kpis.seriesMismatchCount, 0);
-  assert.equal(conflictingSeries.kpis.missingInSpedCount, 2);
-  assert.equal(compare([{ ...entry, serie: '2' }, { ...entry, cnpjNormalizado: metadata.cnpj }], 'LANDSCAPE_P1A').kpis.seriesMismatchCount, 0);
+  assert.equal(compare([{ ...entry, serie: '2' }], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
+  const matchedDifferentSeries = compare([{ ...entry, serie: '2' }]);
+  assert.equal(matchedDifferentSeries.documents.length, 1);
+  assert.equal(matchedDifferentSeries.documents[0].status, 'MATCH');
+  assert.equal(matchedDifferentSeries.documents[0].matchedByOwnIssueParticipant, true);
+  assert.deepEqual(matchedDifferentSeries.documents[0].suggestedFixes, []);
   assert.equal(compare([{ ...entry, dataDocto: '03/04/2026' }]).kpis.missingInSpedCount, 1);
-  assert.equal(compare([{ ...entry, serie: '2' }]).kpis.missingInSpedCount, 1);
   assert.equal(compare([{ ...entry, cnpjNormalizado: '12345678000195' }]).kpis.missingInSpedCount, 1);
   const verifiedKey = fields[7];
   fields[7] = verifiedKey.slice(0, -1) + ((Number(verifiedKey.at(-1)) + 1) % 10);
@@ -986,3 +986,88 @@ test('o registro de saídas Modelo P2/A lê lançamentos, resumo CFOP e demonstr
   assert.equal(reconciliation.kpis.matchCount, 2);
   assert.equal(reconciliation.kpis.divergentCount, 0);
 });
+
+test('notas canceladas ou zeradas não geram divergência na conciliação', () => {
+  const { lines, metadata } = parseSpedContent(sample);
+  const opening = lines.find(line => line.reg === '0000').raw;
+  const sampleC100 = lines.find(line => line.reg === 'C100');
+  const buildCancelledOutbound = (mod, codSit, ser, num) => {
+    const f = [...sampleC100.fields];
+    f[0] = '1';
+    f[1] = '0';
+    f[2] = '';
+    f[3] = mod;
+    f[4] = codSit;
+    f[5] = ser;
+    f[6] = num;
+    f[7] = '';
+    f[8] = '';
+    f[9] = '';
+    f[10] = '';
+    f[19] = '';
+    f[20] = '';
+    return '|C100|' + f.join('|') + '|';
+  };
+  const spedLines = parseSpedContent([
+    opening,
+    buildCancelledOutbound('55', '02', '1', '338482'),
+    buildCancelledOutbound('55', '04', '1', '338490'),
+    buildCancelledOutbound('65', '05', '0', '379500'),
+    buildCancelledOutbound('55', '02', '1', '338999'),
+  ].join('\n')).lines;
+
+  const zeroPdfEntry = (numero, extra = {}) => ({
+    especie: 'NF-E',
+    numero,
+    numeroNormalizado: String(Number(numero)),
+    cnpjNormalizado: metadata.cnpj,
+    serie: '1',
+    dataDocto: '03/04/2026',
+    cfop: '5102',
+    valorContabil: 0,
+    icmsBase: 0,
+    icmsAliq: 0,
+    icmsCreditado: 0,
+    valorIsentas: 0,
+    valorOutras: 0,
+    ...extra,
+  });
+
+  const cancelledOnlyResult = reconcileAccountingPdfWithSped({
+    entries: [
+      zeroPdfEntry('0000338482'),
+      zeroPdfEntry('0000338490'),
+      zeroPdfEntry('0000379500', { especie: 'NVC-E', serie: '0' }),
+      // Cancelada/inutilizada presente apenas no PDF (ex.: omitida do SPED), incluindo faixa sem número único
+      zeroPdfEntry('0000338521'),
+      zeroPdfEntry('338600-338605', { numeroNormalizado: '338600-338605', cnpjNormalizado: '' }),
+    ],
+    header: { modelType: 'P2A_SAIDAS', layoutVariant: 'LANDSCAPE_P2A', cnpjNormalizado: metadata.cnpj, mesAno: '04/2026' },
+    cfopSummary: [],
+    ufSummary: [],
+    cfopTotals: { valorContabil: 0, impostoCreditado: 0 },
+  }, spedLines);
+
+  assert.equal(cancelledOnlyResult.kpis.divergentCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.cancelledMismatchCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.missingInSpedCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.unconfirmedIdentityCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.matchCount, 3);
+  assert.equal(cancelledOnlyResult.documents.every(d => d.status === 'MATCH'), true);
+
+  // Quando o PDF traz valor monetário positivo para nota marcada como cancelada no SPED, mantém CANCELLED_MISMATCH
+  const activePdfVsCancelledSped = reconcileAccountingPdfWithSped({
+    entries: [
+      zeroPdfEntry('0000338482', { valorContabil: 500, icmsBase: 500, icmsAliq: 17, icmsCreditado: 85 }),
+    ],
+    header: { modelType: 'P2A_SAIDAS', layoutVariant: 'LANDSCAPE_P2A', cnpjNormalizado: metadata.cnpj, mesAno: '04/2026' },
+    cfopSummary: [],
+    ufSummary: [],
+    cfopTotals: { valorContabil: 500, impostoCreditado: 85 },
+  }, spedLines);
+
+  assert.equal(activePdfVsCancelledSped.kpis.cancelledMismatchCount, 1);
+  assert.equal(activePdfVsCancelledSped.kpis.divergentCount, 1);
+  assert.equal(activePdfVsCancelledSped.documents[0].status, 'CANCELLED_MISMATCH');
+});
+

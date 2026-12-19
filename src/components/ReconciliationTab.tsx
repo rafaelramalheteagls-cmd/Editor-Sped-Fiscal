@@ -77,11 +77,6 @@ const STATUS_META: Record<
     textClass: 'text-amber-700 dark:text-amber-400',
     dotClass: 'bg-amber-500',
   },
-  SERIES_MISMATCH: {
-    label: 'Série a conferir',
-    textClass: 'text-amber-700 dark:text-amber-400',
-    dotClass: 'bg-amber-500',
-  },
   CFOP_MISMATCH: {
     label: 'CFOP Divergente',
     textClass: 'text-orange-700 dark:text-orange-400',
@@ -652,9 +647,6 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                     : []),
                   { id: 'MISSING_IN_SPED', label: `Falta no SPED (${kpis.missingInSpedCount})` },
                   { id: 'MISSING_IN_PDF', label: `Falta no PDF (${kpis.missingInPdfCount})` },
-                  ...(kpis.seriesMismatchCount > 0
-                    ? [{ id: 'SERIES_MISMATCH', label: `Série a conferir (${kpis.seriesMismatchCount})` }]
-                    : []),
                   ...(kpis.unconfirmedIdentityCount > 0
                     ? [{ id: 'UNCONFIRMED_IDENTITY', label: `Identificação a conferir (${kpis.unconfirmedIdentityCount})` }]
                     : []),
@@ -836,11 +828,6 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                   <table className="fiscal-table">
                                     <thead><tr><th scope="col">Comparação</th><th scope="col" className="text-right">PDF</th><th scope="col" className="text-right">SPED</th></tr></thead>
                                     <tbody>
-                                      {doc.status === 'SERIES_MISMATCH' && <tr>
-                                        <th scope="row">Série</th>
-                                        <td className="text-right tabular-nums">{doc.serie}</td>
-                                        <td className="text-right tabular-nums">{doc.spedDoc?.serie}</td>
-                                      </tr>}
                                       {doc.matchedByOwnIssueParticipant && <tr>
                                         <th scope="row">Identificação</th>
                                         <td className="text-right">Participante {doc.cnpj}</td>
@@ -1040,7 +1027,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                     )}
 
                                     {doc.spedDoc?.reg === 'C100' && doc.status !== 'UNCONFIRMED_IDENTITY'
-                                      && doc.status !== 'SPED_INTERNAL_DIFFERENCE' && doc.status !== 'SERIES_MISMATCH'
+                                      && doc.status !== 'SPED_INTERNAL_DIFFERENCE'
                                       && !doc.matchedByOwnIssueParticipant && (
                                       <button
                                         type="button"
