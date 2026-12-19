@@ -4,9 +4,7 @@
  * e gera correções rápidas seguras com recálculo de C170/C190/C100/E110.
  */
 
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import { loadJsPdf, loadXlsx } from './lazyLibs';
 import { SpedLine, SpedMetadata } from '../types';
 import {
   AccountingPdfReport,
@@ -1319,10 +1317,11 @@ const STATUS_LABEL: Record<ReconciledDocStatus, string> = {
 /**
  * Exporta o relatório completo de conciliação fiscal para Excel (.xlsx)
  */
-export function exportReconciliationToExcel(
+export async function exportReconciliationToExcel(
   result: ReconciliationResult,
   fileName: string = 'Conciliacao_Fiscal_PDF_x_SPED.xlsx'
-): void {
+): Promise<void> {
+  const XLSX = await loadXlsx();
   const wb = XLSX.utils.book_new();
 
   // Aba 1: Divergências e Documentos
@@ -1433,10 +1432,11 @@ export function exportReconciliationToExcel(
 /**
  * Exporta o relatório de conciliação e divergências em PDF (A4 Paisagem)
  */
-export function exportReconciliationToPdf(
+export async function exportReconciliationToPdf(
   result: ReconciliationResult,
   metadata: SpedMetadata | null
-): void {
+): Promise<void> {
+  const { jsPDF, autoTable } = await loadJsPdf();
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const empresa = metadata?.razaoSocial || 'Contribuinte SPED';
   const periodo = result.headerChecks.pdfPeriodo;

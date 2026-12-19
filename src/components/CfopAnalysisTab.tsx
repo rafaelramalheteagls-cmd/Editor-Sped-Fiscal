@@ -16,6 +16,7 @@ import {
 import { CfopSummaryItem, CfopTotals } from '../types';
 import { formatCurrencyBRL, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 import { exportTableToExcel, exportTableToCsv } from '../lib/spedExporter';
+import { reportExportFailure } from '../lib/lazyLibs';
 
 interface CfopAnalysisTabProps {
   entradas: CfopSummaryItem[];
@@ -120,7 +121,7 @@ export const CfopAnalysisTab: React.FC<CfopAnalysisTabProps> = ({
       i.baseIcms,
       i.valorIcms,
     ]);
-    exportTableToExcel(headers, rows, title, `CFOP_${title}.xlsx`);
+    exportTableToExcel(headers, rows, title, `CFOP_${title}.xlsx`).catch(reportExportFailure);
   };
 
   const handleExportCsv = (items: CfopSummaryItem[], title: string) => {

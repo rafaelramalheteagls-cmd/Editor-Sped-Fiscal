@@ -33,6 +33,7 @@ import {
   exportReconciliationToExcel,
   exportReconciliationToPdf,
 } from '../lib/fiscalReconciler';
+import { reportExportFailure } from '../lib/lazyLibs';
 import { formatCnpjCpf, formatCurrencyBRL, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
 
@@ -414,8 +415,8 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
           )}
 
           <ActionMenu label="Relatório e arquivo">{close => <>
-            <button type="button" onClick={() => { close(); exportReconciliationToExcel(reconciliation); }}>Exportar Excel</button>
-            <button type="button" onClick={() => { close(); exportReconciliationToPdf(reconciliation, metadata); }}>Exportar PDF</button>
+            <button type="button" onClick={() => { close(); exportReconciliationToExcel(reconciliation).catch(reportExportFailure); }}>Exportar Excel</button>
+            <button type="button" onClick={() => { close(); exportReconciliationToPdf(reconciliation, metadata).catch(reportExportFailure); }}>Exportar PDF</button>
             <button type="button" onClick={() => { close(); fileInputRef.current?.click(); }}>Trocar PDF</button>
             <button type="button" onClick={() => { close(); setExpandedKeys({}); setStatusFilter('DIVERGENT'); setSubTab('documentos'); onClearPdf(); }}>Remover PDF</button>
           </>}</ActionMenu>

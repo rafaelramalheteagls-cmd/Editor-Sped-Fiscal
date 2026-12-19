@@ -754,8 +754,9 @@ export const App: React.FC = () => {
     const layout = SPED_LAYOUT[currentReg] || [];
     const headers = ['Linha', 'Pai_Doc', ...layout];
     const rows = currentLines.map(l => [l.lineNumber, l.parentDoc || '', ...l.fields]);
-    exportTableToExcel(headers, rows, `REG_${currentReg}`, `SPED_${currentReg}.xlsx`);
-    showToast(`Tabela ${currentReg} exportada para Excel!`, 'success');
+    exportTableToExcel(headers, rows, `REG_${currentReg}`, `SPED_${currentReg}.xlsx`)
+      .then(() => showToast(`Tabela ${currentReg} exportada para Excel!`, 'success'))
+      .catch(() => showToast('Não foi possível gerar o Excel. Verifique a conexão e tente novamente.', 'error'));
   };
 
   const handleExportCurrentCsv = () => {
@@ -768,8 +769,9 @@ export const App: React.FC = () => {
   };
 
   const handleExportAllExcel = () => {
-    exportAllRecordsToExcel(lines, 'SPED_Fiscal_Completo.xlsx');
-    showToast('Todos os registros exportados para arquivo Excel com abas separadas!', 'success');
+    exportAllRecordsToExcel(lines, 'SPED_Fiscal_Completo.xlsx')
+      .then(() => showToast('Todos os registros exportados para arquivo Excel com abas separadas!', 'success'))
+      .catch(() => showToast('Não foi possível gerar o Excel. Verifique a conexão e tente novamente.', 'error'));
   };
 
   const handleNavigateToRecord = (reg: string, lineId?: number) => {

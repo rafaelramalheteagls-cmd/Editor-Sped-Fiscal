@@ -4,7 +4,8 @@
  * e gera downloads em TXT, Excel (XLSX) e CSV.
  */
 
-import * as XLSX from 'xlsx';
+import type { WorkSheet } from 'xlsx';
+import { loadXlsx } from './lazyLibs';
 import { SpedLine } from '../types';
 import { encodeSpedToWindows1252 } from './spedEncoding';
 import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
@@ -195,13 +196,14 @@ export function downloadSpedTxt(
  * Exporta dados tabulares para planilha Excel (.xlsx)
  * Suporta (headers, rows, sheetName, fileName) ou (data, fileName, sheetName)
  */
-export function exportTableToExcel(
+export async function exportTableToExcel(
   headersOrData: string[] | any[],
   rowsOrFileName?: any[][] | string,
   sheetNameOrSheet?: string,
   targetFileName?: string
-): void {
-  let ws: XLSX.WorkSheet;
+): Promise<void> {
+  const XLSX = await loadXlsx();
+  let ws: WorkSheet;
   let fileName = 'exportacao.xlsx';
   let sheetName = 'Dados';
 
@@ -286,7 +288,8 @@ export function exportTableToCsv(
 /**
  * Exporta todos os registros do SPED agrupados em abas do Excel
  */
-export function exportAllRecordsToExcel(lines: SpedLine[], fileName: string = 'SPED_TODOS_REGISTROS.xlsx'): void {
+export async function exportAllRecordsToExcel(lines: SpedLine[], fileName: string = 'SPED_TODOS_REGISTROS.xlsx'): Promise<void> {
+  const XLSX = await loadXlsx();
   const wb = XLSX.utils.book_new();
   const byReg = new Map<string, any[]>();
 
