@@ -15,8 +15,10 @@ import {
   CheckSquare,
   Square
 } from 'lucide-react';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import type { jsPDF } from 'jspdf';
+import { loadJsPdf } from '../lib/lazyLibs';
+
+type JsPdfLib = Awaited<ReturnType<typeof loadJsPdf>>;
 import { SpedMetadata, CfopSummaryItem, CfopTotals } from '../types';
 import { formatCurrencyBRL, formatCnpjCpf, formatDateSped, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 
@@ -161,7 +163,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
   // -------------------------------------------------------------
   // GENERATE CONSOLIDATED CFOP REPORT (LANDSCAPE) - MATCHES SCREENSHOTS
   // -------------------------------------------------------------
-  const generateConsolidatedCfopPdf = (): jsPDF => {
+  const generateConsolidatedCfopPdf = ({ jsPDF, autoTable }: JsPdfLib): jsPDF => {
     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth(); // 297 mm
     const pageHeight = doc.internal.pageSize.getHeight(); // 210 mm
@@ -273,7 +275,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
   // -------------------------------------------------------------
   // GENERATE GENERAL MACRO REPORT (PORTRAIT)
   // -------------------------------------------------------------
-  const generateGeneralDemonstrativoPdf = (): jsPDF => {
+  const generateGeneralDemonstrativoPdf = ({ jsPDF, autoTable }: JsPdfLib): jsPDF => {
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const margin = 14;
@@ -471,14 +473,15 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     return doc;
   };
 
-  const handleSavePdf = () => {
+  const handleSavePdf = async () => {
     try {
       setIsGeneratingPdf(true);
       setNoticeMessage(null);
 
+      const pdfLib = await loadJsPdf();
       const doc = reportType === 'cfop_consolidated'
-        ? generateConsolidatedCfopPdf()
-        : generateGeneralDemonstrativoPdf();
+        ? generateConsolidatedCfopPdf(pdfLib)
+        : generateGeneralDemonstrativoPdf(pdfLib);
 
       const cnpjClean = (metadata.cnpj || metadata.cpf || 'EMPRESA').replace(/\D/g, '');
       const operSuffix = reportType === 'cfop_consolidated' ? `_${operationType}` : '_Geral';

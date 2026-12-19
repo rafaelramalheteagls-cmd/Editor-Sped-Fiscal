@@ -3,11 +3,18 @@
  * Suporta Registro de Entradas — Modelo P1/A (com arquitetura extensível por adaptadores para P2/A Saídas).
  */
 
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
-if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+// O pdf.js é grande: só é baixado quando um PDF é aberto.
+let pdfjsPromise: Promise<typeof import('pdfjs-dist/legacy/build/pdf.mjs')> | undefined;
+function loadPdfjs() {
+  pdfjsPromise ??= import('pdfjs-dist/legacy/build/pdf.mjs').then(pdfjsLib => {
+    if (typeof window !== 'undefined' && pdfjsLib.GlobalWorkerOptions) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+    }
+    return pdfjsLib;
+  });
+  return pdfjsPromise;
 }
 
 export type AccountingPdfModelType = 'P1A_ENTRADAS' | 'P2A_SAIDAS';
@@ -1833,6 +1840,7 @@ export async function parseAccountingPdf(
   fileName: string,
   onProgress?: (currentPage: number, totalPages: number) => void
 ): Promise<AccountingPdfReport> {
+  const pdfjsLib = await loadPdfjs();
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
   const pdfDoc = await loadingTask.promise;
   const totalPages = pdfDoc.numPages;
