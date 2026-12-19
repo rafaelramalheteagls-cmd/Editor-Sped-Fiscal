@@ -29,6 +29,7 @@ import { SPED_LAYOUT } from './lib/spedLayout';
 
 import { Navbar } from './components/Navbar';
 import { FiscalDialog } from './components/FiscalDialog';
+import { EncodingRepairDialog, type EncodingRepairReport } from './components/EncodingRepairDialog';
 import { DashboardTab } from './components/DashboardTab';
 import { RecordEditorTab } from './components/RecordEditorTab';
 import { CfopAnalysisTab } from './components/CfopAnalysisTab';
@@ -111,6 +112,7 @@ export const App: React.FC = () => {
   const spedSession = useRef(0);
   const spedLoadRequest = useRef(0);
   const currentSpedSession = spedSession.current;
+  const [encodingReport, setEncodingReport] = useState<EncodingRepairReport | null>(null);
   const [deletion, setDeletion] = useState<{ source: SpedLine[]; records: SpedLine[] } | null>(null);
 
   // Target navigation for Editor (e.g. from Validation issue or Search)
@@ -291,15 +293,22 @@ export const App: React.FC = () => {
     try {
       const buffer = await file.arrayBuffer();
       if (request !== spedLoadRequest.current) return;
-      const { text, encoding, wasRepaired } = decodeSpedFileBuffer(buffer);
+      const { text, encoding, repairs, unresolvedLines } = decodeSpedFileBuffer(buffer);
       const parsed = parseSpedFileForEditing(text, file.name);
       if (!replaceSped(parsed)) return;
+      if (repairs.length > 0 || unresolvedLines.length > 0) {
+        setEncodingReport({
+          title: `Acentuação de "${file.name}"`,
+          note: 'O arquivo original no disco não foi alterado.',
+          repairs,
+          unresolvedLines,
+        });
+      }
       if (parsed.lines.some(line => !line.raw.endsWith('|'))) {
         showToast('Arquivo aberto com registros sem barra final. Os campos foram preservados. Confira as linhas em Validação.', 'info');
         return;
       }
-      const repairMsg = wasRepaired ? ' (Codificação e acentuação normalizadas automaticamente)' : '';
-      showToast(`Arquivo "${file.name}" carregado com sucesso (${parsed.lines.length} linhas - ${encoding})${repairMsg}!`, 'success');
+      showToast(`Arquivo "${file.name}" carregado com sucesso (${parsed.lines.length} linhas - ${encoding})!`, 'success');
     } catch (error) {
       if (request === spedLoadRequest.current)
         showToast(error instanceof Error ? error.message : 'Erro ao ler o arquivo SPED.', 'error');
@@ -688,12 +697,16 @@ export const App: React.FC = () => {
 
   // PVA Fix: Heal Mojibake / Corrupted Encoding
   const handleHealMojibake = () => {
-    const { updatedLines, fixedCount } = healAllMojibake(lines);
-    if (fixedCount > 0) {
-      commitLines(
-        updatedLines,
-        `Caracteres corrompidos (mojibake) restaurados em ${fixedCount} registro(s) para eliminar expansão indevida de tamanho.`
-      );
+    const { updatedLines, fixedCount, repairs } = healAllMojibake(lines);
+    const unresolvedLines = updatedLines.filter(line => line.raw.includes('\uFFFD')).map(line => line.lineNumber);
+    if (fixedCount > 0) commitLines(updatedLines);
+    if (fixedCount > 0 || unresolvedLines.length > 0) {
+      setEncodingReport({
+        title: 'Reparo de caracteres corrompidos',
+        note: 'Use Ctrl+Z para desfazer.',
+        repairs,
+        unresolvedLines,
+      });
     } else {
       showToast('Nenhum caractere corrompido encontrado.', 'info');
     }
@@ -973,6 +986,10 @@ export const App: React.FC = () => {
             </div>
           </div>
         </FiscalDialog>
+      )}
+
+      {encodingReport && (
+        <EncodingRepairDialog report={encodingReport} onClose={() => setEncodingReport(null)} />
       )}
 
       {/* Modals */}

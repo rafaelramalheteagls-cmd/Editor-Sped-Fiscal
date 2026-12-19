@@ -41,170 +41,153 @@ export const WIN1252_SPECIAL_MAP: Record<number, number> = {
   0x0178: 0x9F, // Ÿ
 };
 
-// Dicionário de restauração de termos fiscais comuns com acentuação
-const FISCAL_WORD_REPAIRS: Array<[RegExp, string]> = [
-  // Padrões com mojibake ï¿½ ou \uFFFD (típico de UTF-8 decoded as ISO)
-  [/\bDevolu(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Devolução'],
-  [/\bOpera(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Operação'],
-  [/\bOpera(?:ï¿½|\uFFFD){1,4}es\b/gi, 'Operações'],
-  [/\bConstru(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Construção'],
-  [/\bTributa(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Tributação'],
-  [/\bAquisi(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Aquisição'],
-  [/\bDistribui(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Distribuição'],
-  [/\bSubstitui(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Substituição'],
-  [/\bReten(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Retenção'],
-  [/\bCom(?:ï¿½|\uFFFD)rcio\b/gi, 'Comércio'],
-  [/\bCr(?:ï¿½|\uFFFD)dito\b/gi, 'Crédito'],
-  [/\bCr(?:ï¿½|\uFFFD)ditos\b/gi, 'Créditos'],
-  [/\bD(?:ï¿½|\uFFFD)bito\b/gi, 'Débito'],
-  [/\bD(?:ï¿½|\uFFFD)bitos\b/gi, 'Débitos'],
-  [/\bServi(?:ï¿½|\uFFFD)o\b/gi, 'Serviço'],
-  [/\bServi(?:ï¿½|\uFFFD)os\b/gi, 'Serviços'],
-  [/\bApura(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Apuração'],
-  [/\bInforma(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Informação'],
-  [/\bInforma(?:ï¿½|\uFFFD){1,4}es\b/gi, 'Informações'],
-  [/\bObserva(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Observação'],
-  [/\bObserva(?:ï¿½|\uFFFD){1,4}es\b/gi, 'Observações'],
-  [/\bSitua(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Situação'],
-  [/\bContr(?:ï¿½|\uFFFD)rio\b/gi, 'Contrário'],
-  [/\bUsu(?:ï¿½|\uFFFD)rio\b/gi, 'Usuário'],
-  [/\bRelat(?:ï¿½|\uFFFD)rio\b/gi, 'Relatório'],
-  [/\bPresta(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Prestação'],
-  [/\bPresta(?:ï¿½|\uFFFD){1,4}es\b/gi, 'Prestações'],
-  [/\bConsumo\s+n(?:ï¿½|\uFFFD)o\b/gi, 'Consumo não'],
-  [/\bN(?:ï¿½|\uFFFD)o\b/gi, 'Não'],
-  [/\bS(?:ï¿½|\uFFFD)o\b/gi, 'São'],
-  [/\bAcr(?:ï¿½|\uFFFD)scimo\b/gi, 'Acréscimo'],
-  [/\bCorre(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Correção'],
-  [/\bRemessa\s+p\/\s+Doa(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Remessa p/ Doação'],
-  [/\bBonifica(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Bonificação'],
-  [/\bIndustrializa(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Industrialização'],
-  [/\bComercializa(?:ï¿½|\uFFFD){1,4}o\b/gi, 'Comercialização'],
-  [/\bMercadoria\s+adquirida\b/gi, 'Mercadoria adquirida'],
-];
+const WIN1252_SPECIAL_CHARS = Object.keys(WIN1252_SPECIAL_MAP)
+  .map(code => String.fromCharCode(Number(code)))
+  .join('');
 
-// Mapeamento de UTF-8 duplo (quando UTF-8 foi decodificado como ISO-8859-1 e depois salvo novamente)
-const DOUBLE_UTF8_MAP: Record<string, string> = {
-  'Ã§': 'ç',
-  'Ã‡': 'Ç',
-  'Ã£': 'ã',
-  'Ãƒ': 'Ã',
-  'Ã©': 'é',
-  'Ã‰': 'É',
-  'Ãª': 'ê',
-  'ÃŠ': 'Ê',
-  'Ã¡': 'á',
-  'Ã³': 'ó',
-  'Ã“': 'Ó',
-  'Ãµ': 'õ',
-  'Ã•': 'Õ',
-  'Ãº': 'ú',
-  'Ãš': 'Ú',
-  'Ã­': 'í',
-  'Ã ': 'à',
-  'Ã€': 'À',
-  'Ã¢': 'â',
-  'Ã‚': 'Â',
-  'Ã´': 'ô',
-  'Ã”': 'Ô',
-  'Ã¼': 'ü',
-  'Ãœ': 'Ü',
-  'Â°': '°',
-  'Âº': 'º',
-  'Âª': 'ª',
-  'ï¿½': '', // Remove o caractere de substituição isolado
-};
+// Caracteres que representam os bytes 0x80-0xBF quando UTF-8 foi lido como Windows-1252.
+const CONT = `[\\u0080-\\u00BF${WIN1252_SPECIAL_CHARS}]`;
+// Uma sequência UTF-8 completa lida byte a byte como Windows-1252 (ex.: "Ã§" = C3 A7 = "ç", "ï¿½" = EF BF BD).
+const DOUBLE_UTF8_SEQUENCE = new RegExp(
+  `[\\u00C2-\\u00DF]${CONT}|[\\u00E0-\\u00EF]${CONT}{2}|[\\u00F0-\\u00F4]${CONT}{3}`,
+  'g',
+);
 
-/**
- * Corrige mojibake, artefatos de codificação dupla e caracteres corrompidos
- */
-export function healMojibakeText(input: string): string {
-  if (!input) return '';
-
-  let text = input;
-
-  // 1. Aplica correções do dicionário fiscal
-  for (const [pattern, replacement] of FISCAL_WORD_REPAIRS) {
-    text = text.replace(pattern, replacement);
-  }
-
-  // 2. Corrige padrões de UTF-8 duplo (ex: Ã§ -> ç)
-  for (const [bad, good] of Object.entries(DOUBLE_UTF8_MAP)) {
-    if (text.includes(bad)) {
-      text = text.split(bad).join(good);
-    }
-  }
-
-  // 3. Corrige resquícios de ï¿½ ou \uFFFD dentro de palavras
-  // Exemplo: "açï¿½o" -> "ação"
-  text = text.replace(/([a-zA-Z])(?:ï¿½|\uFFFD){1,4}o\b/g, '$1ção');
-  text = text.replace(/([a-zA-Z])(?:ï¿½|\uFFFD){1,4}es\b/g, '$1ções');
-  text = text.replace(/([a-zA-Z])(?:ï¿½|\uFFFD){1,2}([a-zA-Z])/g, '$1$2');
-
-  // 4. Remove qualquer \uFFFD ou ï¿½ restante
-  text = text.replace(/\uFFFD/g, '');
-  text = text.replace(/ï¿½/g, '');
-
-  return text;
+function toWindows1252Byte(char: string): number | undefined {
+  const code = char.charCodeAt(0);
+  return code <= 0xff ? code : WIN1252_SPECIAL_MAP[code];
 }
 
 /**
- * Decodifica o ArrayBuffer de um arquivo SPED detectando inteligentemente a codificação
- * Dá prioridade a Windows-1252 / ISO-8859-1 (padrão oficial de ERPs fiscais no Brasil).
+ * Desfaz a dupla codificação UTF-8 só onde os bytes formam um caractere UTF-8 válido.
+ * Texto acentuado legítimo (ex.: "AÇÃO", "ção") não forma uma sequência válida e fica como está.
+ */
+function repairDoubleUtf8(text: string): string {
+  return text.replace(DOUBLE_UTF8_SEQUENCE, sequence => {
+    const bytes = Array.from(sequence, toWindows1252Byte);
+    if (bytes.some(byte => byte === undefined)) return sequence;
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes as number[]));
+    } catch {
+      return sequence;
+    }
+  });
+}
+
+// Termos fiscais cuja grafia é inequívoca mesmo com os acentos perdidos (\uFFFD).
+// Fora desta lista, o caractere perdido fica no texto para o usuário conferir: não adivinhamos.
+const LOST = '\\uFFFD{1,4}';
+const FISCAL_WORD_REPAIRS: Array<[RegExp, string]> = [
+  ['Devolu', 'o', 'Devolução'],
+  ['Opera', 'o', 'Operação'],
+  ['Opera', 'es', 'Operações'],
+  ['Constru', 'o', 'Construção'],
+  ['Tributa', 'o', 'Tributação'],
+  ['Aquisi', 'o', 'Aquisição'],
+  ['Distribui', 'o', 'Distribuição'],
+  ['Substitui', 'o', 'Substituição'],
+  ['Reten', 'o', 'Retenção'],
+  ['Apura', 'o', 'Apuração'],
+  ['Informa', 'o', 'Informação'],
+  ['Informa', 'es', 'Informações'],
+  ['Observa', 'o', 'Observação'],
+  ['Observa', 'es', 'Observações'],
+  ['Situa', 'o', 'Situação'],
+  ['Presta', 'o', 'Prestação'],
+  ['Presta', 'es', 'Prestações'],
+  ['Corre', 'o', 'Correção'],
+  ['Bonifica', 'o', 'Bonificação'],
+  ['Industrializa', 'o', 'Industrialização'],
+  ['Comercializa', 'o', 'Comercialização'],
+  ['Doa', 'o', 'Doação'],
+  ['Com', 'rcio', 'Comércio'],
+  ['Cr', 'dito', 'Crédito'],
+  ['Cr', 'ditos', 'Créditos'],
+  ['D', 'bito', 'Débito'],
+  ['D', 'bitos', 'Débitos'],
+  ['Servi', 'o', 'Serviço'],
+  ['Servi', 'os', 'Serviços'],
+  ['Contr', 'rio', 'Contrário'],
+  ['Usu', 'rio', 'Usuário'],
+  ['Relat', 'rio', 'Relatório'],
+  ['Acr', 'scimo', 'Acréscimo'],
+].map(([start, end, word]) => [new RegExp(`\\b${start}${LOST}${end}\\b`, 'gi'), word]);
+
+function keepCase(original: string, replacement: string): string {
+  return original === original.toUpperCase() ? replacement.toUpperCase() : replacement;
+}
+
+/**
+ * Corrige apenas o que tem uma única leitura possível:
+ * 1. dupla codificação UTF-8 ("Ã§" -> "ç", "ï¿½" -> \uFFFD);
+ * 2. termos fiscais conhecidos com o acento perdido ("Devolu\uFFFD\uFFFDo" -> "Devolução").
+ * Qualquer \uFFFD restante permanece no texto, para ser conferido pelo usuário.
+ */
+export function healMojibakeText(input: string): string {
+  if (!input) return '';
+  let text = repairDoubleUtf8(input);
+  if (text.includes('\uFFFD')) {
+    for (const [pattern, word] of FISCAL_WORD_REPAIRS) {
+      text = text.replace(pattern, match => keepCase(match, word));
+    }
+  }
+  return text;
+}
+
+export interface SpedTextRepair {
+  /** Número da linha no arquivo (1 = primeira linha). */
+  line: number;
+  before: string;
+  after: string;
+}
+
+/** Aplica healMojibakeText linha a linha e informa exatamente o que mudou. */
+export function repairSpedText(text: string): {
+  text: string;
+  repairs: SpedTextRepair[];
+  /** Linhas que ainda têm caracteres perdidos (\uFFFD) sem correção segura. */
+  unresolvedLines: number[];
+} {
+  const repairs: SpedTextRepair[] = [];
+  const unresolvedLines: number[] = [];
+  const lines = text.split('\n').map((rawLine, index) => {
+    const carriageReturn = rawLine.endsWith('\r') ? '\r' : '';
+    const before = carriageReturn ? rawLine.slice(0, -1) : rawLine;
+    const after = healMojibakeText(before);
+    if (after !== before) repairs.push({ line: index + 1, before, after });
+    if (after.includes('\uFFFD')) unresolvedLines.push(index + 1);
+    return after + carriageReturn;
+  });
+  return { text: lines.join('\n'), repairs, unresolvedLines };
+}
+
+/**
+ * Decodifica o ArrayBuffer de um arquivo SPED.
+ * UTF-8 válido é lido como UTF-8; qualquer outro conteúdo, como Windows-1252 (padrão dos ERPs fiscais).
+ * Depois aplica apenas os reparos seguros de repairSpedText e devolve a lista do que mudou.
  */
 export function decodeSpedFileBuffer(buffer: ArrayBuffer): {
   text: string;
-  encoding: 'ISO-8859-1' | 'WINDOWS-1252' | 'UTF-8';
+  encoding: 'WINDOWS-1252' | 'UTF-8';
   wasRepaired: boolean;
+  repairs: SpedTextRepair[];
+  unresolvedLines: number[];
 } {
   const bytes = new Uint8Array(buffer);
+  const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
 
-  // 1. Se tem BOM de UTF-8 (EF BB BF)
-  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-    const raw = new TextDecoder('utf-8').decode(bytes.subarray(3));
-    const healed = healMojibakeText(raw);
-    return {
-      text: healed,
-      encoding: 'UTF-8',
-      wasRepaired: healed !== raw,
-    };
-  }
-
-  // 2. Tenta decodificar estritamente como UTF-8
+  let raw: string;
+  let encoding: 'WINDOWS-1252' | 'UTF-8';
   try {
-    const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-    const raw = utf8Decoder.decode(bytes);
-
-    // Se a decodificação como UTF-8 gerou caracteres de mojibake (como ï¿½ ou Ã§)
-    if (raw.includes('ï¿½') || /[\u00C0-\u00FF][\u0080-\u00BF]/.test(raw)) {
-      // É muito comum que um arquivo ISO-8859-1 tenha sido aberto ou salvo erroneamente
-      const winDecoder = new TextDecoder('windows-1252');
-      const winRaw = winDecoder.decode(bytes);
-      const healed = healMojibakeText(winRaw);
-      return {
-        text: healed,
-        encoding: 'WINDOWS-1252',
-        wasRepaired: true,
-      };
-    }
-
-    const healed = healMojibakeText(raw);
-    return {
-      text: healed,
-      encoding: 'UTF-8',
-      wasRepaired: healed !== raw,
-    };
+    raw = new TextDecoder('utf-8', { fatal: true }).decode(hasBom ? bytes.subarray(3) : bytes);
+    encoding = 'UTF-8';
   } catch {
-    // Falhou como UTF-8 (possui bytes com acentuação no padrão Windows-1252/ISO-8859-1 puro)
-    const winDecoder = new TextDecoder('windows-1252');
-    const winRaw = winDecoder.decode(bytes);
-    const healed = healMojibakeText(winRaw);
-    return {
-      text: healed,
-      encoding: 'WINDOWS-1252',
-      wasRepaired: healed !== winRaw,
-    };
+    raw = new TextDecoder('windows-1252').decode(bytes);
+    encoding = 'WINDOWS-1252';
   }
+
+  const { text, repairs, unresolvedLines } = repairSpedText(raw);
+  return { text, encoding, wasRepaired: repairs.length > 0, repairs, unresolvedLines };
 }
 
 /**
@@ -230,8 +213,8 @@ export function encodeSpedToWindows1252(
   text: string,
   options?: { removeAccents?: boolean }
 ): Uint8Array {
-  // Limpa mojibake antes da conversão
-  const cleanText = healMojibakeText(text);
+  // Só converte: reparos de texto acontecem na abertura do arquivo ou por ação explícita do usuário.
+  const cleanText = text;
 
   if (options?.removeAccents) {
     return new TextEncoder().encode(cleanText

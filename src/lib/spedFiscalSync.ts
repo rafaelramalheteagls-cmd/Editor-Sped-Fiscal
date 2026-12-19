@@ -8,7 +8,7 @@ import { SpedLine } from '../types';
 import { parseFloatSped, formatFloatSped, getDependentSpedLines, allocateSpedCents } from './spedParser';
 import { recalculateAllSpedTotalizers } from './spedExporter';
 import { CHILD_RECORDS_MAP, SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
-import { healMojibakeText } from './spedEncoding';
+import { healMojibakeText, type SpedTextRepair } from './spedEncoding';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidOfficialCest } from './cestCatalog';
 import { validateChaveNfe } from './spedValidationRules';
@@ -1824,8 +1824,10 @@ export function synchronizeD700Totals(
 export function healAllMojibake(lines: SpedLine[]): {
   updatedLines: SpedLine[];
   fixedCount: number;
+  repairs: SpedTextRepair[];
 } {
   let fixedCount = 0;
+  const repairs: SpedTextRepair[] = [];
   const updatedLines = lines.map(line => {
     let lineModified = false;
     const newFields = line.fields.map(f => {
@@ -1839,16 +1841,14 @@ export function healAllMojibake(lines: SpedLine[]): {
 
     if (lineModified) {
       fixedCount++;
-      return {
-        ...line,
-        fields: newFields,
-        raw: `|${line.reg}|${newFields.join('|')}|`,
-      };
+      const raw = `|${line.reg}|${newFields.join('|')}|`;
+      repairs.push({ line: line.lineNumber, before: line.raw, after: raw });
+      return { ...line, fields: newFields, raw };
     }
     return line;
   });
 
-  return { updatedLines, fixedCount };
+  return { updatedLines, fixedCount, repairs };
 }
 
 /**
