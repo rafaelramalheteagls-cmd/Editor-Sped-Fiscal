@@ -6,7 +6,7 @@
 
 import * as XLSX from 'xlsx';
 import { SpedLine } from '../types';
-import { encodeSpedToWindows1252, healMojibakeText } from './spedEncoding';
+import { encodeSpedToWindows1252 } from './spedEncoding';
 import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 
 export interface SpedTxtExportOptions {
@@ -121,7 +121,7 @@ export function downloadSpedTxt(
   lines: SpedLine[],
   fileName: string = 'SPED_FISCAL_AJUSTADO.txt',
   options?: SpedTxtExportOptions
-): { totalLines: number; fieldsTruncated: number; mojibakeCleaned: number } {
+): { totalLines: number; fieldsTruncated: number } {
   const encoding = options?.encoding || 'WINDOWS-1252';
   const removeAccents = encoding === 'ASCII' || options?.removeAccents;
   const truncateExceededFields = options?.truncateExceededFields ?? true;
@@ -130,29 +130,7 @@ export function downloadSpedTxt(
   let fieldsTruncated = 0;
   let mojibakeCleaned = 0;
 
-  // 1. Limpa mojibake e caracteres quebrados em todos os registros
-  processedLines = processedLines.map(line => {
-    let lineModified = false;
-    const newFields = line.fields.map(f => {
-      const healed = healMojibakeText(f);
-      if (healed !== f) {
-        lineModified = true;
-        mojibakeCleaned++;
-        return healed;
-      }
-      return f;
-    });
-    if (lineModified) {
-      return {
-        ...line,
-        fields: newFields,
-        raw: `|${line.reg}|${newFields.join('|')}|`,
-      };
-    }
-    return line;
-  });
-
-  // 2. Trunca campos que excedam o limite oficial do layout se ativado (evita erro "Tamanho do campo inválido" no PVA)
+  // 1. Trunca campos que excedam o limite oficial do layout se ativado (evita erro "Tamanho do campo inválido" no PVA)
   if (truncateExceededFields) {
     processedLines = processedLines.map(line => {
       const limits = SPED_FIELD_LIMITS[line.reg];
@@ -185,7 +163,7 @@ export function downloadSpedTxt(
     });
   }
 
-  // 3. Garante que todos os totalizadores estejam perfeitamente sincronizados antes do download
+  // 2. Garante que todos os totalizadores estejam perfeitamente sincronizados antes do download
   const syncedLines = recalculateAllSpedTotalizers(processedLines);
   const content = syncedLines.map(l => l.raw).join('\r\n') + '\r\n';
 
@@ -210,7 +188,6 @@ export function downloadSpedTxt(
   return {
     totalLines: syncedLines.length,
     fieldsTruncated,
-    mojibakeCleaned,
   };
 }
 
