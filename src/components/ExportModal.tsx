@@ -1,38 +1,44 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
 import type { SpedLine } from '../types';
-import type { SpedTxtExportOptions } from '../lib/spedExporter';
-import { SPED_FIELD_LIMITS, SPED_LAYOUT } from '../lib/spedLayout';
+import { canShortenSpedText, type SpedTxtExportOptions } from '../lib/spedExporter';
+import { SPED_FIELD_LIMITS, getSpedFieldNames } from '../lib/spedLayout';
 import { FiscalDialog } from './FiscalDialog';
 
 interface ExportModalProps {
-  isOpen: boolean;
   onClose: () => void;
   lines: SpedLine[];
   fileName: string;
-  onExport: (options: SpedTxtExportOptions) => void;
+  onExport: (options: SpedTxtExportOptions) => string | null;
 }
 
 const ENCODINGS = {
   'WINDOWS-1252': { label: 'Windows-1252 (ANSI)', detail: 'Formato padrão do editor, com acentuação.' },
-  ASCII: { label: 'ASCII sem acentos', detail: 'Remove os acentos e troca símbolos fora do ASCII por espaços.' },
+  ASCII: { label: 'ASCII sem acentos', detail: 'Remove os acentos e troca símbolos não representáveis por espaços nos textos. Campos protegidos que precisariam mudar bloqueiam a exportação.' },
   'UTF-8': { label: 'UTF-8', detail: 'Mantém a codificação Unicode no TXT.' },
 } as const;
 type Encoding = keyof typeof ENCODINGS;
 
-export function ExportModal({ isOpen, onClose, lines, fileName, onExport }: ExportModalProps) {
+export function ExportModal({ onClose, lines, fileName, onExport }: ExportModalProps) {
   const [encoding, setEncoding] = useState<Encoding>('WINDOWS-1252');
-  const [truncateExceededFields, setTruncateExceededFields] = useState(true);
-  if (!isOpen) return null;
+  const [truncateExceededFields, setTruncateExceededFields] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   let exceeded = 0;
+  let protectedExceeded = 0;
   let damaged = 0;
+  const layoutVersion = lines.find(line => line.reg === '0000')?.fields[0];
+  const layouts = new Map<string, string[]>();
   for (const line of lines) {
     const limits = SPED_FIELD_LIMITS[line.reg];
-    const layout = SPED_LAYOUT[line.reg] ?? [];
+    let layout = layouts.get(line.reg);
+    if (!layout) { layout = getSpedFieldNames(line.reg, layoutVersion); layouts.set(line.reg, layout); }
     if (limits) line.fields.forEach((value, index) => {
       const limit = limits[layout[index]];
-      if (limit && value.length > limit) exceeded++;
+      if (limit && value.length > limit && Array.from(value).length > limit) {
+        exceeded++;
+        if (!canShortenSpedText(line.reg, layout[index])) protectedExceeded++;
+      }
     });
     if (line.raw.includes('\uFFFD') || line.raw.includes('ï¿½') || /[\u00C0-\u00FF][\u0080-\u00BF]/.test(line.raw)) damaged++;
   }
@@ -49,27 +55,30 @@ export function ExportModal({ isOpen, onClose, lines, fileName, onExport }: Expo
         </div>
         <form onSubmit={event => {
           event.preventDefault();
-          onExport({ encoding, removeAccents: encoding === 'ASCII', truncateExceededFields });
-          onClose();
+          const failure = onExport({ encoding, removeAccents: encoding === 'ASCII', truncateExceededFields });
+          if (failure) setError(failure);
+          else onClose();
         }}>
           <div className="p-4 space-y-4">
             <div>
               <label className="block text-sm" htmlFor="sped-export-encoding">Codificação do TXT</label>
               <select id="sped-export-encoding" className="fiscal-input w-full mt-1" value={encoding}
-                onChange={event => setEncoding(event.target.value as Encoding)}>
+                onChange={event => { setEncoding(event.target.value as Encoding); setError(null); }}>
                 {Object.entries(ENCODINGS).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
               </select>
               <p className="fiscal-muted text-xs mt-1">{ENCODINGS[encoding].detail}</p>
             </div>
             <label className="flex items-start gap-2 text-sm">
               <input type="checkbox" checked={truncateExceededFields}
-                onChange={event => setTruncateExceededFields(event.target.checked)} className="mt-1 accent-emerald-700" />
-              Encurtar campos que excedem o limite do leiaute
+                onChange={event => { setTruncateExceededFields(event.target.checked); setError(null); }} className="mt-1 accent-emerald-700" />
+              Encurtar na cópia apenas textos descritivos acima do limite
             </label>
             {(exceeded > 0 || damaged > 0) && <div className="fiscal-warning text-sm" role="status">
               {exceeded > 0 && <p>{exceeded} campos acima do limite do leiaute.</p>}
+              {protectedExceeded > 0 && <p>{protectedExceeded} campo(s) protegido(s): códigos e referências não serão encurtados. Revise no editor ou exporte sem encurtar.</p>}
               {damaged > 0 && <p>{damaged} linhas com possíveis problemas de codificação.</p>}
             </div>}
+            {error && <p className="fiscal-error text-sm" role="alert">{error}</p>}
             <details className="text-xs fiscal-muted">
               <summary className="cursor-pointer">O que é recalculado na exportação</summary>
               <p className="mt-2">Encerramentos dos blocos e contagens dos registros 9900, 9990 e 9999.</p>

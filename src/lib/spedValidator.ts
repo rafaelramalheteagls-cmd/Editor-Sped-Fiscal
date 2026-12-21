@@ -6,12 +6,13 @@
 
 import { SpedLine, ValidationIssue } from '../types';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems } from './spedParser';
-import { validateCnpj, validateCpf, validateChaveNfe, parseSpedDate } from './spedValidationRules';
+import { validateCnpj, validateCpf, validateChaveNfe, isSpedAccessKeyShape, normalizeCnpj, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
-import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
-import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
+import { canShortenSpedText } from './spedExporter';
+import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 import { validatePvaLayout } from './pvaLayoutValidator';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
@@ -52,6 +53,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
   }
 
+  const layoutVersion = regMap.get('0000')?.[0]?.fields[0];
   // 2.1. Validação Geral de Tamanho Máximo de Campos (Regra Oficial PVA: "Tamanho do campo inválido")
   // e Detecção de Caracteres Corrompidos / Mojibake
   for (const line of lines) {
@@ -67,7 +69,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
     const limits = SPED_FIELD_LIMITS[line.reg];
     if (limits) {
-      const fieldNames = SPED_LAYOUT[line.reg] || [];
+      const fieldNames = getSpedFieldNames(line.reg, layoutVersion);
       for (let idx = 0; idx < line.fields.length; idx++) {
         const fieldName = fieldNames[idx] || `CAMPO_${idx + 1}`;
         const val = line.fields[idx] || '';
@@ -88,8 +90,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
               found: val.length,
               fieldName,
             },
-            canFix: true,
-            fixAction: 'fix_field_lengths',
+            ...(canShortenSpedText(line.reg, fieldName) ? { canFix: true, fixAction: 'fix_field_lengths' as const } : {}),
             relatedLines: [line.lineNumber],
           });
         }
@@ -487,7 +488,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     if (['02', '03', '04', '05'].includes(codSit)) return;
 
     // Chave de acesso SEFAZ
-    if (chvNfe && chvNfe.length === 44) {
+    if (chvNfe) {
       if (!validateChaveNfe(chvNfe)) {
         issues.push({
           id: `C100_CHV_${c100.lineNumber}`,
@@ -604,8 +605,6 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c170.lineNumber,
             field: 'VL_ICMS',
             message: `Item #${itemNum} da NF #${docNum} com CST 060 (ST cobrada anteriormente) não pode ter destaque de ICMS.`,
-            canFix: true,
-            fixAction: 'fix_c100_structure',
           });
         }
       }
@@ -970,10 +969,10 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
 
     // Regra Oficial PVA: O CNPJ/CPF da chave do documento eletrônico não confere com o CNPJ/CPF do participante informado.
-    if (/^\d{44}$/.test(chvCte) && rD100.fields[1]?.trim() === '1') {
+    if (isSpedAccessKeyShape(chvCte) && rD100.fields[1]?.trim() === '1') {
       const cnpjChave = chvCte.substring(6, 20);
       const partInfo = participantMap.get(codPart);
-      const cnpjPart = partInfo?.cnpj?.replace(/[^\d]/g, '') || '';
+      const cnpjPart = normalizeCnpj(partInfo?.cnpj ?? '') || (/^\d{11}$/.test(partInfo?.cpf ?? '') ? partInfo!.cpf!.padStart(14, '0') : '');
 
       if (cnpjChave !== cnpjPart) {
         const canFix = participantRelinks.has(rD100.id);
@@ -1256,6 +1255,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // 7. VALIDAÇÃO OFICIAL PVA - BLOCO E (APURAÇÃO DO ICMS OPERAÇÕES PRÓPRIAS)
   // ========================================================================
   const rE100List = regMap.get('E100') || [];
+  const unsupportedAssessment = getUnsupportedFiscalLayoutNotice(lines);
   const rE110List = regMap.get('E110') || [];
   const rE111List = regMap.get('E111') || [];
   const rE116List = regMap.get('E116') || [];
@@ -1350,7 +1350,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   }
 
   // Validação dos registros E110
-  for (const rE110 of rE110List) {
+  for (const rE110 of unsupportedAssessment ? [] : rE110List) {
     const vlTotDebitos = parseFloatSped(rE110.fields[0]);
     const vlAjDebitos = parseFloatSped(rE110.fields[1]);
     const vlTotAjDebitos = parseFloatSped(rE110.fields[2]);

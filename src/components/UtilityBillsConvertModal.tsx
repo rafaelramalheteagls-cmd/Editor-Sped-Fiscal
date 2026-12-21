@@ -50,6 +50,9 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [expandedInvoiceId, setExpandedInvoiceId] = useState<number | null>(null);
 
+  const [conversionNotice, setConversionNotice] = useState<string | null>(null);
+  React.useEffect(() => { if (!isOpen) setConversionNotice(null); }, [isOpen]);
+
   // Mapeamento de customizações do usuário (modelo e seleção)
   const [selectedIds, setSelectedIds] = useState<Record<number, boolean>>({});
   const [customModels, setCustomModels] = useState<Record<number, '06' | '29'>>({});
@@ -67,7 +70,7 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
     const newTypes: Record<number, UtilityType> = {};
 
     for (const cand of initialCandidates) {
-      newSelected[cand.c100Id] = true;
+      newSelected[cand.c100Id] = false;
       newModels[cand.c100Id] = cand.suggestedModel;
       newTypes[cand.c100Id] = cand.suggestedType;
     }
@@ -141,34 +144,36 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
   };
 
   const handleSwitchModel = (c100Id: number, model: '06' | '29') => {
-    setCustomModels(prev => ({ ...prev, [c100Id]: model }));
+    handleSwitchTypeAndModel(c100Id, model === '06' ? 'ENERGIA' : 'AGUA');
   };
 
+  const getConfig = (cand: UtilityCandidateInvoice): UtilityConversionConfig => ({
+    c100Id: cand.c100Id, docNum: cand.docNum,
+    type: customTypes[cand.c100Id] || cand.suggestedType,
+    model: customModels[cand.c100Id] || cand.suggestedModel,
+    // A classificação do consumo, ligação e tensão não pode ser deduzida do fornecedor.
+  });
+
+  // A prévia usa o mesmo conversor da aplicação, nunca um modelo de C590 ilustrativo.
+  const expandedPreview = useMemo(() => {
+    if (!isOpen || expandedInvoiceId === null) return null;
+    const candidate = initialCandidates.find(c => c.c100Id === expandedInvoiceId);
+    if (!candidate) return null;
+    const result = convertUtilityInvoices(lines, [getConfig(candidate)]);
+    if (!result.convertedCount) return { reason: result.skippedInvoices[0]?.reason || 'Conversão indisponível.', rows: [] };
+    const existing = new Set(lines.filter(l => l.reg === 'C500' || l.reg === 'C590').map(l => l.id));
+    return { reason: '', rows: result.updatedLines.filter(l => (l.reg === 'C500' || l.reg === 'C590') && !existing.has(l.id)) };
+  }, [isOpen, expandedInvoiceId, initialCandidates, lines, customModels, customTypes]);
+
   const handleExecuteConversion = () => {
-    const selectedConfigs: UtilityConversionConfig[] = [];
-
-    for (const cand of initialCandidates) {
-      if (selectedIds[cand.c100Id]) {
-        const type = customTypes[cand.c100Id] || cand.suggestedType;
-        const model = customModels[cand.c100Id] || cand.suggestedModel;
-        selectedConfigs.push({
-          c100Id: cand.c100Id,
-          docNum: cand.docNum,
-          type,
-          model,
-          codConsumo: '01',
-          tpLigacao: type === 'ENERGIA' ? '3' : '',
-          codGrupoTensao: type === 'ENERGIA' ? '06' : ''
-        });
-      }
-    }
-
-    if (selectedConfigs.length === 0) return;
-
+    const selectedConfigs = initialCandidates.filter(c => selectedIds[c.c100Id]).map(getConfig);
+    if (!selectedConfigs.length) return;
     const result = convertUtilityInvoices(lines, selectedConfigs);
-    const desc = `Conversão de ${result.convertedCount} fatura(s) de Energia/Água (C100 ➔ C500/C590)`;
-    onApplyConversion(result, desc);
-    onClose();
+    if (result.convertedCount) onApplyConversion(result, `${result.convertedCount} fatura(s) convertida(s) para C500/C590.`);
+    if (result.skippedInvoices.length) {
+      setConversionNotice(`${result.convertedCount} convertida(s); ${result.skippedInvoices.length} preservada(s). ` +
+        result.skippedInvoices.map(i => `NF ${i.docNum}: ${i.reason}`).join('; '));
+    } else onClose();
   };
 
   if (!isOpen) return null;
@@ -188,7 +193,7 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
                   Conversão Especial: Energia & Água (C100 ➔ C500/C590)
                 </h2>
                 <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800">
-                  Conformidade PVA
+                  Revisão assistida
                 </span>
               </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -214,12 +219,13 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
                 Pelo Guia Prático da EFD ICMS/IPI, contas de fornecimento de energia elétrica e água canalizada/esgoto <strong>não podem</strong> constar em C100 (Modelo 01). Devem ser declaradas em <strong>C500</strong> com modelo <strong>06</strong> (Energia) ou <strong>29</strong> (Água) acompanhadas de seus respectivos registros analíticos <strong>C590</strong>.
               </p>
               <p className="text-amber-800/90 dark:text-amber-300/80">
-                ✓ Elimina os filhos incompatíveis (C110, C140, C141, C170, C190).<br />
+                Confira o modelo de cada documento antes de selecioná-lo. Classe de consumo, tipo de ligação e grupo de tensão não são inferidos: complete os campos aplicáveis com os dados da fatura no editor.<br />
                 ✓ Recalcula automaticamente os totalizadores do Bloco C (C990) e Bloco 9 (9900, 9990, 9999).
               </p>
             </div>
           </div>
 
+          {conversionNotice && <p role="status" className="fiscal-warning p-3 text-sm">{conversionNotice}</p>}
           {/* Filters & Search Bar */}
           <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-slate-50 dark:bg-slate-800/40 p-3 rounded-lg border border-slate-200 dark:border-slate-800">
             {/* Type Filter Buttons */}
@@ -328,6 +334,7 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
                         <div className="flex items-center gap-3 min-w-0 flex-1">
                           <button
                             type="button"
+                            aria-label={`Selecionar NF ${cand.docNum}, linha ${cand.c100LineNumber}`} aria-pressed={isSelected}
                             onClick={() => handleToggleSelect(cand.c100Id)}
                             className="flex-shrink-0 text-slate-400 hover:text-emerald-600"
                           >
@@ -444,31 +451,11 @@ export const UtilityBillsConvertModal: React.FC<UtilityBillsConvertModalProps> =
                       </div>
 
                       {/* Expanded SPED Lines Preview */}
-                      {isExpanded && (
-                        <div className="px-4 pb-4 pt-1 bg-slate-50 dark:bg-slate-950/40 border-t border-slate-100 dark:border-slate-800 text-xs space-y-2">
-                          <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
-                            <span className="font-semibold text-[11px] uppercase tracking-wider">
-                              Pré-visualização do Registro Gerado no SPED
-                            </span>
-                            <span className="text-[11px] text-slate-500">
-                              {cand.c170Count} item(ns) C170 e {cand.c190Count} C190 serão sintetizados em C590
-                            </span>
-                          </div>
-
-                          <div className="bg-slate-900 text-emerald-400 font-mono text-[11px] p-3 rounded-lg overflow-x-auto space-y-1 select-all shadow-inner border border-slate-800">
-                            <div className="text-slate-400 text-[10px] mb-1">
-                              // Novo registro mestre C500 (Modelo {currentModel}):
-                            </div>
-                            <div className="whitespace-pre">
-                              {`|C500|0|1|${cand.codPart}|${currentModel}|00|${cand.serie || '000'}|||${cand.docNum}|${cand.dtDoc}|${cand.dtEntrada || cand.dtDoc}|${cand.vlDoc.toFixed(2).replace('.', ',')}|0|${cand.vlDoc.toFixed(2).replace('.', ',')}|0|0|0|${cand.vlBcIcms > 0.001 ? cand.vlBcIcms.toFixed(2).replace('.', ',') : '0'}|${cand.vlIcms > 0.001 ? cand.vlIcms.toFixed(2).replace('.', ',') : '0'}|0|0||${cand.vlPis > 0.001 ? cand.vlPis.toFixed(2).replace('.', ',') : '0'}|${cand.vlCofins > 0.001 ? cand.vlCofins.toFixed(2).replace('.', ',') : '0'}||||||||||||||||`}
-                            </div>
-                            <div className="text-slate-400 text-[10px] mt-2 mb-1">
-                              // Registro(s) analítico(s) C590:
-                            </div>
-                            <div className="whitespace-pre text-emerald-300">
-                              {`|C590|090|${currentType === 'ENERGIA' ? '1253' : '1556'}|0|${cand.vlDoc.toFixed(2).replace('.', ',')}|${cand.vlBcIcms > 0.001 ? cand.vlBcIcms.toFixed(2).replace('.', ',') : '0'}|${cand.vlIcms > 0.001 ? cand.vlIcms.toFixed(2).replace('.', ',') : '0'}|0|0|0||`}
-                            </div>
-                          </div>
+                      {isExpanded && expandedPreview && (
+                        <div className="px-4 pb-4 pt-2 text-xs space-y-2">
+                          <strong>Prévia da conversão desta fatura</strong>
+                          {expandedPreview.reason ? <p className="fiscal-warning">{expandedPreview.reason}</p> :
+                            <pre className="bg-slate-900 text-emerald-300 p-3 rounded-lg overflow-x-auto">{expandedPreview.rows.map(l => l.raw).join('\n')}</pre>}
                         </div>
                       )}
                     </div>

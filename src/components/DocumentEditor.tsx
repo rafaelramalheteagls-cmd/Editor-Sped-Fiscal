@@ -33,6 +33,7 @@ interface DocumentEditorProps {
 export function DocumentEditor({
   lines, initialDocumentId, c100Operation, onDocumentChange, onOpenRecord, onUpdateLineField, onOpenIcmsCstModal, onOpenZeroOutboundIcmsModal,
 }: DocumentEditorProps) {
+  const layoutVersion = useMemo(() => lines.find(line => line.reg === '0000')?.fields[0], [lines]);
   const [query, setQuery] = useState('');
   const [selectedId, setSelectedId] = useState(initialDocumentId);
   const [inspectedId, setInspectedId] = useState<number>();
@@ -151,7 +152,7 @@ export function DocumentEditor({
                 <button type="button" className="fiscal-button fiscal-error"
                   onClick={() => onOpenZeroOutboundIcmsModal(doc.line.id)}>Zerar ICMS</button>}
             </div>
-            {inspected && <RecordInspector key={inspected.id} line={inspected} onSave={onUpdateLineField} onDeselect={() => setInspectedId(undefined)} />}
+            {inspected && <RecordInspector layoutVersion={layoutVersion} key={inspected.id} line={inspected} onSave={onUpdateLineField} onDeselect={() => setInspectedId(undefined)} />}
             {Array.from(sections, ([reg, records]) => (
               <section key={reg} className="mt-5">
                 <h4 className="font-semibold mb-2">{reg === 'C170' ? 'Itens' : 'Registros vinculados'} · {reg}</h4>

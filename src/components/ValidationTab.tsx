@@ -52,6 +52,7 @@ function SimplesCstChoice({ value, onChange }: {
 
 interface ValidationTabProps {
   issues: ValidationIssue[];
+  allowBatch?: boolean;
   onRevalidate: () => void;
   onFixWhitespace0200: () => void;
   onCleanUnused0200: () => void;
@@ -79,6 +80,7 @@ interface ValidationTabProps {
 
 export const ValidationTab: React.FC<ValidationTabProps> = ({
   issues,
+  allowBatch = true,
   onRevalidate,
   onFixWhitespace0200,
   onCleanUnused0200,
@@ -160,7 +162,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   };
   const severityLabels = { ALL: 'Todas', ERRO: 'Erros', ADVERTENCIA: 'Advertências', INFO: 'Informativos' } as const;
   const severityStyle = { ERRO: 'fiscal-error', ADVERTENCIA: 'fiscal-warning', INFO: 'fiscal-muted' };
-  const canReviewBatch = issues.some(issue => issue.fixAction && correctionActions[issue.fixAction]);
+  const canReviewBatch = allowBatch && issues.some(issue => issue.fixAction && correctionActions[issue.fixAction]);
 
   const filteredIssues = issues.filter(issue => {
     if (filterSeverity !== 'ALL' && issue.severity !== filterSeverity) return false;
@@ -274,6 +276,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                   </button>}
                   {groupFix && <button type="button" className="fiscal-button" onClick={() => groupFix()}>
                     {first.fixAction === 'convert_utility_to_c500' ? 'Revisar conversão' :
+                      first.fixAction === 'fix_c100_structure' ? 'Corrigir apenas a ordem do Bloco C' :
                       first.fixAction === 'fix_all_pva_errors' ? 'Revisar correções em lote' :
                         first.fixAction === 'normalize_simples_cst102' ? 'Escolher código para correção' : 'Aplicar correção ao arquivo'}
                   </button>}
@@ -347,7 +350,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 ))}</ul>
               </> : <p className="text-sm">{hasSimplesWarning && !simplesCst
                 ? 'Escolha um código para calcular a prévia.'
-                : 'Nenhuma alteração disponível para aplicação em lote.'}</p>}
+                : batchPreview.summary || 'Nenhuma alteração disponível para aplicação em lote.'}</p>}
             </div>
             <div className="fiscal-dialog-footer fiscal-row justify-end">
               <button type="button" className="fiscal-button" onClick={() => setBatchPreview(null)}>Cancelar</button>

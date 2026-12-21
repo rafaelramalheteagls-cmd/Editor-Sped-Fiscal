@@ -23,7 +23,6 @@ import {
 import { SpedLine, SpedMetadata } from '../types';
 import {
   AccountingPdfReport,
-  parseAccountingPdf,
 } from '../lib/pdfAccountingParser';
 import {
   ReconciliationResult,
@@ -37,12 +36,18 @@ import { reportExportFailure } from '../lib/lazyLibs';
 import { formatCnpjCpf, formatCurrencyBRL, CFOP_SUMMARY_SCOPE } from '../lib/spedParser';
 import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
 
+export type PdfImportState = null
+  | { status: 'loading'; fileName: string; current: number; total: number }
+  | { status: 'error'; fileName: string; message: string };
+
 interface ReconciliationTabProps {
   lines: SpedLine[];
   metadata: SpedMetadata | null;
   pdfReport: AccountingPdfReport | null;
   reconciliation: ReconciliationResult | null;
-  onPdfLoaded: (report: AccountingPdfReport) => void;
+  pdfImport: PdfImportState;
+  onImportPdf: (file: File) => Promise<boolean>;
+  onResumePdf: () => void;
   onClearPdf: () => void;
   onNavigateToRecord: (reg: string, lineId?: number) => void;
   onApplyFix: (doc: ReconciledDocument, fix: ReconciliationFix) => void;
@@ -105,7 +110,9 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   metadata,
   pdfReport,
   reconciliation,
-  onPdfLoaded,
+  pdfImport,
+  onImportPdf,
+  onResumePdf,
   onClearPdf,
   onNavigateToRecord,
   onApplyFix,
@@ -113,12 +120,6 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   onOpenIcmsCstModal,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const [isParsing, setIsParsing] = useState(false);
-  const [parseProgress, setParseProgress] = useState<{ current: number; total: number }>({
-    current: 0,
-    total: 0,
-  });
-  const [parseError, setParseError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [subTab, setSubTab] = useState<SubTabView>('documentos');
@@ -140,28 +141,10 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   }, [lines]);
 
   const handleFileProcess = async (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.pdf') && !file.type.includes('pdf')) {
-      setParseError('Selecione um arquivo válido no formato .pdf emitido pela contabilidade.');
-      return;
-    }
-
-    setIsParsing(true);
-    setParseError(null);
-    setParseProgress({ current: 0, total: 0 });
-
-    try {
-      const buffer = await file.arrayBuffer();
-      const parsed = await parseAccountingPdf(buffer, file.name, (current, total) => {
-        setParseProgress({ current, total });
-      });
-      onPdfLoaded(parsed);
+    if (await onImportPdf(file)) {
       setStatusFilter('DIVERGENT');
       setSubTab('documentos');
       setExpandedKeys({});
-    } catch (err: any) {
-      setParseError(err?.message || 'Não foi possível ler o relatório PDF selecionado.');
-    } finally {
-      setIsParsing(false);
     }
   };
 
@@ -257,7 +240,8 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   );
 
   // Loading State
-  if (isParsing) {
+  if (pdfImport?.status === 'loading') {
+    const parseProgress = pdfImport;
     const pct =
       parseProgress.total > 0
         ? Math.round((parseProgress.current / parseProgress.total) * 100)
@@ -269,7 +253,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
           <ArrowRightLeft className="w-6 h-6 text-emerald-600 dark:text-emerald-400 animate-spin" />
         </div>
         <h3 className="text-base font-bold text-slate-900 dark:text-white mb-1">
-          Lendo relatório fiscal em PDF...
+          Lendo relatório fiscal: {pdfImport.fileName}
         </h3>
         <p className="text-xs text-slate-500 dark:text-slate-400 mb-5 font-mono tabular-nums">
           {parseProgress.total > 0
@@ -287,7 +271,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   }
 
   // Empty / Initial Import State
-  if (!pdfReport || !reconciliation) {
+  if (pdfImport?.status === 'error' || !pdfReport || !reconciliation) {
     return (
       <div className="space-y-4 pb-8">
         {hiddenFileInput}
@@ -309,12 +293,16 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
               {metadata?.razaoSocial || 'Nenhum SPED aberto'} · {spedInboundCount} entradas · {spedOutboundCount} saídas
             </p>
 
-            {parseError && (
-              <div className="mb-5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
+            {pdfImport?.status === 'error' && (
+              <div role="alert" className="mb-5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-red-700 dark:text-red-300">
                 <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-semibold">Erro ao importar PDF</p>
-                  <p className="mt-0.5">{parseError}</p>
+                  <p className="font-semibold">Não foi possível importar “{pdfImport.fileName}”</p>
+                  <p className="mt-0.5">{pdfImport.message}</p>
+                  {pdfReport && <>
+                    <p className="mt-2">O relatório anterior, “{pdfReport.fileName}”, não foi substituído. Os ajustes estão bloqueados. Selecione outro PDF ou confirme que quer voltar ao anterior.</p>
+                    <button type="button" className="fiscal-button mt-2" onClick={onResumePdf}>Voltar a usar “{pdfReport.fileName}”</button>
+                  </>}
                 </div>
               </div>
             )}
@@ -891,7 +879,9 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                                   {entry.cfop || '-'}
                                                 </td>
                                                 <td className="py-1 text-right text-slate-600 dark:text-slate-300">
-                                                  {entry.icmsAliq.toFixed(2)}%
+                                                  {entry.icmsDesdobramentos?.length
+                                                    ? Array.from(new Set(entry.icmsDesdobramentos.map(d => d.aliquota === null ? 'Conferir' : d.aliquota.toFixed(2) + '%'))).join(' / ')
+                                                    : entry.icmsAliq.toFixed(2) + '%'}
                                                 </td>
                                                 <td className="py-1 text-right text-slate-800 dark:text-slate-200">
                                                   {formatCurrencyBRL(entry.valorContabil)}

@@ -3,6 +3,7 @@
  * Suporta Registro de Entradas — Modelo P1/A (com arquitetura extensível por adaptadores para P2/A Saídas).
  */
 
+import { normalizeCnpj } from './spedValidationRules';
 import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 
 // O pdf.js é grande: só é baixado quando um PDF é aberto.
@@ -60,6 +61,9 @@ export interface AccountingPdfEntry {
   cfop: string;
   icmsBase: number;
   icmsAliq: number;
+  /** Valores efetivamente impressos. Sem alíquota única, não usar a linha para correções. */
+  icmsDesdobramentos?: TaxRateDetail[];
+  valorContabilEstimado?: boolean;
   icmsCreditado: number;
   valorIsentas: number;
   valorOutras: number;
@@ -104,6 +108,7 @@ export interface AccountingPdfReport {
     isentas: number;
     outras: number;
   };
+  conflictingPageHeaders?: boolean;
   detailTotalsCheck?: 'MATCH' | 'DIFFERENT' | 'DERIVED';
   ufSummary: AccountingPdfUfRow[];
   ufTotals: {
@@ -142,6 +147,30 @@ const VALID_UFS = new Set([
   'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN',
   'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO',
 ]);
+
+type TaxRateDetail = { aliquota: number | null; base: number; imposto: number };
+
+function addTaxRateDetail(rows: TaxRateDetail[], rateText: string, base: number, tax: number) {
+  // Cód 1 pode imprimir uma linha vazia/zerada ao lado de Cód 2 ou 3.
+  // Sem base ou imposto, a ausência da alíquota não deixa valor a distribuir.
+  if (Math.round(base * 100) === 0 && Math.round(tax * 100) === 0) return;
+  const printedRate = rateText.trim().match(/^(\d{1,3}(?:,\d{1,4})?)\s*%?$/);
+  const numericRate = printedRate && parsePtBrNumber(printedRate[1]);
+  const rate = numericRate !== null && numericRate <= 100 ? numericRate : null;
+  const existing = rows.find(row => row.aliquota === rate);
+  if (existing) {
+    existing.base = Math.round((existing.base + base) * 100) / 100;
+    existing.imposto = Math.round((existing.imposto + tax) * 100) / 100;
+  } else rows.push({ aliquota: rate, base, imposto: tax });
+}
+
+const printedCnpj = /\b[A-Z0-9]{2}\.[A-Z0-9]{3}\.[A-Z0-9]{3}\/[A-Z0-9]{4}-\d{2}\b/;
+
+export function normalizeTaxDocument(raw: string): string {
+  const value = (raw || '').trim();
+  if (/^\d{11}$|^\d{3}\.\d{3}\.\d{3}-\d{2}$/.test(value)) return value.replace(/[.-]/g, '');
+  return normalizeCnpj(value);
+}
 
 export function normalizeDigits(val: string): string {
   return (val || '').replace(/\D/g, '');
@@ -307,8 +336,8 @@ function extractHeaderFromPage(
       razaoSocial = razaoSocial ? `${razaoSocial} ${s}` : s;
     }
     // CNPJ do contribuinte
-    if (it.y >= taxpayerMinY && it.y <= 526 && it.x >= 500 && it.x <= 660 && /\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/.test(s)) {
-      cnpj = s;
+    if (it.y >= taxpayerMinY && it.y <= 526 && it.x >= 500 && it.x <= 660 && (s.match(printedCnpj) || normalizeCnpj(s))) {
+      cnpj = s.match(printedCnpj)?.[0] || s;
     }
     // Inscrição Estadual
     if (it.y >= 496 && it.y <= 510 && it.x >= 90 && it.x <= 400 && !s.toLowerCase().includes('inscri')) {
@@ -331,7 +360,7 @@ function extractHeaderFromPage(
       : (modelType === 'P2A_SAIDAS' ? 'Registro de Saídas (Modelo P2/A)' : 'Registro de Entradas (Modelo P1/A)'),
     razaoSocial: razaoSocial.trim(),
     cnpj: cnpj.trim(),
-    cnpjNormalizado: normalizeDigits(cnpj),
+    cnpjNormalizado: normalizeCnpj(cnpj),
     ie: ie.trim(),
     periodoTexto: explicitRange?.join(' a ') ?? periodoTexto.trim(),
     mesAno: parsePeriodoToMesAno(explicitRange?.join(' a ') ?? periodoTexto),
@@ -373,7 +402,7 @@ function extractPortraitHeaderFromPage(
       if (leftText) razaoSocial = leftText;
     }
 
-    const cnpjMatch = rowText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+    const cnpjMatch = rowText.match(printedCnpj);
     if (cnpjMatch && !cnpj) {
       cnpj = cnpjMatch[0];
     }
@@ -411,7 +440,7 @@ function extractPortraitHeaderFromPage(
         : 'Registro de Entradas (RE — Modelo P1)',
     razaoSocial: razaoSocial.trim(),
     cnpj: cnpj.trim(),
-    cnpjNormalizado: normalizeDigits(cnpj),
+    cnpjNormalizado: normalizeCnpj(cnpj),
     ie: ie.trim(),
     periodoTexto: periodoTexto.trim(),
     mesAno: parsePeriodoToMesAno(periodoTexto),
@@ -440,7 +469,7 @@ function extractTermoHeaderFromPage(
     if (nomeMatch && !razaoSocial) {
       razaoSocial = nomeMatch[1].trim();
     }
-    const cnpjMatch = rowText.match(/CNPJ:\s*(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})/i) || rowText.match(/\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}/);
+    const cnpjMatch = rowText.match(printedCnpj);
     if (cnpjMatch && !cnpj) {
       cnpj = cnpjMatch[1] || cnpjMatch[0];
     }
@@ -465,7 +494,7 @@ function extractTermoHeaderFromPage(
         : 'Registro de Entradas (RE — Modelo P1)',
     razaoSocial,
     cnpj,
-    cnpjNormalizado: normalizeDigits(cnpj),
+    cnpjNormalizado: normalizeCnpj(cnpj),
     ie,
     periodoTexto,
     mesAno: parsePeriodoToMesAno(periodoTexto),
@@ -589,7 +618,7 @@ function parseP1ADetailPage(
 
     // Valores Fiscais (podem ter múltiplas sub-linhas: Cód 1, Cód 2, Cód 3, ICMS/IPI)
     let icmsBase = 0;
-    let icmsAliq = 0;
+    const icmsDesdobramentos: TaxRateDetail[] = [];
     let icmsCreditado = 0;
     let valorIsentas = 0;
     let valorOutras = 0;
@@ -637,7 +666,7 @@ function parseP1ADetailPage(
         } else {
           if (codStr === '1' || (!codStr && (baseVal > 0 || impVal > 0))) {
             icmsBase += baseVal;
-            if (aliqVal > 0) icmsAliq = aliqVal;
+            addTaxRateDetail(icmsDesdobramentos, aliqStr, baseVal, impVal);
             icmsCreditado += impVal;
           } else if (codStr === '2') {
             valorIsentas += baseVal;
@@ -675,7 +704,7 @@ function parseP1ADetailPage(
       numeroNormalizado: normalizeDocNumber(numero),
       dataDocto: dataDocto || dataEntrada,
       cnpjEmitente,
-      cnpjNormalizado: normalizeDigits(cnpjEmitente),
+      cnpjNormalizado: normalizeTaxDocument(cnpjEmitente),
       uf: uf.toUpperCase(),
       ieEmitente,
       nomeEmitente: nomeEmitente.trim(),
@@ -683,7 +712,8 @@ function parseP1ADetailPage(
       codContabil,
       cfop: cleanCfop,
       icmsBase: Math.round(icmsBase * 100) / 100,
-      icmsAliq: Math.round(icmsAliq * 100) / 100,
+      icmsAliq: icmsDesdobramentos.length === 1 ? icmsDesdobramentos[0].aliquota ?? 0 : 0,
+      icmsDesdobramentos,
       icmsCreditado: Math.round(icmsCreditado * 100) / 100,
       valorIsentas: Math.round(valorIsentas * 100) / 100,
       valorOutras: Math.round(valorOutras * 100) / 100,
@@ -860,6 +890,10 @@ function parseP2ADetailPage(
 
     const observacoes = obsPart.replace(/\s+/g, ' ').trim();
     const { ipiNaoCreditado, baseSt, icmsRetido } = parseObservacoesMetadata(observacoes);
+    const icmsBase = Math.round(parsePtBrNumber(baseStr) * 100) / 100;
+    const icmsCreditado = Math.round(parsePtBrNumber(impStr) * 100) / 100;
+    const icmsDesdobramentos: TaxRateDetail[] = [];
+    addTaxRateDetail(icmsDesdobramentos, aliqStr, icmsBase, icmsCreditado);
 
     entries.push({
       id: `p${pageNum}-r${rIdx}-${normalizeDigits(activeNumero)}-${cleanCfop}`,
@@ -880,9 +914,10 @@ function parseP2ADetailPage(
       valorContabil: Math.round(parsePtBrNumber(valorContabilStr) * 100) / 100,
       codContabil: activeCodContabil,
       cfop: cleanCfop,
-      icmsBase: Math.round(parsePtBrNumber(baseStr) * 100) / 100,
-      icmsAliq: Math.round(parsePtBrNumber(aliqStr) * 100) / 100,
-      icmsCreditado: Math.round(parsePtBrNumber(impStr) * 100) / 100,
+      icmsBase,
+      icmsAliq: icmsDesdobramentos[0]?.aliquota ?? 0,
+      icmsDesdobramentos,
+      icmsCreditado,
       valorIsentas: Math.round(parsePtBrNumber(isentasStr) * 100) / 100,
       valorOutras: Math.round(parsePtBrNumber(outrasStr) * 100) / 100,
       ipiBase: 0,
@@ -1369,7 +1404,9 @@ function parsePortraitP1P2DetailPage(
         const iVal = parsePtBrNumber(icmsImpStr);
         if (icmsCod === '1' || (!icmsCod && (aVal > 0 || iVal > 0))) {
           previousEntry.icmsBase = Math.round((previousEntry.icmsBase + bVal) * 100) / 100;
-          if (aVal > 0) previousEntry.icmsAliq = aVal;
+          const details = previousEntry.icmsDesdobramentos ??= [];
+          addTaxRateDetail(details, icmsAliqStr, bVal, iVal);
+          previousEntry.icmsAliq = details.length === 1 ? details[0].aliquota ?? 0 : 0;
           previousEntry.icmsCreditado = Math.round((previousEntry.icmsCreditado + iVal) * 100) / 100;
         } else if (icmsCod === '2') {
           previousEntry.valorIsentas = Math.round((previousEntry.valorIsentas + bVal) * 100) / 100;
@@ -1410,9 +1447,7 @@ function parsePortraitP1P2DetailPage(
         : dataDocto;
 
     const cnpjRaw = hasEmitenteCol ? findInRange(anchorRow.items, emitenteMin, hasUfCol ? ufMin : valContabilMin) : '';
-    const cnpjEmitente = /(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{3}\.\d{3}\.\d{3}-\d{2})/.test(cnpjRaw)
-      ? cnpjRaw
-      : '';
+    const cnpjEmitente = normalizeTaxDocument(cnpjRaw) ? cnpjRaw : '';
     const uf = hasUfCol || !hasLeftDateCol ? findInRange(anchorRow.items, ufMin, ufMax).toUpperCase() : '';
     const valorContabilAnchor = Math.round(parsePtBrNumber(findInRange(anchorRow.items, valContabilMin, valContabilMax)) * 100) / 100;
     const codContabil = findInRange(anchorRow.items, codContabilMin, codContabilMax);
@@ -1425,7 +1460,7 @@ function parsePortraitP1P2DetailPage(
     interface BucketAcc {
       cfop: string;
       icmsBase: number;
-      icmsAliq: number;
+      icmsDesdobramentos: TaxRateDetail[];
       icmsCreditado: number;
       valorIsentas: number;
       valorOutras: number;
@@ -1449,7 +1484,7 @@ function parsePortraitP1P2DetailPage(
         acc = {
           cfop: activeCfop,
           icmsBase: 0,
-          icmsAliq: 0,
+          icmsDesdobramentos: [],
           icmsCreditado: 0,
           valorIsentas: 0,
           valorOutras: 0,
@@ -1473,7 +1508,7 @@ function parsePortraitP1P2DetailPage(
 
         if (icmsCod === '1' || (!icmsCod && (aVal > 0 || iVal > 0))) {
           acc.icmsBase += bVal;
-          if (aVal > 0) acc.icmsAliq = aVal;
+          addTaxRateDetail(acc.icmsDesdobramentos, icmsAliqStr, bVal, iVal);
           acc.icmsCreditado += iVal;
         } else if (icmsCod === '2') {
           acc.valorIsentas += bVal;
@@ -1535,7 +1570,7 @@ function parsePortraitP1P2DetailPage(
         numeroNormalizado: normalizeDocNumber(numeroRaw),
         dataDocto,
         cnpjEmitente,
-        cnpjNormalizado: normalizeDigits(cnpjEmitente),
+        cnpjNormalizado: normalizeTaxDocument(cnpjEmitente),
         uf: VALID_UFS.has(uf) ? uf : '',
         ieEmitente: '',
         nomeEmitente: '',
@@ -1543,7 +1578,9 @@ function parsePortraitP1P2DetailPage(
         codContabil,
         cfop: b.cfop,
         icmsBase: Math.round(b.icmsBase * 100) / 100,
-        icmsAliq: Math.round(b.icmsAliq * 100) / 100,
+        icmsAliq: b.icmsDesdobramentos.length === 1 ? b.icmsDesdobramentos[0].aliquota ?? 0 : 0,
+        icmsDesdobramentos: b.icmsDesdobramentos,
+        valorContabilEstimado: cfopBuckets.length > 1 || !valorContabilAnchor,
         icmsCreditado: Math.round(b.icmsCreditado * 100) / 100,
         valorIsentas: Math.round(b.valorIsentas * 100) / 100,
         valorOutras: Math.round(b.valorOutras * 100) / 100,
@@ -1832,6 +1869,16 @@ function mergeSummaryRowsUf(existing: AccountingPdfUfRow[], incoming: Accounting
   return Array.from(map.values());
 }
 
+/** Representação comparável: o mês e seu intervalo integral são equivalentes. */
+function headerPeriodEvidence(header: Partial<AccountingPdfHeader>) {
+  const range = getAccountingDateRange(header.periodoTexto || '');
+  if (range) return range.join('|');
+  const match = header.mesAno?.match(/^(0[1-9]|1[0-2])\/(\d{4})$/);
+  if (!match) return undefined;
+  const lastDay = new Date(Number(match[2]), Number(match[1]), 0).getDate();
+  return `01/${header.mesAno}|${lastDay}/${header.mesAno}`;
+}
+
 /**
  * Faz o parse completo de um arquivo PDF de relatório contábil (Modelo P1/P1A Entradas e P2/P2A Saídas)
  */
@@ -1866,6 +1913,9 @@ export async function parseAccountingPdf(
   let ufSummary: AccountingPdfUfRow[] = [];
   let explicitUfTotals: AccountingPdfReport['ufTotals'] | undefined;
   const warnings: string[] = [];
+  const pageCnpjs = new Set<string>();
+  const periods = new Set<string>();
+  const books = new Set<string>();
 
   for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
     onProgress?.(pageNum, totalPages);
@@ -1920,6 +1970,21 @@ export async function parseAccountingPdf(
       }
     }
 
+    // Capture explicit evidence even on closing terms or pages from another book.
+    const localVariant = detectLayoutVariant(items, viewport.width, viewport.height);
+    const observed = isTermoPage
+      ? extractTermoHeaderFromPage(items, header.modelType)
+      : localVariant === 'PORTRAIT_P1_P2'
+        ? extractPortraitHeaderFromPage(items, header.modelType, viewport.width, viewport.height)
+        : extractHeaderFromPage(items, header.modelType, localVariant);
+    if (observed.cnpjNormalizado) pageCnpjs.add(observed.cnpjNormalizado);
+    const period = headerPeriodEvidence(observed);
+    if (period) periods.add(period);
+    const heading = items.filter(item => item.y >= viewport.height - 125).map(item => item.str)
+      .join('').normalize('NFD').replace(/[\u0300-\u036f\s]/g, '').toUpperCase();
+    if (/MODELOP1|REGISTRODEENTRADAS|RE-MODELO/.test(heading)) books.add('P1A_ENTRADAS');
+    if (/MODELOP2|REGISTRODESAIDAS|RS-MODELO/.test(heading)) books.add('P2A_SAIDAS');
+
     if (isTermoPage) {
       continue;
     }
@@ -1929,7 +1994,7 @@ export async function parseAccountingPdf(
       if (!header.razaoSocial && pageHeaderInfo.razaoSocial) header.razaoSocial = pageHeaderInfo.razaoSocial;
       if (!header.cnpj && pageHeaderInfo.cnpj) {
         header.cnpj = pageHeaderInfo.cnpj;
-        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeDigits(pageHeaderInfo.cnpj);
+        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeCnpj(pageHeaderInfo.cnpj);
       }
       if (!header.ie && pageHeaderInfo.ie) header.ie = pageHeaderInfo.ie;
       if (!header.periodoTexto && pageHeaderInfo.periodoTexto) header.periodoTexto = pageHeaderInfo.periodoTexto;
@@ -1972,7 +2037,7 @@ export async function parseAccountingPdf(
       if (!header.razaoSocial && pageHeaderInfo.razaoSocial) header.razaoSocial = pageHeaderInfo.razaoSocial;
       if (!header.cnpj && pageHeaderInfo.cnpj) {
         header.cnpj = pageHeaderInfo.cnpj;
-        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeDigits(pageHeaderInfo.cnpj);
+        header.cnpjNormalizado = pageHeaderInfo.cnpjNormalizado || normalizeCnpj(pageHeaderInfo.cnpj);
       }
       if (!header.ie && pageHeaderInfo.ie) header.ie = pageHeaderInfo.ie;
       if (!header.periodoTexto && pageHeaderInfo.periodoTexto) header.periodoTexto = pageHeaderInfo.periodoTexto;
@@ -2013,6 +2078,12 @@ export async function parseAccountingPdf(
         entries.push(...pageEntries);
       }
     }
+  }
+
+  const conflictingPageHeaders = pageCnpjs.size > 1 || periods.size > 1
+    || Array.from(books).some(book => book !== header.modelType);
+  if (conflictingPageHeaders) {
+    warnings.push('Há cabeçalhos incompatíveis entre páginas (CNPJ, período ou livro). Separe os relatórios; ajustes automáticos bloqueados.');
   }
 
   // Fallback se o PDF não tiver página de Resumo por CFOP (calcula a partir das notas extraídas)
@@ -2057,8 +2128,10 @@ export async function parseAccountingPdf(
       impostoCreditado: totals.impostoCreditado + Math.round(entry.icmsCreditado * 100),
     }), { valorContabil: 0, baseCalculo: 0, impostoCreditado: 0 });
     const fields = ['valorContabil', 'baseCalculo', 'impostoCreditado'] as const;
-    const agrees = fields.every(field => Math.abs(entriesTotals[field] - Math.round(cfopTotals[field] * 100)) <= 1);
+    const agrees = fields.every(field => entriesTotals[field] === Math.round(cfopTotals[field] * 100));
     detailTotalsCheck = agrees ? 'MATCH' : 'DIFFERENT';
+  } else {
+    warnings.push('Sem total geral impresso para conferir os lançamentos. Relatório somente para consulta.');
   }
 
   const ufTotals = explicitUfTotals || {
@@ -2080,6 +2153,7 @@ export async function parseAccountingPdf(
     cfopSummary,
     cfopTotals,
     detailTotalsCheck,
+    conflictingPageHeaders,
     ufSummary,
     ufTotals,
     warnings,

@@ -118,7 +118,7 @@ test('campos aceitam texto comum e rejeitam delimitador e quebras de linha', () 
 test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    chvCte: '35260411111111000191570010000071001000000001',
+    tpCTe: '0', chvCte: '35260411111111000191570010000071001000000001',
     nCT: '7100', serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500,
     tomador: { documento: '00000000000191' },
     cMunIni: '3550308', cMunFim: '3550308',
@@ -129,10 +129,10 @@ test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   const beforeRetry = structuredClone(reopened);
   assert.throws(() => integrateCteIntoSped(reopened, cte), /já consta no SPED/);
   assert.deepEqual(reopened, beforeRetry);
-  assert.throws(() => integrateCteIntoSped(lines, { ...cte, chvCte: '' }), /44 dígitos/);
+  assert.throws(() => integrateCteIntoSped(lines, { ...cte, chvCte: '' }), /44 posições/);
 });
 
-test('a conciliação confirma emitente e número sem depender da série e sem reutilizar documento ambíguo', () => {
+test('a conciliação considera as séries explícitas e não reutiliza documento ambíguo', () => {
   const { lines, metadata } = parseSpedContent(sample);
   const invoice = lines.find(line => line.reg === 'C100');
   const issuer = '11111111000191';
@@ -149,11 +149,14 @@ test('a conciliação confirma emitente e número sem depender da série e sem r
   }, source).documents.filter(doc => doc.pdfEntries.length > 0);
 
   const result = compare([entry, { ...entry, serie: '99', valorContabil: 1000 }]);
-  assert.equal(result.length, 1);
-  const matched = result[0];
+  assert.equal(result.length, 2);
+  const matched = result.find(doc => doc.serie === '001');
   assert.equal(matched.spedDoc.lineId, invoice.id);
-  assert.equal(matched.pdfTotalContabil, 1500);
-  assert.ok(matched.suggestedFixes.length > 0);
+  assert.equal(matched.pdfTotalContabil, 500);
+  const conflicting = result.find(doc => doc.serie === '99');
+  assert.equal(conflicting.status, 'UNCONFIRMED_IDENTITY');
+  assert.equal(conflicting.spedDoc, undefined);
+  assert.deepEqual(conflicting.suggestedFixes, []);
 
   const otherNumero = String(Number(invoice.fields[6]) + 999);
   const unmatched = compare([{ ...entry, numero: otherNumero, numeroNormalizado: otherNumero }])[0];
@@ -224,7 +227,7 @@ test('a apuração com dois períodos preserva cada E110 e emite aviso de confer
 test('CT-e vincula transportadoras com o mesmo sufixo a seus CNPJs completos', () => {
   const { lines } = parseSpedContent(sample);
   const a = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA A', ie: '', cMun: '3550308' },
@@ -315,7 +318,7 @@ test('conciliação de ICMS só aplica valores atribuíveis a analíticos e iten
   };
   const compare = entries => reconcileAccountingPdfWithSped({
     entries, header: { modelType: 'P1A_ENTRADAS', cnpjNormalizado: metadata.cnpj, mesAno: '04/2026' },
-    cfopSummary: [], ufSummary: [], cfopTotals: { valorContabil: 500, impostoCreditado: 90 },
+    detailTotalsCheck: 'MATCH', cfopSummary: [], ufSummary: [], cfopTotals: { valorContabil: 500, impostoCreditado: 90 },
   }, source).documents[0];
 
   const ambiguous = compare([entry]);
@@ -598,7 +601,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
   const lines = syncE110WithAnaliticos(parseSpedContent(sample).lines);
   const originalE110 = lines.find(line => line.reg === 'E110');
   const cte = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 850, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },
@@ -634,7 +637,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
 test('a importação de CT-e exige o tomador do SPED e a data de aquisição na competência', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
     serie: '1', dhEmi: '2026-03-31T12:00:00-03:00', cfop: '5353', vPrest: 100,
     cMunIni: '3550308', cMunFim: '3550308',
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },
@@ -818,10 +821,8 @@ test('NF-e de emissão própria pode ser conciliada pelo participante no leiaute
   assert.equal(compare([entry], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
   assert.equal(compare([{ ...entry, serie: '2' }], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
   const matchedDifferentSeries = compare([{ ...entry, serie: '2' }]);
-  assert.equal(matchedDifferentSeries.documents.length, 1);
-  assert.equal(matchedDifferentSeries.documents[0].status, 'MATCH');
-  assert.equal(matchedDifferentSeries.documents[0].matchedByOwnIssueParticipant, true);
-  assert.deepEqual(matchedDifferentSeries.documents[0].suggestedFixes, []);
+  assert.equal(matchedDifferentSeries.kpis.matchCount, 0);
+  assert.ok(matchedDifferentSeries.documents.every(d => d.status === 'UNCONFIRMED_IDENTITY' && !d.suggestedFixes.length));
   assert.equal(compare([{ ...entry, dataDocto: '03/04/2026' }]).kpis.missingInSpedCount, 1);
   assert.equal(compare([{ ...entry, cnpjNormalizado: '12345678000195' }]).kpis.missingInSpedCount, 1);
   const verifiedKey = fields[7];

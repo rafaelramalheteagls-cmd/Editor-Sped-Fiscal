@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { LayoutList, Files, Plus, Trash2 } from 'lucide-react';
 import type { SpedLine } from '../types';
-import { SPED_LAYOUT, SPED_RECORD_DESCRIPTIONS, SPED_FIELD_LIMITS, CHILD_RECORDS_MAP } from '../lib/spedLayout';
+import { getSpedFieldNames, SPED_RECORD_DESCRIPTIONS, SPED_FIELD_LIMITS, CHILD_RECORDS_MAP } from '../lib/spedLayout';
 import { extractC100DocNum, matchesC100Operation } from '../lib/spedParser';
 import type { C100OperationFilter } from '../lib/spedParser';
 import { RecordInspector } from './RecordInspector';
@@ -111,7 +111,8 @@ export function RecordEditorTab({
   const visiblePage = Math.min(page, totalPages);
   const visible = filtered.slice((visiblePage - 1) * pageSize, visiblePage * pageSize);
   const showParentDoc = DOCUMENT_CHILDREN.has(currentReg);
-  const layout = SPED_LAYOUT[currentReg] ?? [];
+  const layoutVersion = records.get('0000')?.[0]?.fields[0];
+  const layout = getSpedFieldNames(currentReg, layoutVersion);
   const fieldCount = useMemo(() => rows.reduce((count, row) => Math.max(count, row.fields.length), layout.length), [rows, layout.length]);
   const allFields = Array.from({ length: fieldCount }, (_, index) => ({ index, name: layout[index] ?? 'Campo ' + (index + 1) }));
   const essential = ESSENTIAL_FIELDS[currentReg]?.flatMap(name => {
@@ -313,7 +314,7 @@ export function RecordEditorTab({
                 </div>
               </div>
               {selected && <div className="min-w-0">
-                <RecordInspector key={selected.id + ':' + (field?.revision ?? 0)} line={selected} fieldIndex={field?.index}
+                <RecordInspector layoutVersion={layoutVersion} key={selected.id + ':' + (field?.revision ?? 0)} line={selected} fieldIndex={field?.index}
                   onSave={onUpdateLineField} onDeselect={() => selectRow()} />
                 <button type="button" className="fiscal-button fiscal-error mt-2"
                   onClick={() => { selectRow(); onDeleteLine(selected.id); }}>

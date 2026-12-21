@@ -6,10 +6,23 @@
 import { CteData, CteIcmsMode, SpedLine } from '../types';
 import { formatFloatSped } from './spedParser';
 import { SPED_LAYOUT } from './spedLayout';
-import { parseSpedDate } from './spedValidationRules';
-import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, syncE110WithAnaliticos } from './spedFiscalSync';
+import { normalizeCnpj, parseSpedDate } from './spedValidationRules';
+import { getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, syncE110WithAnaliticos } from './spedFiscalSync';
 
 const d100KeyIndex = SPED_LAYOUT.D100.indexOf('CHV_CTE');
+
+// Letters are confined to the CNPJ base; the series, model, number and DV stay numeric.
+function assertSupportedCte(key: string, type: string, xmlModel?: string) {
+  if (!/^\d{6}[A-Z0-9]{12}\d{26}$/.test(key)) {
+    throw new Error('A chave de acesso do CT-e deve ter 44 posições; apenas a base do CNPJ admite letras.');
+  }
+  if (key.slice(20, 22) !== '57' || (xmlModel !== undefined && xmlModel !== '57')) {
+    throw new Error('A importação suporta somente o modelo 57 (CT-e).');
+  }
+  if (type !== '0') {
+    throw new Error('A importação suporta somente CT-e normal (tpCTe=0). Tipo ausente, complementar, de anulação ou substituto não pode ser lançado como normal.');
+  }
+}
 
 /**
  * Faz o parsing de string XML do CT-e 3.00 ou 4.00
@@ -33,9 +46,10 @@ export function parseCteXml(xmlText: string): CteData {
   if (infCte && infCte.getAttribute('Id')) {
     chvCte = (infCte.getAttribute('Id') || '').replace(/^CTe/, '').trim();
   }
-  if (!/^\d{44}$/.test(chvCte)) throw new Error('O XML não contém uma chave de acesso de CT-e com 44 dígitos.');
 
   const ide = child(infCte, 'ide');
+  const tpCTe = getTagValue('tpCTe', ide);
+  assertSupportedCte(chvCte, tpCTe, getTagValue('mod', ide));
   const emit = child(infCte, 'emit');
   const dest = child(infCte, 'dest');
   const vPrestEl = child(infCte, 'vPrest');
@@ -102,6 +116,7 @@ export function parseCteXml(xmlText: string): CteData {
   const destNome = getTagValue('xNome', dest);
 
   return {
+    tpCTe,
     chvCte,
     nCT,
     serie,
@@ -158,6 +173,8 @@ function validateCteForSped(lines: SpedLine[], cte: CteData, serviceDate: string
 }
 
 export function getCteIcmsAssessmentNotice(lines: SpedLine[]): string | undefined {
+  const layoutNotice = getUnsupportedFiscalLayoutNotice(lines);
+  if (layoutNotice) return layoutNotice;
   if (!lines.some(line => line.reg === 'E110')) return 'O SPED está sem registro E110. Confira a apuração do ICMS após integrar o CT-e.';
   if (hasMultipleIcmsAssessments(lines)) return MULTIPLE_ICMS_ASSESSMENTS_NOTICE;
 }
@@ -177,7 +194,7 @@ export function integrateCteIntoSped(
   serviceDate = cte.dhEmi,
 ): { updatedLines: SpedLine[]; message: string } {
   const accessKey = cte.chvCte.trim();
-  if (!/^\d{44}$/.test(accessKey)) throw new Error('A chave de acesso do CT-e deve ter 44 dígitos.');
+  assertSupportedCte(accessKey, cte.tpCTe);
   const existing = lines.find(line => line.reg === 'D100'
     && line.fields[d100KeyIndex]?.replace(/[\s.-]/g, '') === accessKey);
   if (existing) throw new Error('Este CT-e já consta no SPED no registro D100 da linha ' + existing.lineNumber + '.');
@@ -196,8 +213,11 @@ export function integrateCteIntoSped(
   const newLines = [...lines];
   let nextId = lines.reduce((max, line) => Math.max(max, line.id), 0) + 1;
 
-  const carrierCnpj = cte.emit.cnpj.replace(/[\s./-]/g, '');
-  if (!/^\d{14}$/.test(carrierCnpj)) throw new Error('O CNPJ da transportadora no CT-e deve ter 14 dígitos.');
+  const carrierCnpj = normalizeCnpj(cte.emit.cnpj);
+  if (!carrierCnpj) throw new Error('O CNPJ da transportadora no CT-e deve ter 14 posições válidas.');
+  if (/[A-Z]/.test(accessKey + carrierCnpj) && carrierCnpj !== accessKey.slice(6, 20)) {
+    throw new Error('O CNPJ da transportadora não confere com a chave de acesso do CT-e.');
+  }
 
   const participants = lines.filter(line => line.reg === '0150');
   const usedCodes = new Map<string, number>();
@@ -207,7 +227,7 @@ export function integrateCteIntoSped(
   }
   const existing0150 = participants.find(line =>
     line.fields[0]?.trim() && usedCodes.get(line.fields[0].trim()) === 1
-    && line.fields[3]?.replace(/[\s./-]/g, '') === carrierCnpj
+    && normalizeCnpj(line.fields[3] ?? '') === carrierCnpj
   );
 
   let finalCodPart = existing0150?.fields[0] || `TR_${carrierCnpj.slice(-8)}`;
@@ -293,7 +313,7 @@ export function integrateCteIntoSped(
     accessKey,
     dtDoc,
     dtAp,
-    '0',
+    cte.tpCTe,
     '',
     formatFloatSped(cte.vPrest),
     '0,00',

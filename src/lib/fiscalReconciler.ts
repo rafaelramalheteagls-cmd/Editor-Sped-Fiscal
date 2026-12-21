@@ -9,7 +9,7 @@ import { SpedLine, SpedMetadata } from '../types';
 import {
   AccountingPdfReport,
   AccountingPdfEntry,
-  normalizeDigits,
+  normalizeTaxDocument,
   normalizeDocNumber,
   normalizeSerie,
   getAccountingDateRange,
@@ -31,7 +31,7 @@ import {
   syncE110WithAnaliticos,
 } from './spedFiscalSync';
 import { getUfFromCodMun } from './inscricaoEstadual';
-import { parseSpedDate, validateChaveNfe } from './spedValidationRules';
+import { normalizeCnpj, parseSpedDate, validateChaveNfe } from './spedValidationRules';
 
 export type ReconciledDocStatus =
   | 'MATCH'
@@ -102,6 +102,8 @@ export interface ReconciledDocument {
   key: string;
   status: ReconciledDocStatus;
   matchedByOwnIssueParticipant?: boolean;
+  /** Totais podem conferir sem que a distribuição do ICMS esteja confirmada. */
+  icmsBreakdownNeedsReview?: boolean;
   numero: string;
   numeroNormalizado: string;
   serie: string;
@@ -271,7 +273,7 @@ function buildParticipantMap(lines: SpedLine[]): Map<string, {
       const rawDoc = cnpj || cpf;
       map.set(codPart, {
         cnpjCpf: rawDoc,
-        cnpjNormalizado: normalizeDigits(rawDoc),
+        cnpjNormalizado: normalizeTaxDocument(rawDoc),
         nome,
         uf,
       });
@@ -286,7 +288,7 @@ function buildParticipantMap(lines: SpedLine[]): Map<string, {
 function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExtractedDoc[] {
   const partMap = buildParticipantMap(lines);
   const header = lines.find(line => line.reg === '0000');
-  const ownTaxId = normalizeDigits(header?.fields[5] || header?.fields[6] || '');
+  const ownTaxId = normalizeTaxDocument(header?.fields[5] || header?.fields[6] || '');
   const docs: SpedExtractedDoc[] = [];
 
   let i = 0;
@@ -367,7 +369,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
         const partInfo = partMap.get(codPart);
         const isOwnIssue = line.fields[1]?.trim() === '0';
         const expectedIssuerId = isOwnIssue ? ownTaxId : partInfo?.cnpjNormalizado;
-        const keyIssuerId = /^\d{44}$/.test(chvDoc) ? chvDoc.substring(6, 20) : '';
+        const keyIssuerId = /^\d{6}[A-Z0-9]{12}\d{26}$/.test(chvDoc) ? chvDoc.substring(6, 20) : '';
         const cnpjNormalizado = expectedIssuerId && keyIssuerId && expectedIssuerId !== keyIssuerId
           ? ''
           : expectedIssuerId || keyIssuerId;
@@ -466,7 +468,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
  * Agrupa lançamentos do PDF pela identificação do emitente/participante e número do documento fiscal.
  */
 function getDocumentIdentity(cnpj: string, number: string): string | undefined {
-  if (!/^(?:\d{11}|\d{14})$/.test(cnpj) || !/^\d+$/.test(number.trim())) return undefined;
+  if (!cnpj || cnpj !== normalizeTaxDocument(cnpj) || !/^\d+$/.test(number.trim())) return undefined;
   return `${cnpj}|${normalizeDocNumber(number)}`;
 }
 
@@ -496,7 +498,8 @@ function groupPdfEntriesByDocument(entries: AccountingPdfEntry[]): GroupedPdfDoc
   for (const [index, e] of entries.entries()) {
     const identity = getDocumentIdentity(e.cnpjNormalizado, e.numero);
     const sourceRow = e.id?.match(/^p\d+-r\d+(?=-b\d+-)/)?.[0];
-    const key = identity ?? `PDF|${sourceRow ?? index}`;
+    const explicitSerie = e.serie?.trim() ? normalizeSerie(e.serie) : '';
+    const key = identity ? `${identity}|${explicitSerie}` : `PDF|${sourceRow ?? index}`;
     let group = map.get(key);
 
     if (!group) {
@@ -527,8 +530,8 @@ function groupPdfEntriesByDocument(entries: AccountingPdfEntry[]): GroupedPdfDoc
     group.totalBcIcms = round2(group.totalBcIcms + e.icmsBase);
     group.totalIcms = round2(group.totalIcms + e.icmsCreditado);
 
-    const bKey = `${e.cfop}|${e.icmsAliq.toFixed(2)}`;
-    let bucket = group.buckets.find(b => `${b.cfop}|${b.aliquota.toFixed(2)}` === bKey);
+    const bKey = `${e.cfop}|${e.icmsAliq}`;
+    let bucket = group.buckets.find(b => `${b.cfop}|${b.aliquota}` === bKey);
     if (!bucket) {
       bucket = {
         cfop: e.cfop,
@@ -555,6 +558,30 @@ function groupPdfEntriesByDocument(entries: AccountingPdfEntry[]): GroupedPdfDoc
   return Array.from(map.values());
 }
 
+/** Require all observed CFOP/rate buckets to pair uniquely, independent of row order.
+ * A global CFOP rewrite cannot represent a split or merge of source codes. */
+function completeCfopMapping(pdf: ReconciledBucket[], sped: ReconciledBucket[], indOper: string) {
+  const eligibleCfop = indOper === '0' ? /^[123]\d{3}$/ : /^[567]\d{3}$/;
+  if (!pdf.length || pdf.length !== sped.length
+    || [...pdf, ...sped].some(bucket => !eligibleCfop.test(bucket.cfop))) return undefined;
+  const bySource = new Map<string, string>();
+  const byTarget = new Map<string, string>();
+  const used = new Set<ReconciledBucket>();
+  for (const row of sped) {
+    const matches = pdf.filter(p => p.aliquota === row.aliquota
+      && Math.round(p.valorOperacao * 100) === Math.round(row.valorOperacao * 100));
+    if (matches.length !== 1 || used.has(matches[0])) return undefined;
+    const target = matches[0];
+    if ((bySource.has(row.cfop) && bySource.get(row.cfop) !== target.cfop)
+      || (byTarget.has(target.cfop) && byTarget.get(target.cfop) !== row.cfop)) return undefined;
+    bySource.set(row.cfop, target.cfop);
+    byTarget.set(target.cfop, row.cfop);
+    used.add(target);
+  }
+  return Array.from(bySource, ([fromCfop, toCfop]) => ({ fromCfop, toCfop }))
+    .filter(({ fromCfop, toCfop }) => fromCfop !== toCfop);
+}
+
 function buildSuggestedFixes(
   pdfGroup: GroupedPdfDoc,
   spedDoc: SpedExtractedDoc
@@ -568,32 +595,8 @@ function buildSuggestedFixes(
     pdfCfops.length === spedCfops.length &&
     pdfCfops.every((c, idx) => c === spedCfops[idx]);
 
-  // Mapeamento de CFOP quando possível inferir com segurança
-  let cfopMappings: Array<{ fromCfop: string; toCfop: string }> | undefined;
-  if (!cfopsMatch && pdfCfops.length > 0 && spedCfops.length > 0) {
-    if (pdfCfops.length === 1 && spedCfops.length === 1) {
-      cfopMappings = [{ fromCfop: spedCfops[0], toCfop: pdfCfops[0] }];
-    } else if (pdfCfops.length === 1) {
-      // Múltiplos CFOPs no SPED para um único CFOP no PDF
-      cfopMappings = spedCfops.map(sc => ({ fromCfop: sc, toCfop: pdfCfops[0] }));
-    } else if (pdfGroup.buckets.length === spedDoc.analyticBuckets.length) {
-      // Tenta casar pelo Valor da Operação
-      const mappings: Array<{ fromCfop: string; toCfop: string }> = [];
-      const usedPdfIdx = new Set<number>();
-      for (const sb of spedDoc.analyticBuckets) {
-        const matchIdx = pdfGroup.buckets.findIndex(
-          (pb, idx) => !usedPdfIdx.has(idx) && Math.abs(pb.valorOperacao - sb.valorOperacao) <= 0.1
-        );
-        if (matchIdx >= 0) {
-          usedPdfIdx.add(matchIdx);
-          if (sb.cfop !== pdfGroup.buckets[matchIdx].cfop) {
-            mappings.push({ fromCfop: sb.cfop, toCfop: pdfGroup.buckets[matchIdx].cfop });
-          }
-        }
-      }
-      if (mappings.length > 0) cfopMappings = mappings;
-    }
-  }
+  const cfopMappings = !cfopsMatch
+    ? completeCfopMapping(pdfGroup.buckets, spedDoc.analyticBuckets, spedDoc.indOper) : undefined;
 
   if (cfopMappings && cfopMappings.length > 0) {
     const desc = cfopMappings.map(m => `${m.fromCfop} → ${m.toCfop}`).join(', ');
@@ -613,7 +616,7 @@ function buildSuggestedFixes(
   if (cfopsMatch && pdfGroup.buckets.length === spedDoc.analyticBuckets.length) {
     for (const pb of pdfGroup.buckets) {
       const sb = spedDoc.analyticBuckets.find(
-        x => x.cfop === pb.cfop && Math.abs(x.aliquota - pb.aliquota) <= 0.05
+        x => x.cfop === pb.cfop && x.aliquota === pb.aliquota
       );
       if (!sb || Math.abs(sb.baseIcms - pb.baseIcms) > TOLERANCE || Math.abs(sb.valorIcms - pb.valorIcms) > TOLERANCE) {
         bucketIcmsDiff = true;
@@ -622,7 +625,7 @@ function buildSuggestedFixes(
     }
   }
 
-  if (bcDiff > TOLERANCE || icmsDiff > TOLERANCE || bucketIcmsDiff) {
+  if ((cfopsMatch || cfopMappings?.length) && (bcDiff > TOLERANCE || icmsDiff > TOLERANCE || bucketIcmsDiff)) {
     const targetBuckets = pdfGroup.buckets.map(b => ({
       cfop: b.cfop,
       aliquota: b.aliquota,
@@ -636,7 +639,7 @@ function buildSuggestedFixes(
         ? `Zera Base de Cálculo e ICMS na NF ${spedDoc.numero} (SPED: ${formatCurrencyBRL(spedDoc.vlIcms)} → PDF: R$ 0,00)`
         : `Ajusta Base de Cálculo (${formatCurrencyBRL(pdfGroup.totalBcIcms)}) e ICMS (${formatCurrencyBRL(pdfGroup.totalIcms)}) na NF ${spedDoc.numero}`;
 
-    fixes.push({
+    if (cfopsMatch) fixes.push({
       type: 'FIX_ICMS',
       label: pdfGroup.totalIcms === 0 ? 'Zerar ICMS conforme PDF' : 'Sincronizar ICMS com PDF',
       description: icmsActionDesc,
@@ -666,7 +669,7 @@ export function reconcileAccountingPdfWithSped(
 ): ReconciliationResult {
   const targetOper: '0' | '1' = pdfReport.header.modelType === 'P2A_SAIDAS' ? '1' : '0';
   const r0000 = lines.find(l => l.reg === '0000');
-  const spedCnpj = normalizeDigits(r0000?.fields[5] || '');
+  const spedCnpj = normalizeCnpj(r0000?.fields[5] || '');
   const spedPeriodo = getPeriod(r0000?.fields[2]?.trim(), r0000?.fields[3]?.trim());
   const pdfPeriodo = getPdfPeriod(pdfReport.header);
 
@@ -684,7 +687,16 @@ export function reconcileAccountingPdfWithSped(
     targetOper,
   };
 
+  const canApplyCorrections = headerChecks.cnpjMatches && headerChecks.periodoMatches
+    && !pdfReport.conflictingPageHeaders && pdfReport.detailTotalsCheck === 'MATCH';
   const pdfDocs = groupPdfEntriesByDocument(pdfReport.entries);
+  const seriesByIdentity = new Map<string, Set<string>>();
+  for (const doc of pdfDocs) {
+    if (!doc.identity) continue;
+    const series = seriesByIdentity.get(doc.identity) ?? new Set<string>();
+    series.add(doc.serie?.trim() ? normalizeSerie(doc.serie) : '');
+    seriesByIdentity.set(doc.identity, series);
+  }
   const spedDocs = extractSpedDocuments(lines, targetOper);
   const sourceIndexes = new Map(lines.map((line, index) => [line.id, index]));
   const pdfIdentities = new Set(pdfDocs.map(doc => doc.identity));
@@ -724,18 +736,25 @@ export function reconcileAccountingPdfWithSped(
       ? (spedByOwnIssueParticipant.get(pdfDoc.identity) ?? []).filter(candidate => !candidate.isCancelled && pdfDates.has(candidate.dtDoc))
       : [];
     const possibleMatches = candidates.length ? candidates : ownIssueMatches;
-    const ambiguous = possibleMatches.length > 1 || pdfDates.size > 1 || pdfModels.size > 1;
-    const spedMatch = !ambiguous && possibleMatches.length === 1 ? possibleMatches[0] : undefined;
+    const explicit = pdfDoc.serie?.trim() ? normalizeSerie(pdfDoc.serie) : '';
+    const siblings = pdfDoc.identity && seriesByIdentity.get(pdfDoc.identity);
+    const seriesUncertain = !!siblings && siblings.size > 1 && (siblings.has('') || possibleMatches.some(s => !s.serie.trim()));
+    const compatible = possibleMatches.filter(s => !explicit || !s.serie.trim() || explicit === s.serieNormalizada);
+    const seriesConflict = possibleMatches.length > 0 && !compatible.length;
+    const ambiguous = compatible.length > 1 || seriesConflict || seriesUncertain || pdfDates.size > 1 || pdfModels.size > 1;
+    const spedMatch = !ambiguous && compatible.length === 1 ? compatible[0] : undefined;
 
     const pdfZeroValues = isPdfDocumentZeroValues(pdfDoc);
 
     if (!spedMatch) {
-      if (pdfZeroValues && possibleMatches.every(candidate => candidate.isCancelled)) {
+      if (!ambiguous && pdfZeroValues && possibleMatches.every(candidate => candidate.isCancelled)) {
         continue;
       }
       if (ambiguous) possibleMatches.forEach(candidate => ambiguousSpedIds.add(candidate.lineId));
       const discrepancy = !pdfDoc.identity
         ? 'Falta confirmar o documento do emitente ou o número no PDF.'
+        : seriesConflict || seriesUncertain
+          ? 'As séries informadas são incompatíveis ou insuficientes para identificar a nota. Confira o PDF e o SPED.'
         : ambiguous
           ? 'A mesma identificação aponta para mais de um documento. Confira o PDF e o SPED antes de ajustar.'
           : 'Documento com o mesmo emitente e número não localizado no SPED Fiscal.';
@@ -774,6 +793,10 @@ export function reconcileAccountingPdfWithSped(
     matchedSpedIds.add(spedMatch.lineId);
     const matchedByOwnIssueParticipant = ownIssueMatches.length === 1;
 
+    const uncertainCfops = new Set(pdfDoc.entries.flatMap(entry => {
+      const monetary = (entry.icmsDesdobramentos ?? []).filter(d => d.base !== 0 || d.imposto !== 0);
+      return monetary.length > 1 || monetary.some(d => d.aliquota === null) ? [entry.cfop] : [];
+    }));
     const discrepancies: string[] = [];
     let status: ReconciledDocStatus = 'MATCH';
 
@@ -814,11 +837,24 @@ export function reconcileAccountingPdfWithSped(
         discrepancies.push(`${icmsLabel} diverge: PDF ${formatCurrencyBRL(pdfDoc.totalIcms)} × SPED ${formatCurrencyBRL(spedMatch.vlIcms)}.`);
       }
 
-      // Verifica divergência de alíquotas ou valores internos por bucket quando totais empatam
+      // Onde o PDF não comprova o desdobramento, compare somente totais
+      // por CFOP, sem atribuir a base ou o imposto a uma alíquota presumida.
       if (cfopsMatch && status === 'MATCH') {
+        for (const cfop of uncertainCfops) {
+          const sum = (buckets: ReconciledBucket[], field: 'baseIcms' | 'valorIcms') =>
+            buckets.filter(b => b.cfop === cfop).reduce((n, b) => n + Math.round(b[field] * 100), 0);
+          if (sum(pdfDoc.buckets, 'baseIcms') !== sum(spedMatch.analyticBuckets, 'baseIcms')
+            || sum(pdfDoc.buckets, 'valorIcms') !== sum(spedMatch.analyticBuckets, 'valorIcms')) {
+            status = 'VALUE_MISMATCH';
+            discrepancies.push(`Totais de ICMS do CFOP ${cfop} divergem entre PDF e SPED.`);
+          }
+        }
         for (const pb of pdfDoc.buckets) {
+          if (uncertainCfops.has(pb.cfop)) continue;
+          // Alíquota sem base nem imposto não é evidência de divergência.
+          if (pb.baseIcms === 0 && pb.valorIcms === 0) continue;
           const sb = spedMatch.analyticBuckets.find(
-            x => x.cfop === pb.cfop && Math.abs(x.aliquota - pb.aliquota) <= 0.05
+            x => x.cfop === pb.cfop && x.aliquota === pb.aliquota
           );
           if (!sb) {
             status = 'VALUE_MISMATCH';
@@ -848,7 +884,12 @@ export function reconcileAccountingPdfWithSped(
       }
     }
 
-    const proposedFixes = status !== 'MATCH' && status !== 'SPED_INTERNAL_DIFFERENCE' && !matchedByOwnIssueParticipant
+    const estimatedOperations = pdfDoc.entries.some(entry => entry.valorContabilEstimado);
+    if (uncertainCfops.size) {
+      discrepancies.push('Desdobramento de ICMS não confirmado: há múltiplas alíquotas no mesmo lançamento ou alíquota ausente para valor de ICMS. Confira manualmente; sem ajuste automático.');
+    }
+    const proposedFixes = canApplyCorrections && !uncertainCfops.size && !estimatedOperations
+      && status !== 'MATCH' && status !== 'SPED_INTERNAL_DIFFERENCE' && !matchedByOwnIssueParticipant
       ? buildSuggestedFixes(pdfDoc, spedMatch) : [];
     const sourceIndex = sourceIndexes.get(spedMatch.lineId)!;
     const source = proposedFixes.length ? [lines[sourceIndex], ...getDependentSpedLines(lines, sourceIndex)] : [];
@@ -861,6 +902,7 @@ export function reconcileAccountingPdfWithSped(
       key: pdfDoc.key,
       status,
       matchedByOwnIssueParticipant,
+      icmsBreakdownNeedsReview: uncertainCfops.size > 0,
       numero: pdfDoc.numero,
       numeroNormalizado: pdfDoc.numeroNormalizado,
       serie: pdfDoc.serie || spedMatch.serie,
@@ -1060,8 +1102,7 @@ export function reconcileAccountingPdfWithSped(
   const fixableCount = documents.filter(d => d.suggestedFixes.length > 0).length;
 
   return {
-    canApplyCorrections: headerChecks.cnpjMatches && headerChecks.periodoMatches
-      && pdfReport.detailTotalsCheck !== 'DIFFERENT',
+    canApplyCorrections,
     headerChecks,
     kpis: {
       pdfTotalContabil,
@@ -1098,27 +1139,15 @@ const ICMS_RECONCILIATION_NOTICE =
 type IcmsTarget = NonNullable<ReconciliationFix['targetBuckets']>[number];
 
 function findIcmsTarget(targets: IcmsTarget[], cfop: string, rate: number): IcmsTarget | undefined {
-  const sameCfop = targets.filter(target => target.cfop === cfop);
-  const sameRate = sameCfop.filter(target => Math.abs(target.aliquota - rate) <= 0.05);
-  if (sameRate.length === 1) return sameRate[0];
-  return sameCfop.length === 1 ? sameCfop[0] : undefined;
+  const exact = targets.filter(target => target.cfop === cfop && target.aliquota === rate);
+  return exact.length === 1 ? exact[0] : undefined;
 }
 
-function writeIcmsFields(
-  line: SpedLine, rate: number, base: number, tax: number, operationValue: number, zeroing = false,
-) {
-  const [cstIndex, cfopIndex, rateIndex, baseIndex, taxIndex] = line.reg === 'C170' ? [8, 9, 12, 11, 13] : [0, 1, 2, 4, 5];
-  const cst = line.fields[cstIndex]?.trim();
-  line.fields[rateIndex] = formatFloatSped(rate);
+function writeIcmsFields(line: SpedLine, base: number, tax: number) {
+  const [baseIndex, taxIndex] = line.reg === 'C170' ? [11, 13] : [4, 5];
+  // A report of monetary amounts does not authorize changing rate or fiscal classification.
   line.fields[baseIndex] = formatFloatSped(base);
   line.fields[taxIndex] = formatFloatSped(tax);
-
-  if (zeroing && ['000', '020', '101', '201'].includes(cst)) {
-    const cfop = line.fields[cfopIndex]?.trim();
-    line.fields[cstIndex] = ['1403', '2403', '1407', '2407'].includes(cfop) ? '060' : '090';
-  } else if (tax > 0 && ['040', '041', '090'].includes(cst)) {
-    line.fields[cstIndex] = base + 0.05 < operationValue ? '020' : '000';
-  }
   line.raw = '|' + line.reg + '|' + line.fields.join('|') + '|';
 }
 
@@ -1128,56 +1157,30 @@ function reconcileDocumentIcms(analytics: SpedLine[], items: SpedLine[], targets
     !isValid(target.aliquota) || !isValid(target.baseIcms) || !isValid(target.valorIcms)
   )) return false;
 
-  if (targets.every(target => target.baseIcms === 0 && target.valorIcms === 0)) {
-    for (const line of [...analytics, ...items]) writeIcmsFields(line, 0, 0, 0, 0, true);
-    return true;
-  }
-
   const assigned = new Set<IcmsTarget>();
   for (const analytic of analytics) {
     const target = findIcmsTarget(targets, analytic.fields[1]?.trim(), parseFloatSped(analytic.fields[2]));
-    if (!target || assigned.has(target)) return false;
+    if (!target || assigned.has(target)
+      || Math.round(parseFloatSped(analytic.fields[3]) * 100) !== Math.round(target.valorContabil * 100)) return false;
+    // Do not infer a new fiscal treatment from a change between zero and nonzero tax.
+    if ((target.valorIcms > 0) !== (parseFloatSped(analytic.fields[5]) > 0)) return false;
     assigned.add(target);
-    writeIcmsFields(analytic, target.aliquota, target.baseIcms, target.valorIcms, target.valorContabil);
+    writeIcmsFields(analytic, target.baseIcms, target.valorIcms);
   }
   if (assigned.size !== targets.length) return false;
-  if (items.length === 0) return true;
+  if (!items.length) return true;
 
-  const itemsByTarget = new Map<IcmsTarget, SpedLine[]>();
+  // No item-level values exist in the report. Only a sole item with this exact
+  // CFOP/rate can inherit the bucket; a proportional split would be invented.
+  const itemsAssigned = new Set<IcmsTarget>();
   for (const item of items) {
     const target = findIcmsTarget(targets, item.fields[9]?.trim(), parseFloatSped(item.fields[12]));
-    if (!target) return false;
-    const group = itemsByTarget.get(target) ?? [];
-    group.push(item);
-    itemsByTarget.set(target, group);
+    if (!target || itemsAssigned.has(target)
+      || (target.valorIcms > 0) !== (parseFloatSped(item.fields[13]) > 0)) return false;
+    itemsAssigned.add(target);
+    writeIcmsFields(item, target.baseIcms, target.valorIcms);
   }
-
-  for (const target of targets) {
-    const group = itemsByTarget.get(target);
-    if (!group) {
-      if (target.baseIcms || target.valorIcms) return false;
-      continue;
-    }
-
-    const weights = group.map(item => Math.max(0, parseFloatSped(item.fields[5])));
-    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-    const targetBase = Math.round(target.baseIcms * 100);
-    const targetTax = Math.round(target.valorIcms * 100);
-    let cumulativeWeight = 0;
-    let baseAllocated = 0;
-    let taxAllocated = 0;
-    group.forEach((item, index) => {
-      cumulativeWeight += weights[index];
-      const fraction = index === group.length - 1 ? 1
-        : totalWeight > 0 ? cumulativeWeight / totalWeight : (index + 1) / group.length;
-      const nextBase = Math.round(targetBase * fraction);
-      const nextTax = Math.round(targetTax * fraction);
-      writeIcmsFields(item, target.aliquota, (nextBase - baseAllocated) / 100, (nextTax - taxAllocated) / 100, weights[index]);
-      baseAllocated = nextBase;
-      taxAllocated = nextTax;
-    });
-  }
-  return true;
+  return itemsAssigned.size === targets.length;
 }
 
 function prepareReconciliationDocument(source: SpedLine[], fix: ReconciliationFix): SpedLine[] | undefined {
@@ -1197,6 +1200,12 @@ function prepareReconciliationDocument(source: SpedLine[], fix: ReconciliationFi
       if (previous && previous !== mapping.toCfop) return undefined;
       cfops.set(mapping.fromCfop, mapping.toCfop);
     }
+    // A code-level change rewrites every item carrying the source CFOP. A C170
+    // at an unrepresented rate is not covered by the analytic-to-PDF mapping.
+    const analytics = new Set(document.filter(l => l.reg === analyticReg)
+      .map(l => `${l.fields[1]?.trim()}|${parseFloatSped(l.fields[2])}`));
+    if (document.some(l => l.reg === 'C170' && cfops.has(l.fields[9]?.trim())
+      && !analytics.has(`${l.fields[9]?.trim()}|${parseFloatSped(l.fields[12])}`))) return undefined;
     for (const line of document) {
       if (line.reg !== 'C170' && line.reg !== analyticReg) continue;
       const cfopIndex = line.reg === 'C170' ? 9 : 1;
@@ -1245,7 +1254,7 @@ export function applyReconciliationFixToDoc(
   fix: ReconciliationFix,
 ): { updatedLines: SpedLine[]; description: string } {
   const target = doc.spedDoc;
-  if (doc.status === 'UNCONFIRMED_IDENTITY' || doc.status === 'SPED_INTERNAL_DIFFERENCE'
+  if (!doc.suggestedFixes?.includes(fix) || doc.status === 'UNCONFIRMED_IDENTITY' || doc.status === 'SPED_INTERNAL_DIFFERENCE'
     || doc.matchedByOwnIssueParticipant
     || !target || (target.reg !== 'C100' && target.reg !== 'D700')) {
     return { updatedLines: lines, description: 'Documento não suporta ajuste automático direto.' };
@@ -1478,7 +1487,7 @@ export async function exportReconciliationToPdf(
   });
 
   // Quadro 2: Divergências Documento a Documento
-  const divergentDocs = result.documents.filter(d => d.status !== 'MATCH');
+  const divergentDocs = result.documents.filter(d => d.status !== 'MATCH' || d.icmsBreakdownNeedsReview);
   if (divergentDocs.length > 0) {
     const finalY = (doc as any).lastAutoTable?.finalY || 100;
     autoTable(doc, {

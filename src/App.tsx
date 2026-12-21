@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 
 import { SpedLine, SpedMetadata, CteData, CteIcmsMode } from './types';
-import { parseSpedFileForEditing, computeCfopSummary, getParentDocumentLabel, getDependentSpedLines, getSpedFieldStructureError, getSpedMetadata, findUnusedSpedItems, insertSpedRecord } from './lib/spedParser';
+import { parseSpedFileForEditing, computeCfopSummary, getParentDocumentLabel, getDependentSpedLines, getSpedMutationBlockReason, getSpedFieldStructureError, getSpedMetadata, findUnusedSpedItems, insertSpedRecord } from './lib/spedParser';
 import type { C100OperationFilter } from './lib/spedParser';
 import { validateSped } from './lib/spedValidator';
 import { getCteIcmsAssessmentNotice, integrateCteIntoSped } from './lib/cteParser';
@@ -25,7 +25,7 @@ import {
   SpedTxtExportOptions
 } from './lib/spedExporter';
 import { decodeSpedFileBuffer } from './lib/spedEncoding';
-import { SPED_LAYOUT } from './lib/spedLayout';
+import { getSpedFieldNames } from './lib/spedLayout';
 
 import { Navbar } from './components/Navbar';
 import { FiscalDialog } from './components/FiscalDialog';
@@ -35,8 +35,8 @@ import { RecordEditorTab } from './components/RecordEditorTab';
 import { CfopAnalysisTab } from './components/CfopAnalysisTab';
 import { ValidationTab, type BatchCorrectionPreview } from './components/ValidationTab';
 import { GlobalSearchTab } from './components/GlobalSearchTab';
-import { ReconciliationTab } from './components/ReconciliationTab';
-import { AccountingPdfReport } from './lib/pdfAccountingParser';
+import { ReconciliationTab, type PdfImportState } from './components/ReconciliationTab';
+import { AccountingPdfReport, parseAccountingPdf } from './lib/pdfAccountingParser';
 import {
   reconcileAccountingPdfWithSped,
   applyReconciliationFixToDoc,
@@ -51,9 +51,10 @@ import { IcmsCstAdjustModal } from './components/IcmsCstAdjustModal';
 import { ZeroOutboundIcmsModal } from './components/ZeroOutboundIcmsModal';
 import { UtilityBillsConvertModal } from './components/UtilityBillsConvertModal';
 import { ExportModal } from './components/ExportModal';
-import { detectUtilityCandidateInvoices, reorganizeBlockCStructure, UtilityConversionResult } from './lib/utilityBillsConverter';
+import { detectUtilityCandidateInvoices, UtilityConversionResult } from './lib/utilityBillsConverter';
 import { 
-  FiscalSyncResult, 
+  FiscalSyncResult,
+  getUnsupportedFiscalLayoutNotice,
   fixAllInvoicesStructure,
   fixMissingTipoItem0200,
   fixMissing0150Municipios,
@@ -90,6 +91,11 @@ export const App: React.FC = () => {
   const [fileSource, setFileSource] = useState<Pick<SpedMetadata, 'fileName' | 'fileSize'> | null>(null);
   const [savedLines, setSavedLines] = useState<SpedLine[] | null>(null);
   const metadata = useMemo(() => fileSource ? getSpedMetadata(lines, fileSource) : null, [fileSource, lines]);
+  const fiscalLayoutNotice = useMemo(() => {
+    if (!getUnsupportedFiscalLayoutNotice(lines)) return undefined;
+    const version = lines.find(l => l.reg === '0000')?.fields[0]?.trim() || 'não informado';
+    return `Leiaute ${version}: as regras de apuração não foram validadas nesta versão. Os ajustes fiscais automáticos estão bloqueados; você pode consultar, editar manualmente e exportar.`;
+  }, [lines]);
   const hasUnsavedChanges = savedLines !== null && lines !== savedLines;
   const unsavedChanges = useRef(false);
   useLayoutEffect(() => {
@@ -109,6 +115,8 @@ export const App: React.FC = () => {
   const [editorMode, setEditorMode] = useState<'grid' | 'document'>('grid');
   const [currentReg, setCurrentReg] = useState<string>('C100');
   const [pdfReport, setPdfReport] = useState<AccountingPdfReport | null>(null);
+  const [pdfImport, setPdfImport] = useState<PdfImportState>(null);
+  const pdfLoadRequest = useRef(0);
   const spedSession = useRef(0);
   const spedLoadRequest = useRef(0);
   const currentSpedSession = spedSession.current;
@@ -143,16 +151,24 @@ export const App: React.FC = () => {
     return detectUtilityCandidateInvoices(lines).length;
   }, [lines]);
 
+  const blockFiscalAction = () => {
+    if (!fiscalLayoutNotice) return false;
+    showToast(fiscalLayoutNotice, 'info');
+    return true;
+  };
+
   const handleOpenUtilityModal = () => {
+    if (blockFiscalAction()) return;
     setIsUtilityModalOpen(true);
   };
 
   const handleApplyUtilityConversion = (result: UtilityConversionResult, description: string) => {
-    commitLines(result.updatedLines, description);
-    showToast(description, 'success');
+    if (blockFiscalAction()) return;
+    if (result.convertedCount > 0) commitSyncedLines(result.updatedLines, description);
   };
 
   const handleOpenIcmsCstModal = (invoiceId?: number) => {
+    if (blockFiscalAction()) return;
     if (invoiceId !== undefined && !lines.some(line => line.id === invoiceId && line.reg === 'C100')) {
       showToast('A nota selecionada não está mais no arquivo.', 'error');
       return;
@@ -162,15 +178,18 @@ export const App: React.FC = () => {
   };
 
   const handleApplyIcmsCstAdjustment = (result: FiscalSyncResult, description: string) => {
+    if (blockFiscalAction()) return;
     commitLines(result.updatedLines, description);
   };
 
   const handleOpenZeroOutboundIcmsModal = (invoiceId?: number) => {
+    if (blockFiscalAction()) return;
     setSelectedOutboundInvoiceId(invoiceId);
     setIsZeroOutboundIcmsModalOpen(true);
   };
 
   const handleApplyZeroOutboundIcms = (updatedLines: SpedLine[], description: string) => {
+    if (blockFiscalAction()) return;
     commitLines(updatedLines, description);
   };
 
@@ -254,6 +273,8 @@ export const App: React.FC = () => {
       return false;
     }
     spedSession.current++;
+    pdfLoadRequest.current++;
+    setPdfImport(null);
     setPdfReport(null);
     setDeletion(null);
     setLines(lines);
@@ -345,17 +366,48 @@ export const App: React.FC = () => {
 
   // Computed PVA Validation Issues
   const validationIssues = useMemo(() => {
-    return validateSped(lines);
-  }, [lines]);
+    const issues = validateSped(lines);
+    if (!fiscalLayoutNotice) return issues;
+    return issues.map(issue => issue.fixAction === 'fix_c100_structure' && metadata?.codVer === '021'
+      ? issue : { ...issue, canFix: false, fixAction: undefined });
+  }, [lines, fiscalLayoutNotice, metadata?.codVer]);
 
   const validationErrorCount = validationIssues.filter(i => i.severity === 'ERRO').length;
   const validationWarningCount = validationIssues.filter(i => i.severity === 'ADVERTENCIA').length;
 
+  // Keep the pending/failed replacement with its report across tab changes.
+  const handleImportPdf = async (file: File) => {
+    const request = ++pdfLoadRequest.current;
+    const fileName = file.name;
+    setPdfImport({ status: 'loading', fileName, current: 0, total: 0 });
+    try {
+      if (!fileName.toLowerCase().endsWith('.pdf') && !file.type.includes('pdf')) {
+        throw new Error('Selecione um relatório no formato PDF.');
+      }
+      const buffer = await file.arrayBuffer();
+      if (request !== pdfLoadRequest.current) return false;
+      const report = await parseAccountingPdf(buffer, fileName, (current, total) => {
+        if (request === pdfLoadRequest.current) setPdfImport({ status: 'loading', fileName, current, total });
+      });
+      if (request !== pdfLoadRequest.current) return false;
+      setPdfReport(report);
+      setPdfImport(null);
+      showToast(`PDF "${report.fileName}" importado (${report.entries.length} lançamentos)!`, 'success');
+      return true;
+    } catch (error) {
+      if (request === pdfLoadRequest.current) {
+        setPdfImport({ status: 'error', fileName, message: error instanceof Error ? error.message : 'Não foi possível ler o relatório PDF selecionado.' });
+      }
+      return false;
+    }
+  };
+
   // Computed Fiscal Reconciliation (PDF x SPED)
   const reconciliationResult = useMemo(() => {
-    if (!pdfReport) return null;
-    return reconcileAccountingPdfWithSped(pdfReport, lines);
-  }, [pdfReport, lines]);
+    if (!pdfReport || pdfImport !== null) return null;
+    const result = reconcileAccountingPdfWithSped(pdfReport, lines);
+    return fiscalLayoutNotice ? { ...result, canApplyCorrections: false } : result;
+  }, [pdfReport, pdfImport, lines, fiscalLayoutNotice]);
 
   const reconciliationCanApply = Boolean(reconciliationResult?.canApplyCorrections);
 
@@ -413,6 +465,8 @@ export const App: React.FC = () => {
   const handleDeleteLine = (lineId: number) => {
     const index = lines.findIndex(line => line.id === lineId);
     if (index < 0) return;
+    const blocked = getSpedMutationBlockReason(lines, index);
+    if (blocked) { showToast(blocked, 'error'); return; }
     const records = [lines[index], ...getDependentSpedLines(lines, index)];
     if (records.length > 1) setDeletion({ source: lines, records });
     else deleteRecords(records);
@@ -438,7 +492,10 @@ export const App: React.FC = () => {
   // Record Editor: Add line
   const handleAddLine = (reg: string, afterId?: number, operation?: Exclude<C100OperationFilter, 'all'>) => {
     const newLines = insertSpedRecord(lines, reg, afterId, operation);
-    if (newLines === lines) return;
+    if (newLines === lines) {
+      showToast('Não há registro de referência seguro para esta inserção.', 'info');
+      return;
+    }
     commitLines(newLines, `Novo registro ${reg} adicionado.`);
   };
 
@@ -472,6 +529,7 @@ export const App: React.FC = () => {
 
   // Quick Action: Clean unused 0200 items
   const handleCleanUnused0200 = () => {
+    if (blockFiscalAction()) return;
     const unused = findUnusedSpedItems(lines);
     if (unused.length > 0) {
       const removed = new Set(unused.flatMap(({ item, dependents }) => [item, ...dependents]));
@@ -481,19 +539,14 @@ export const App: React.FC = () => {
     }
   };
 
-  // Quick Action: Fix C100 note structural hierarchy and reorganize Block C (C100 before C500)
+  // Corrige apenas a ordem, mantendo registros vinculados e seus valores.
   const handleFixInvoiceStructure = () => {
-    const { updatedLines, fixedNotesCount } = fixAllInvoicesStructure(lines);
-    // Garantir ordenação canônica dos registros do Bloco C (C001 -> C100 -> C300/C400 -> C500/C590 -> C600..C800 -> C990)
-    const reordered = reorganizeBlockCStructure(updatedLines);
-    for (let idx = 0; idx < reordered.length; idx++) {
-      reordered[idx].lineNumber = idx + 1;
+    const { updatedLines } = fixAllInvoicesStructure(lines);
+    if (updatedLines === lines) {
+      showToast('Nenhum grupo pôde ser reordenado com segurança. Confira a estrutura no editor.', 'info');
+      return;
     }
-    const finalLines = recalculateAllSpedTotalizers(reordered);
-    commitLines(
-      finalLines,
-      `Estrutura do Bloco C e de ${fixedNotesCount} nota(s) fiscal(is) corrigida com sucesso conforme hierarquia do PVA!`
-    );
+    commitSyncedLines(updatedLines, 'Ordem do Bloco C ajustada. Os campos das notas e os impostos foram preservados.');
   };
 
   // PVA Fix: 0200 missing TIPO_ITEM
@@ -622,6 +675,7 @@ export const App: React.FC = () => {
 
   // PVA Fix: All PVA errors & warnings batch fix
   const handleFixAllPvaReportErrors = (preview: BatchCorrectionPreview) => {
+    if (blockFiscalAction()) return;
     if (preview.sourceLines !== lines) {
       showToast('O arquivo mudou. Revise a prévia novamente antes de aplicar.', 'info');
       return;
@@ -665,6 +719,7 @@ export const App: React.FC = () => {
 
   // Import CT-e XML
   const handleImportCte = (cte: CteData, icmsMode: CteIcmsMode | undefined, serviceDate: string) => {
+    if (fiscalLayoutNotice) throw new Error(fiscalLayoutNotice);
     if (!fileSource) throw new Error('Abra um arquivo SPED antes de integrar o CT-e.');
     const result = integrateCteIntoSped(lines, cte, icmsMode, serviceDate);
     commitLines(result.updatedLines, result.message);
@@ -676,6 +731,7 @@ export const App: React.FC = () => {
 
   // Apply Inventory Adjustment
   const handleApplyInventoryAdjustment = (newLines: SpedLine[], message: string) => {
+    if (blockFiscalAction()) return;
     commitLines(newLines, message);
     setCurrentReg('H010');
     setActiveTab('editor');
@@ -691,7 +747,7 @@ export const App: React.FC = () => {
         `Tamanho de campos ajustado em ${fixedCount} registro(s) [ex: ${examples}] conforme limite do layout do PVA.`
       );
     } else {
-      showToast('Todos os campos já estão em conformidade com o tamanho máximo do PVA.', 'info');
+      showToast('Nenhum texto pôde ser encurtado. Códigos e referências acima do limite exigem revisão manual.', 'info');
     }
   };
 
@@ -741,17 +797,23 @@ export const App: React.FC = () => {
   // Export handlers
   const exportFileName = metadata?.fileName ? metadata.fileName.replace(/\.txt$/i, '') + '_editado.txt' : 'SPED_Fiscal_Editado.txt';
   const handleExportTxt = (options?: SpedTxtExportOptions) => {
-    const result = downloadSpedTxt(lines, exportFileName, options);
-    setSavedLines(lines);
-    const extraMsg = result.fieldsTruncated > 0 
-      ? ` (${result.fieldsTruncated} campo(s) truncados para o limite do layout)` 
-      : '';
-    showToast(`SPED TXT exportado em ${options?.encoding ?? 'WINDOWS-1252'}${extraMsg}.`, 'success');
+    try {
+      const result = downloadSpedTxt(lines, exportFileName, options);
+      if (result.matchesEditor) setSavedLines(lines);
+      const notes = [];
+      if (result.fieldsTruncated) notes.push(`${result.fieldsTruncated} texto(s) encurtado(s)`);
+      if (result.fieldsTransliterated) notes.push(`${result.fieldsTransliterated} texto(s) convertido(s) para ASCII`);
+      if (!result.matchesEditor) notes.push('a cópia difere do editor; o estado de alterações foi mantido');
+      showToast(`SPED TXT exportado em ${options?.encoding ?? 'WINDOWS-1252'}${notes.length ? ': ' + notes.join('; ') : ''}.`, 'success');
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : 'Não foi possível exportar o TXT.';
+    }
   };
 
   const handleExportCurrentExcel = () => {
     const currentLines = lines.filter(l => l.reg === currentReg);
-    const layout = SPED_LAYOUT[currentReg] || [];
+    const layout = getSpedFieldNames(currentReg, metadata?.codVer);
     const headers = ['Linha', 'Pai_Doc', ...layout];
     const rows = currentLines.map(l => [l.lineNumber, l.parentDoc || '', ...l.fields]);
     exportTableToExcel(headers, rows, `REG_${currentReg}`, `SPED_${currentReg}.xlsx`)
@@ -761,7 +823,7 @@ export const App: React.FC = () => {
 
   const handleExportCurrentCsv = () => {
     const currentLines = lines.filter(l => l.reg === currentReg);
-    const layout = SPED_LAYOUT[currentReg] || [];
+    const layout = getSpedFieldNames(currentReg, metadata?.codVer);
     const headers = ['Linha', 'Pai_Doc', ...layout];
     const rows = currentLines.map(l => [l.lineNumber, l.parentDoc || '', ...l.fields]);
     exportTableToCsv(headers, rows, `SPED_${currentReg}.csv`);
@@ -819,7 +881,7 @@ export const App: React.FC = () => {
         onRedo={handleRedo}
         onFileUpload={handleFileUpload}
         onLoadSample={loadSampleFile}
-        onOpenCteModal={() => setIsCteModalOpen(true)}
+        onOpenCteModal={() => { if (!blockFiscalAction()) setIsCteModalOpen(true); }}
         onOpenPdfModal={handleOpenPdfModal}
         onExportTxt={() => setIsExportModalOpen(true)}
         onExportCurrentExcel={handleExportCurrentExcel}
@@ -828,7 +890,7 @@ export const App: React.FC = () => {
         onOpenIcmsCstModal={() => handleOpenIcmsCstModal()}
         onOpenZeroOutboundIcmsModal={() => handleOpenZeroOutboundIcmsModal()}
         onOpenUtilityModal={handleOpenUtilityModal}
-        onOpenInventoryModal={() => setIsInventoryModalOpen(true)}
+        onOpenInventoryModal={() => { if (!blockFiscalAction()) setIsInventoryModalOpen(true); }}
         utilityCandidatesCount={utilityCandidatesCount}
         currentReg={currentReg}
       />
@@ -849,6 +911,7 @@ export const App: React.FC = () => {
           ))}
         </nav>
         <main className="fiscal-main">
+          {fiscalLayoutNotice && <p className="fiscal-warning mb-3 p-3 text-sm" role="status">{fiscalLayoutNotice}</p>}
           {activeTab === 'dashboard' && (
             <DashboardTab
               metadata={metadata}
@@ -879,7 +942,7 @@ export const App: React.FC = () => {
               onAddLine={handleAddLine}
               onFixWhitespace0200={handleFixWhitespace0200}
               onCleanUnused0200={handleCleanUnused0200}
-              onOpenInventoryModal={() => setIsInventoryModalOpen(true)}
+              onOpenInventoryModal={() => { if (!blockFiscalAction()) setIsInventoryModalOpen(true); }}
               onOpenIcmsCstModal={handleOpenIcmsCstModal}
               onOpenZeroOutboundIcmsModal={handleOpenZeroOutboundIcmsModal}
               onOpenUtilityModal={handleOpenUtilityModal}
@@ -899,6 +962,7 @@ export const App: React.FC = () => {
             <ValidationTab
               key={currentSpedSession}
               issues={validationIssues}
+              allowBatch={!fiscalLayoutNotice}
               onRevalidate={() => {
                 showToast('Validação atualizada!', 'info');
               }}
@@ -937,13 +1001,13 @@ export const App: React.FC = () => {
               metadata={metadata}
               pdfReport={pdfReport}
               reconciliation={reconciliationResult}
-              onPdfLoaded={(report) => {
-                if (currentSpedSession !== spedSession.current) return;
-                setPdfReport(report);
-                showToast(`PDF "${report.fileName}" importado (${report.entries.length} lançamentos)!`, 'success');
-              }}
+              pdfImport={pdfImport}
+              onImportPdf={handleImportPdf}
+              onResumePdf={() => setPdfImport(null)}
               onClearPdf={() => {
+                pdfLoadRequest.current++;
                 setPdfReport(null);
+                setPdfImport(null);
                 showToast('Relatório PDF removido da conciliação.', 'info');
               }}
               onNavigateToRecord={handleNavigateToRecord}
@@ -1044,13 +1108,12 @@ export const App: React.FC = () => {
         onApplyConversion={handleApplyUtilityConversion}
       />
 
-      <ExportModal
-        isOpen={isExportModalOpen}
+      {isExportModalOpen && <ExportModal
         onClose={() => setIsExportModalOpen(false)}
         lines={lines}
         fileName={exportFileName}
         onExport={handleExportTxt}
-      />
+      />}
     </div>
   );
 };

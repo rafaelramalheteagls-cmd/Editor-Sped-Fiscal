@@ -116,6 +116,7 @@ export interface HistoryEntry {
 export type CteIcmsMode = 'XML' | 'ZERO';
 
 export interface CteData {
+  tpCTe: string;
   chvCte: string;
   nCT: string;
   serie: string;

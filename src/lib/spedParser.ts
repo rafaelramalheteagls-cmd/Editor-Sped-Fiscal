@@ -4,35 +4,53 @@
  */
 
 import { SpedLine, SpedMetadata, CfopSummaryItem, CfopTotals, CfopRecordDetail } from '../types';
-import { CHILD_RECORDS_MAP, SPED_LAYOUT } from './spedLayout';
+import { CHILD_RECORDS_MAP, getSpedFieldNames } from './spedLayout';
+import { getPvaRecords, SPED_DESCENDANTS } from './pvaCatalog';
+import { normalizeCnpj } from './spedValidationRules';
 
 export function getDependentSpedLines(lines: SpedLine[], parentIndex: number): SpedLine[] {
-  const childTypes = CHILD_RECORDS_MAP[lines[parentIndex]?.reg];
+  const childTypes = SPED_DESCENDANTS.get(lines[parentIndex]?.reg);
   if (!childTypes) return [];
 
   const dependents: SpedLine[] = [];
   // The TXT encodes the hierarchy by order. Some children have no cached parentId.
-  for (let index = parentIndex + 1; index < lines.length && childTypes.includes(lines[index].reg); index++) {
+  for (let index = parentIndex + 1; index < lines.length && childTypes.has(lines[index].reg); index++) {
     dependents.push(lines[index]);
   }
   return dependents;
 }
 
-const itemReferenceFields = new Set(['COD_ITEM', 'COD_ITEM_ORI', 'COD_ITEM_DEST', 'COD_INS_SUBST', 'IDENT_MERC', 'COD_ANT_ITEM']);
+// An unrecognised register at the subtree boundary could belong to it or be its sibling.
+// Never guess when the consequence is moving or deleting someone else's data.
+export function getSpedMutationBlockReason(lines: SpedLine[], index: number): string | undefined {
+  const anchor = lines[index];
+  if (!anchor) return 'Registro de referência não encontrado.';
+  const end = index + 1 + getDependentSpedLines(lines, index).length;
+  const next = lines[end];
+  if (!getPvaRecords('020')!.has(anchor.reg) || (next && !getPvaRecords('020')!.has(next.reg))) {
+    return 'O vínculo hierárquico de um registro desconhecido não pôde ser confirmado. A estrutura foi preservada.';
+  }
+}
+
+const itemReferenceFields = new Set(['COD_ITEM', 'COD_ITEM_ORI', 'COD_ITEM_DEST', 'COD_INS_SUBST', 'COD_ITEM_ATOMICO', 'COD_ITEM_IPM', 'COD_ANT_ITEM']);
 
 export function findUnusedSpedItems(lines: SpedLine[]): Array<{ item: SpedLine; dependents: SpedLine[] }> {
   const unused = new Set(lines.filter(line => line.reg === '0200').map(line => line.fields[0]?.trim()).filter(Boolean));
+  const declaredVersion = lines.find(line => line.reg === '0000')?.fields[0];
+  const catalog = getPvaRecords(declaredVersion ?? '020');
+  if (!catalog) return []; // Do not classify unknown-version item registrations as unused.
   for (const line of lines) {
     if (unused.size === 0) return [];
-    const layout = SPED_LAYOUT[line.reg] ?? [];
+    const fields = catalog.get(line.reg)?.fields;
     for (const [index, value] of line.fields.entries()) {
       if (line.reg === '0200' && index === 0) continue;
       // A field outside the local layout may belong to a record version the editor does not know.
-      if (value && (index >= layout.length || itemReferenceFields.has(layout[index]))) unused.delete(value.trim());
+      const field = fields?.[index];
+      if (value && (!field || line.fields.length !== fields?.length || itemReferenceFields.has(field.id) || field.source?.includes('0200'))) unused.delete(value.trim());
     }
   }
 
-  return lines.flatMap((item, index) => item.reg === '0200' && unused.has(item.fields[0]?.trim())
+  return lines.flatMap((item, index) => item.reg === '0200' && unused.has(item.fields[0]?.trim()) && !getSpedMutationBlockReason(lines, index)
     ? [{ item, dependents: getDependentSpedLines(lines, index) }]
     : []);
 }
@@ -49,11 +67,13 @@ export function insertSpedRecord(
   const anchor = afterId === undefined
     ? lines.map(line => line.reg).lastIndexOf(reg)
     : lines.findIndex(line => line.id === afterId && line.reg === reg);
-  if (anchor < 0) return lines;
+  if (anchor < 0 || getSpedMutationBlockReason(lines, anchor)) return lines;
 
   const sibling = lines[anchor];
   const insertIndex = anchor + 1 + getDependentSpedLines(lines, anchor).length;
-  const fields = new Array(SPED_LAYOUT[reg]?.length ?? sibling.fields.length).fill('');
+  const version = lines.find(line => line.reg === '0000')?.fields[0];
+  const layout = getSpedFieldNames(reg, version);
+  const fields = new Array(layout.length || sibling.fields.length).fill('');
   if (reg === 'C100' && operation !== undefined) fields[0] = operation;
   const newLine: SpedLine = {
     id: lines.reduce((maxId, line) => Math.max(maxId, line.id), 0) + 1,
@@ -112,13 +132,9 @@ export function formatCurrencyBRL(val: number): string {
 
 export function formatCnpjCpf(val: string): string {
   if (!val) return '-';
-  const clean = val.replace(/\D/g, '');
-  if (clean.length === 14) {
-    return clean.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5');
-  }
-  if (clean.length === 11) {
-    return clean.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
-  }
+  const cnpj = normalizeCnpj(val);
+  if (cnpj) return cnpj.replace(/^(.{2})(.{3})(.{3})(.{4})(.{2})$/, '$1.$2.$3/$4-$5');
+  if (/^\d{11}$/.test(val)) return val.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, '$1.$2.$3-$4');
   return val;
 }
 
