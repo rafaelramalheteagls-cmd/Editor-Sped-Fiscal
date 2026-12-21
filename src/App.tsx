@@ -576,7 +576,7 @@ export const App: React.FC = () => {
     if (fixedCount > 0) {
       commitLines(updatedLines, `Código IBGE de município preenchido em ${fixedCount} participante(s) (0150).`);
     } else {
-      showToast('Nenhum município pôde ser preenchido a partir dos dados do declarante.', 'info');
+      showToast('Nenhum código IBGE pôde ser confirmado pelo endereço ou pelos dados do declarante.', 'info');
     }
   };
 

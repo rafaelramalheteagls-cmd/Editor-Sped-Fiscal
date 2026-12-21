@@ -9,7 +9,7 @@ import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems
 import { validateCnpj, validateCpf, validateChaveNfe, isSpedAccessKeyShape, normalizeCnpj, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
-import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
+import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, suggest0150Municipality, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
 import { canShortenSpedText } from './spedExporter';
 import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 import { validatePvaLayout } from './pvaLayoutValidator';
@@ -298,8 +298,10 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     const isBrasil = isBrazilianParticipant(codPais);
     const municipalityStatus = checkParticipantMunicipality(codPais, codMun);
     if (municipalityStatus !== 'ok') {
-      const canFix = (municipalityStatus === 'missing' || municipalityStatus === 'format')
-        && Boolean(get0150MunicipalityFromHeader(r0150, r0000));
+      const suggestion = suggest0150Municipality(r0150, r0000);
+      const suggestionText = suggestion
+        ? ` Sugestão IBGE: ${suggestion.code} (${suggestion.name}/${suggestion.uf}), ${suggestion.source === 'address' ? 'pelo endereço' : 'pelo cadastro do declarante'}.`
+        : '';
       const guidance = {
         missing: 'Campo 08 (COD_MUN) obrigatório para participante domiciliado no Brasil.',
         format: 'Informe um código de município IBGE de sete dígitos; 9999999 é reservado ao exterior.',
@@ -315,9 +317,9 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         record: '0150',
         line: r0150.lineNumber,
         field: 'COD_MUN',
-        message: `${guidance} Participante [${codPart} - ${nome}].`,
-        canFix,
-        fixAction: canFix ? 'fix_missing_0150_municipios' : undefined,
+        message: `${guidance} Participante [${codPart} - ${nome}].${suggestionText}`,
+        canFix: Boolean(suggestion),
+        fixAction: suggestion ? 'fix_missing_0150_municipios' : undefined,
       });
     }
 

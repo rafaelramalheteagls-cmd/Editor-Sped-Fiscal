@@ -1,8 +1,6 @@
-import ibge from './data/ibge-municipios-2025.json';
+import { getIbgeMunicipality } from './municipioEndereco';
 import confaz from './data/confaz-cest-2026.json';
 import { parseSpedDate } from './spedValidationRules';
-
-const municipalities = new Set(ibge.codes.split(' '));
 
 export function isBrazilianParticipant(country: string): boolean {
   // O campo de país vazio continua sujeito à validação do cadastro nacional.
@@ -10,7 +8,7 @@ export function isBrazilianParticipant(country: string): boolean {
 }
 
 export function isKnownMunicipality(code: string): boolean {
-  return municipalities.has(code);
+  return getIbgeMunicipality(code) !== undefined;
 }
 
 export function checkParticipantMunicipality(country: string, code: string) {

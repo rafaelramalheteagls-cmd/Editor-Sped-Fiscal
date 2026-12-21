@@ -276,6 +276,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                   {groupFix && <button type="button" className="fiscal-button" onClick={() => groupFix()}>
                     {first.fixAction === 'convert_utility_to_c500' ? 'Revisar conversão' :
                       first.fixAction === 'fix_c100_structure' ? 'Corrigir apenas a ordem do Bloco C' :
+                      first.fixAction === 'fix_missing_0150_municipios' ? 'Preencher códigos IBGE' :
                       first.fixAction === 'fix_all_pva_errors' ? 'Revisar correções em lote' :
                         first.fixAction === 'normalize_simples_cst102' ? 'Escolher código para correção' : 'Aplicar correção ao arquivo'}
                   </button>}

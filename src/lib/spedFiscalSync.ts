@@ -5,6 +5,7 @@
  */
 
 import { checkParticipantMunicipality, isBrazilianParticipant, isKnownMunicipality } from './cadastroFiscal';
+import { getIbgeMunicipality, municipalityFrom0150Address } from './municipioEndereco';
 import { SpedLine } from '../types';
 import { parseFloatSped, formatFloatSped, getDependentSpedLines, allocateSpedCents } from './spedParser';
 import { canShortenSpedText, recalculateAllSpedTotalizers } from './spedExporter';
@@ -953,21 +954,34 @@ export function get0150MunicipalityFromHeader(participant: SpedLine, header?: Sp
   return sameEntity ? municipality : undefined;
 }
 
+export function suggest0150Municipality(participant: SpedLine, header?: SpedLine) {
+  const country = participant.fields[2]?.trim() ?? '';
+  const current = participant.fields[6]?.trim() ?? '';
+  const status = checkParticipantMunicipality(country, current);
+  if (participant.reg !== '0150' || !isBrazilianParticipant(country)
+    || (status !== 'missing' && status !== 'format')) return undefined;
+
+  const address = municipalityFrom0150Address(participant.fields[8] ?? '', participant.fields[10] ?? '', participant.fields[11] ?? '');
+  const headerCode = get0150MunicipalityFromHeader(participant, header);
+  if (address.status === 'unresolved') return undefined;
+  if (address.status === 'matched') {
+    if (headerCode && address.city.code !== headerCode) return undefined;
+    return { ...address.city, source: 'address' as const };
+  }
+  const city = headerCode && getIbgeMunicipality(headerCode);
+  return city ? { ...city, source: 'header' as const } : undefined;
+}
+
 export function fixMissing0150Municipios(lines: SpedLine[]): { updatedLines: SpedLine[]; fixedCount: number } {
   const header = lines.find(line => line.reg === '0000');
   let fixedCount = 0;
   const updatedLines = lines.map(line => {
-    if (line.reg !== '0150') return line;
-    const country = line.fields[2]?.trim() ?? '';
-    const status = checkParticipantMunicipality(country, line.fields[6]?.trim() ?? '');
-    if (!isBrazilianParticipant(country) || (status !== 'missing' && status !== 'format')) return line;
-
-    const municipality = get0150MunicipalityFromHeader(line, header);
+    const municipality = suggest0150Municipality(line, header);
     if (!municipality) return line;
 
     const fields = [...line.fields];
     while (fields.length <= 6) fields.push('');
-    fields[6] = municipality;
+    fields[6] = municipality.code;
     fixedCount++;
     return { ...line, fields, raw: '|0150|' + fields.join('|') + '|' };
   });
