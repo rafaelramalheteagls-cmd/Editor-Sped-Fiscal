@@ -33,6 +33,11 @@ export function getIbgeMunicipality(code: string): Municipality | undefined {
   return byCode.get(code);
 }
 
+export function findIbgeMunicipality(name: string, uf: string): Municipality | undefined {
+  const choices = (byName.get(cityKey(name)) ?? []).filter(city => city.uf === uf);
+  return choices.length === 1 ? choices[0] : undefined;
+}
+
 type AddressCity = { status: 'absent' | 'unresolved' } | { status: 'matched'; city: Municipality };
 
 function splitAddress(value: string): string[] {

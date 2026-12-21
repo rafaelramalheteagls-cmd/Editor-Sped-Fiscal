@@ -15,6 +15,7 @@ import { SpedLine, SpedMetadata, CteData, CteIcmsMode } from './types';
 import { parseSpedFileForEditing, computeCfopSummary, getParentDocumentLabel, getDependentSpedLines, getSpedMutationBlockReason, getSpedFieldStructureError, getSpedMetadata, findUnusedSpedItems, insertSpedRecord } from './lib/spedParser';
 import type { C100OperationFilter } from './lib/spedParser';
 import { validateSped } from './lib/spedValidator';
+import { applyCnpjMunicipality, get0150LookupCnpj, type CnpjMunicipality } from './lib/cnpjMunicipio';
 import { getCteIcmsAssessmentNotice, integrateCteIntoSped } from './lib/cteParser';
 import { 
   recalculateAllSpedTotalizers,
@@ -51,6 +52,7 @@ import { IcmsCstAdjustModal } from './components/IcmsCstAdjustModal';
 import { ZeroOutboundIcmsModal } from './components/ZeroOutboundIcmsModal';
 import { UtilityBillsConvertModal } from './components/UtilityBillsConvertModal';
 import { ExportModal } from './components/ExportModal';
+import { CnpjMunicipalityDialog } from './components/CnpjMunicipalityDialog';
 import { detectUtilityCandidateInvoices, UtilityConversionResult } from './lib/utilityBillsConverter';
 import { 
   FiscalSyncResult,
@@ -120,6 +122,12 @@ export const App: React.FC = () => {
   const spedLoadRequest = useRef(0);
   const currentSpedSession = spedSession.current;
   const [encodingReport, setEncodingReport] = useState<EncodingRepairReport | null>(null);
+  const [municipalityLookup, setMunicipalityLookup] = useState<{
+    snapshot: SpedLine[]; record: SpedLine; cnpj: string; session: number; loadRequest: number;
+  } | null>(null);
+  useEffect(() => {
+    setMunicipalityLookup(current => current && (current.snapshot !== lines || current.session !== currentSpedSession) ? null : current);
+  }, [lines, currentSpedSession]);
   const [deletion, setDeletion] = useState<{ source: SpedLine[]; records: SpedLine[] } | null>(null);
 
   // Target navigation for Editor (e.g. from Validation issue or Search)
@@ -309,6 +317,7 @@ export const App: React.FC = () => {
 
   // File Upload Handler
   const handleFileUpload = useCallback(async (file: File) => {
+    setMunicipalityLookup(null);
     const request = ++spedLoadRequest.current;
     try {
       const buffer = await file.arrayBuffer();
@@ -568,6 +577,25 @@ export const App: React.FC = () => {
     } else {
       showToast('Todos os itens do registro 0200 já possuem TIPO_ITEM preenchido.', 'info');
     }
+  };
+
+  const openMunicipalityLookup = (lineNumber: number) => {
+    const record = lines.find(line => line.reg === '0150' && line.lineNumber === lineNumber);
+    const cnpj = record && get0150LookupCnpj(record);
+    if (!record || !cnpj) return;
+    setMunicipalityLookup({ snapshot: lines, record, cnpj, session: spedSession.current, loadRequest: spedLoadRequest.current });
+  };
+
+  const confirmMunicipalityLookup = (result: CnpjMunicipality) => {
+    const lookup = municipalityLookup;
+    if (!lookup || lookup.snapshot !== lines || lookup.session !== spedSession.current
+      || lookup.loadRequest !== spedLoadRequest.current || result.cnpj !== lookup.cnpj) return;
+    const updated = applyCnpjMunicipality(lookup.record, result);
+    if (updated !== lookup.record) {
+      commitSyncedLines(lines.map(line => line === lookup.record ? updated : line),
+        `Código IBGE ${result.code} preenchido na linha ${lookup.record.lineNumber}.`);
+    }
+    setMunicipalityLookup(null);
   };
 
   // PVA Fix: 0150 missing COD_MUN
@@ -969,6 +997,7 @@ export const App: React.FC = () => {
               onFixInvoiceStructure={handleFixInvoiceStructure}
               onFixMissingTipoItem0200={handleFixMissingTipoItem0200}
               onFixMissing0150Municipios={handleFixMissing0150Municipios}
+              onLookupCnpjMunicipality={openMunicipalityLookup}
               onFixD100ParticipantMismatch={handleFixD100ParticipantMismatch}
               onCleanUnused0150={handleCleanUnused0150}
               onNormalizeSimplesCst102={handleNormalizeSimplesCst102}
@@ -1104,6 +1133,10 @@ export const App: React.FC = () => {
         lines={lines}
         onApplyConversion={handleApplyUtilityConversion}
       />
+
+      {municipalityLookup && municipalityLookup.snapshot === lines && municipalityLookup.session === currentSpedSession &&
+        <CnpjMunicipalityDialog cnpj={municipalityLookup.cnpj} lineNumber={municipalityLookup.record.lineNumber}
+          onClose={() => setMunicipalityLookup(null)} onApply={confirmMunicipalityLookup} />}
 
       {isExportModalOpen && <ExportModal
         onClose={() => setIsExportModalOpen(false)}

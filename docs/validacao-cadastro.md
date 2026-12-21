@@ -9,3 +9,9 @@
 ## Preenchimento assistido do COD_MUN
 
 No registro 0150 nacional, o Editor sugere um código IBGE quando o campo está vazio ou malformado e o próprio endereço contém um município com UF (como `Cariacica - ES`, `Cariacica/ES` ou `Cariacica, ES`) ou um município explicitamente rotulado e resolvido de maneira inequívoca. As sugestões são exibidas na validação e só são aplicadas mediante ação do usuário, inclusive no lote revisável. A busca é exata após normalização de acentos, caixa e separadores. Não deduz município por rua, bairro, CEP, estado do declarante ou semelhança textual, não sobrescreve códigos existentes de sete dígitos, salvo o marcador 9999999 indevido em participante nacional e não preenche participante no exterior. Fontes conflitantes permanecem pendentes. Quando o endereço não identifica a cidade, a regra anterior do cabeçalho continua exclusiva para o próprio declarante identificado pelo mesmo CPF/CNPJ.
+
+## Consulta opcional de CNPJ
+
+Quando o município está vazio ou inválido em um 0150 nacional, sem sugestão local e com CNPJ válido, a validação oferece **Consultar CNPJ**. Abrir o diálogo não faz consulta; o botão seguinte envia somente esse CNPJ à [BrasilAPI](https://brasilapi.com.br/docs), que [consulta a Minha Receita](https://github.com/BrasilAPI/BrasilAPI/blob/main/services/cnpj.js). Não há consulta automática, envio de arquivo, busca em lote, credenciais, cache local ou provedor alternativo. A validação e o preenchimento por endereço continuam funcionando offline.
+
+O Editor exige o CNPJ completo do mesmo estabelecimento, o código IBGE de sete dígitos e concordância entre município, UF e a referência local. O resultado é uma sugestão do cadastro disponível no provedor, não comprovação de endereço histórico. **Preencher COD_MUN** grava somente essa célula na sessão corrente, com Desfazer disponível. Se o arquivo ou o registro mudar, o resultado anterior não é aplicável.

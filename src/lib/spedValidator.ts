@@ -13,6 +13,7 @@ import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsA
 import { canShortenSpedText } from './spedExporter';
 import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 import { validatePvaLayout } from './pvaLayoutValidator';
+import { get0150LookupCnpj } from './cnpjMunicipio';
 import { checkItemCest, checkParticipantMunicipality, getCestReferencePeriod, isBrazilianParticipant } from './cadastroFiscal';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
@@ -319,6 +320,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
         field: 'COD_MUN',
         message: `${guidance} Participante [${codPart} - ${nome}].${suggestionText}`,
         canFix: Boolean(suggestion),
+        canLookupCnpjMunicipality: !suggestion && Boolean(get0150LookupCnpj(r0150)),
         fixAction: suggestion ? 'fix_missing_0150_municipios' : undefined,
       });
     }

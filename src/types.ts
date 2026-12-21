@@ -83,6 +83,7 @@ export interface ValidationIssue {
     fieldName?: string;
   };
   canFix?: boolean;
+  canLookupCnpjMunicipality?: boolean;
   fixAction?: 
     | 'clean_0200' 
     | 'fix_whitespace_0200' 

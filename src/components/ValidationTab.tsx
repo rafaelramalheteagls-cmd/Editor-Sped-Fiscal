@@ -59,6 +59,7 @@ interface ValidationTabProps {
   onFixInvoiceStructure?: () => void;
   onFixMissingTipoItem0200?: () => void;
   onFixMissing0150Municipios?: () => void;
+  onLookupCnpjMunicipality?: (lineNumber: number) => void;
   onFixD100ParticipantMismatch?: () => void;
   onCleanUnused0150?: () => void;
   onNormalizeSimplesCst102?: (destination: SimplesCstDestination) => void;
@@ -86,6 +87,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   onFixInvoiceStructure,
   onFixMissingTipoItem0200,
   onFixMissing0150Municipios,
+  onLookupCnpjMunicipality,
   onFixD100ParticipantMismatch,
   onCleanUnused0150,
   onNormalizeSimplesCst102,
@@ -284,6 +286,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 {group.slice(0, listLimit).map(issue => {
                   const fix = issue.fixAction && correctionActions[issue.fixAction];
                   const locations = issue.relatedLines?.length ? issue.relatedLines : [issue.line];
+                  const row = issue.line;
                   return (
                     <article key={issue.id}>
                       <p className="text-sm">{issue.message}</p>
@@ -292,6 +295,11 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                           onClick={() => onNavigateToRecord(issue.record, line)}>
                           {line === undefined ? 'Ver no editor' : 'Abrir linha ' + line}
                         </button>)}
+                        {issue.canLookupCnpjMunicipality && row !== undefined && onLookupCnpjMunicipality && (
+                          <button type="button" className="fiscal-button" onClick={() => onLookupCnpjMunicipality(row)}>
+                            Consultar CNPJ
+                          </button>
+                        )}
                         {!groupFix && issue.canFix && fix && <button type="button" className="fiscal-button" onClick={() => fix(issue.line)}>
                           Aplicar nesta linha
                         </button>}
