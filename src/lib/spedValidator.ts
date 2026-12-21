@@ -8,12 +8,12 @@ import { SpedLine, ValidationIssue } from '../types';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems } from './spedParser';
 import { validateCnpj, validateCpf, validateChaveNfe, isSpedAccessKeyShape, normalizeCnpj, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
-import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
 import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
 import { canShortenSpedText } from './spedExporter';
 import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 import { validatePvaLayout } from './pvaLayoutValidator';
+import { checkItemCest, checkParticipantMunicipality, getCestReferencePeriod, isBrazilianParticipant } from './cadastroFiscal';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
 export function validateSped(lines: SpedLine[]): ValidationIssue[] {
@@ -294,20 +294,28 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
 
-    // Regra Oficial PVA: Campo obrigatório para contribuintes domiciliados no Brasil
-    const isBrasil = !codPais || codPais === '' || codPais === '1058';
-    if (isBrasil && !/^\d{7}$/.test(codMun)) {
-      const canFix = Boolean(get0150MunicipalityFromHeader(r0150, r0000));
+    // 0150: obrigatoriedade/formato e conferência na edição local da DTB são diagnósticos distintos.
+    const isBrasil = isBrazilianParticipant(codPais);
+    const municipalityStatus = checkParticipantMunicipality(codPais, codMun);
+    if (municipalityStatus !== 'ok') {
+      const canFix = (municipalityStatus === 'missing' || municipalityStatus === 'format')
+        && Boolean(get0150MunicipalityFromHeader(r0150, r0000));
+      const guidance = {
+        missing: 'Campo 08 (COD_MUN) obrigatório para participante domiciliado no Brasil.',
+        format: 'Informe um código de município IBGE de sete dígitos; 9999999 é reservado ao exterior.',
+        foreign: 'Para participante no exterior, COD_MUN deve ficar em branco ou conter 9999999.',
+        'not-in-reference': `COD_MUN "${codMun}" não localizado na DTB 2025 do IBGE; confira o cadastro e a tabela do período.`,
+      }[municipalityStatus];
       issues.push({
         id: `0150_MUN_${r0150.lineNumber}`,
-        severity: 'ERRO',
-        code: 'REG-0150-MUN',
+        severity: municipalityStatus === 'not-in-reference' ? 'ADVERTENCIA' : 'ERRO',
+        code: municipalityStatus === 'not-in-reference' ? 'REG-0150-MUN-IBGE' : 'REG-0150-MUN',
         pvaRuleId: 'REGRA_0150_COD_MUN_BRASIL',
-        pvaGuidance: 'Campo obrigatório para contribuintes domiciliados no Brasil.',
+        pvaGuidance: guidance,
         record: '0150',
         line: r0150.lineNumber,
         field: 'COD_MUN',
-        message: `Campo 08 (COD_MUN) obrigatório para contribuintes domiciliados no Brasil no participante [${codPart} - ${nome}].`,
+        message: `${guidance} Participante [${codPart} - ${nome}].`,
         canFix,
         fixAction: canFix ? 'fix_missing_0150_municipios' : undefined,
       });
@@ -350,6 +358,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   const whitespaceItemLines: number[] = [];
   const VALID_TIPOS_ITEM = ['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '99'];
 
+  const cestPeriod = getCestReferencePeriod(dtIniDecl, dtFinDecl);
+  let reportedCestWithoutReference = false;
   for (const r0200 of r0200List) {
     const codItem = (r0200.fields[0] || '').trim();
     const descrItem = r0200.fields[1] || '';
@@ -381,32 +391,43 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       whitespaceItemLines.push(r0200.lineNumber);
     }
 
-    // Regra Oficial PVA: "O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST."
-    // O preenchimento do CEST é opcional para produtos sem ST. Se informado, DEVE existir na tabela oficial.
-    if (cest) {
-      const cleanCest = cest.replace(/\D/g, '');
-      const isInvalid = !isValidOfficialCest(cleanCest);
-      if (isInvalid) {
+    const ncm = (r0200.fields[6] || '').trim();
+    const cestStatus = checkItemCest(cest, ncm, cestPeriod);
+    if (cestStatus === 'no-reference') {
+      if (!reportedCestWithoutReference) {
+        reportedCestWithoutReference = true;
         issues.push({
-          id: `0200_CEST_${r0200.lineNumber}`,
-          severity: 'ERRO',
-          code: 'REGRA_0200_CEST_INVALIDO',
-          pvaRuleId: 'REGRA_0200_CEST_INVALIDO',
-          pvaGuidance: 'O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Caso a mercadoria não esteja sujeita à substituição tributária (ST), o campo deve ser deixado em branco.',
+          id: 'CEST_REFERENCE_PERIOD',
+          severity: 'ADVERTENCIA',
+          code: 'REG-0200-CEST-PERIODO',
           record: '0200',
-          line: r0200.lineNumber,
           field: '13 - CEST',
-          message: `O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Item [${codItem} - ${descrItem}]: CEST "${cest}".`,
-          difference: {
-            expected: 'Código oficial válido do Convênio ICMS 142/2018 ou campo vazio',
-            found: cest,
-            fieldName: 'CEST',
-          },
-          canFix: true,
-          fixAction: 'fix_invalid_0200_cest',
-          relatedLines: [r0200.lineNumber],
+          message: 'O período informado não está coberto pela referência CEST local (01/01/2026 a 21/12/2026). Consulte a tabela aplicável e valide no PVA.',
         });
       }
+    } else if (cestStatus !== 'ok') {
+      const mismatch = cestStatus === 'ncm-mismatch';
+      const changeInPeriod = cestStatus === 'change-in-period';
+      const guidance = {
+        format: `CEST "${cest}" deve conter exatamente sete dígitos no TXT.`,
+        'not-in-reference': `CEST "${cest}" não consta na referência do Convênio ICMS 142/18 aplicável ao período consultado.`,
+        'change-in-period': `CEST "${cest}" passou a vigorar dentro do período. Confira a data da operação.`,
+        'ncm-mismatch': `CEST "${cest}" e NCM "${ncm}" não correspondem na referência consultada. Confira a classificação e a descrição do produto.`,
+      }[cestStatus];
+      issues.push({
+        id: `0200_CEST_${r0200.lineNumber}`,
+        severity: mismatch || changeInPeriod ? 'ADVERTENCIA' : 'ERRO',
+        code: mismatch ? 'REG-0200-CEST-NCM' : changeInPeriod ? 'REG-0200-CEST-VIGENCIA' : 'REGRA_0200_CEST_INVALIDO',
+        title: mismatch ? 'Conferir correspondência CEST × NCM' : undefined,
+        pvaRuleId: mismatch || changeInPeriod ? undefined : 'REGRA_0200_CEST_INVALIDO',
+        pvaGuidance: guidance,
+        record: '0200',
+        line: r0200.lineNumber,
+        field: '13 - CEST',
+        message: `${guidance} Item [${codItem} - ${descrItem}].`,
+        canFix: false,
+        relatedLines: [r0200.lineNumber],
+      });
     }
   }
 

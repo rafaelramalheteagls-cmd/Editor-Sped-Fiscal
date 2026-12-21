@@ -59,7 +59,9 @@ test('estado salvo só coincide quando o conteúdo exportado corresponde ao edit
 });
 
 test('modal inicia sem encurtamento e informa quais campos exigem revisão', () => {
-  const html = renderToStaticMarkup(createElement(ExportModal, {lines:[line(1,'0200',['A'.repeat(70),'Teste'])],fileName:'sintetico.txt',onExport:()=>null,onClose:()=>{}}));
+  const html = renderToStaticMarkup(createElement(ExportModal, {lines:[line(1,'0200',['A'.repeat(70),'Teste'])],fileName:'sintetico.txt',onExport:()=>null,onClose:()=>{},registrationCounts:{ errors:3, review:52 },onReviewRegistration:()=>{}}));
+  assert.match(html, /3 erro\(s\) e 52 aviso\(s\) de revisão/);
+  assert.match(html, /Abrir validação/);
   assert.match(html, /campo\(s\) protegido\(s\)/);
   assert.doesNotMatch(html.match(/<input[^>]*type="checkbox"[^>]*>/)[0], /checked/);
 });

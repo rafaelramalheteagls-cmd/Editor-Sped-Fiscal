@@ -71,7 +71,6 @@ interface ValidationTabProps {
   onFixFieldLengths?: () => void;
   onHealMojibake?: () => void;
   onFixInvalid0150Ie?: () => void;
-  onFixInvalid0200Cest?: () => void;
   onFixAllPvaReportErrors: (preview: BatchCorrectionPreview) => void;
   onPreviewBatch: (destination?: SimplesCstDestination) => BatchCorrectionPreview;
   onOpenUtilityModal?: () => void;
@@ -99,7 +98,6 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   onFixFieldLengths,
   onHealMojibake,
   onFixInvalid0150Ie,
-  onFixInvalid0200Cest,
   onFixAllPvaReportErrors,
   onPreviewBatch,
   onOpenUtilityModal,
@@ -107,6 +105,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
 }) => {
   const [filterSeverity, setFilterSeverity] = useState<'ALL' | 'ERRO' | 'ADVERTENCIA' | 'INFO'>('ALL');
   const [searchFilter, setSearchFilter] = useState('');
+  const [cestReviewLimit, setCestReviewLimit] = useState(50);
   
   // Modal CST
   const [showCstGuide, setShowCstGuide] = useState(false);
@@ -156,7 +155,6 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
     fix_field_lengths: onFixFieldLengths,
     heal_mojibake_encoding: onHealMojibake,
     fix_invalid_0150_ie: onFixInvalid0150Ie,
-    fix_invalid_0200_cest: onFixInvalid0200Cest,
     convert_utility_to_c500: onOpenUtilityModal,
     fix_all_pva_errors: openBatchPreview,
   };
@@ -250,13 +248,14 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
           ))}
         </div>
         <input className="fiscal-input" type="search" aria-label="Filtrar pendências"
-          placeholder="Regra, campo ou linha" value={searchFilter} onChange={event => setSearchFilter(event.target.value)} />
+          placeholder="Regra, campo ou linha" value={searchFilter} onChange={event => { setSearchFilter(event.target.value); setCestReviewLimit(50); }} />
       </div>
       <div className="fiscal-panel validation-queue">
         {groups.size === 0 && <p className="fiscal-muted p-4">Nenhuma pendência encontrada com esses filtros.</p>}
         {Array.from(groups, ([key, group]) => {
           const first = group[0];
           const rule = first.pvaRuleId && getPvaRule(first.pvaRuleId);
+          const listLimit = first.code === 'REG-0200-CEST-NCM' ? cestReviewLimit : group.length;
           const groupFix = first.fixAction && first.fixAction !== 'sync_c100_totals' && first.fixAction !== 'sync_d700_totals'
             && group.some(issue => issue.canFix) && correctionActions[first.fixAction];
           return (
@@ -281,7 +280,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                         first.fixAction === 'normalize_simples_cst102' ? 'Escolher código para correção' : 'Aplicar correção ao arquivo'}
                   </button>}
                 </div>
-                {group.map(issue => {
+                {group.slice(0, listLimit).map(issue => {
                   const fix = issue.fixAction && correctionActions[issue.fixAction];
                   const locations = issue.relatedLines?.length ? issue.relatedLines : [issue.line];
                   return (
@@ -307,6 +306,10 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                     </article>
                   );
                 })}
+                {group.length > listLimit && <button type="button" className="fiscal-button"
+                  onClick={() => setCestReviewLimit(limit => limit + 50)}>
+                  Mostrar mais {Math.min(50, group.length - listLimit)} avisos
+                </button>}
               </div>
             </details>
           );

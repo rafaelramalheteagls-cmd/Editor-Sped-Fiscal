@@ -8,6 +8,8 @@ import { FiscalDialog } from './FiscalDialog';
 interface ExportModalProps {
   onClose: () => void;
   lines: SpedLine[];
+  registrationCounts: { errors: number; review: number };
+  onReviewRegistration: () => void;
   fileName: string;
   onExport: (options: SpedTxtExportOptions) => string | null;
 }
@@ -19,7 +21,7 @@ const ENCODINGS = {
 } as const;
 type Encoding = keyof typeof ENCODINGS;
 
-export function ExportModal({ onClose, lines, fileName, onExport }: ExportModalProps) {
+export function ExportModal({ onClose, lines, fileName, onExport, registrationCounts, onReviewRegistration }: ExportModalProps) {
   const [encoding, setEncoding] = useState<Encoding>('WINDOWS-1252');
   const [truncateExceededFields, setTruncateExceededFields] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +79,11 @@ export function ExportModal({ onClose, lines, fileName, onExport }: ExportModalP
               {exceeded > 0 && <p>{exceeded} campos acima do limite do leiaute.</p>}
               {protectedExceeded > 0 && <p>{protectedExceeded} campo(s) protegido(s): códigos e referências não serão encurtados. Revise no editor ou exporte sem encurtar.</p>}
               {damaged > 0 && <p>{damaged} linhas com possíveis problemas de codificação.</p>}
+            </div>}
+            {registrationCounts.errors + registrationCounts.review > 0 && <div className="fiscal-warning text-sm" role="status">
+              <p>Município e CEST: {registrationCounts.errors} erro(s) e {registrationCounts.review} aviso(s) de revisão.</p>
+              <p>A exportação não corrige esses campos.</p>
+              <button type="button" className="fiscal-button mt-2" onClick={onReviewRegistration}>Abrir validação</button>
             </div>}
             {error && <p className="fiscal-error text-sm" role="alert">{error}</p>}
             <details className="text-xs fiscal-muted">

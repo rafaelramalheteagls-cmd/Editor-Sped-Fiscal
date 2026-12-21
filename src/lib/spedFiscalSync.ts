@@ -4,13 +4,13 @@
  * e reconstrói a estrutura tributária para eliminar inconsistências no PVA.
  */
 
+import { checkParticipantMunicipality, isBrazilianParticipant, isKnownMunicipality } from './cadastroFiscal';
 import { SpedLine } from '../types';
 import { parseFloatSped, formatFloatSped, getDependentSpedLines, allocateSpedCents } from './spedParser';
 import { canShortenSpedText, recalculateAllSpedTotalizers } from './spedExporter';
 import { CHILD_RECORDS_MAP, SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 import { healMojibakeText, type SpedTextRepair } from './spedEncoding';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
-import { isValidOfficialCest } from './cestCatalog';
 import { validateChaveNfe } from './spedValidationRules';
 import { getCstInfo } from './cstDatabase';
 import { reorganizeBlockCStructure } from './utilityBillsConverter';
@@ -944,7 +944,7 @@ function normalizeTaxId(value: string | undefined): string {
 
 export function get0150MunicipalityFromHeader(participant: SpedLine, header?: SpedLine): string | undefined {
   const municipality = header?.fields[9]?.trim();
-  if (!municipality || !/^\d{7}$/.test(municipality)) return undefined;
+  if (!municipality || !isKnownMunicipality(municipality)) return undefined;
 
   const cnpj = normalizeTaxId(participant.fields[3]);
   const cpf = normalizeTaxId(participant.fields[4]);
@@ -957,9 +957,10 @@ export function fixMissing0150Municipios(lines: SpedLine[]): { updatedLines: Spe
   const header = lines.find(line => line.reg === '0000');
   let fixedCount = 0;
   const updatedLines = lines.map(line => {
-    if (line.reg !== '0150' || /^\d{7}$/.test(line.fields[6]?.trim())) return line;
-    const country = line.fields[2]?.trim();
-    if (country && country !== '1058') return line;
+    if (line.reg !== '0150') return line;
+    const country = line.fields[2]?.trim() ?? '';
+    const status = checkParticipantMunicipality(country, line.fields[6]?.trim() ?? '');
+    if (!isBrazilianParticipant(country) || (status !== 'missing' && status !== 'format')) return line;
 
     const municipality = get0150MunicipalityFromHeader(line, header);
     if (!municipality) return line;
@@ -1835,50 +1836,6 @@ export function fixInvalid0150Ie(lines: SpedLine[]): {
 }
 
 /**
- * Corrige códigos CEST inválidos ou inexistentes no registro 0200.
- * Conforme Guia Prático da EFD e Convênio ICMS 142/2018:
- * - O código CEST deve existir na tabela oficial do PVA da Receita Federal.
- * - Códigos fictícios como "1111111" ou revogados como "1500100" são rejeitados.
- * - Para mercadorias que não estão sujeitas à ST ou cujo código não existe, o campo deve ser deixado em branco.
- */
-export function fixInvalid0200Cest(lines: SpedLine[]): {
-  updatedLines: SpedLine[];
-  fixedCount: number;
-  fixedItems: string[];
-} {
-  let fixedCount = 0;
-  const fixedItems: string[] = [];
-
-  const updatedLines = lines.map(line => {
-    if (line.reg === '0200') {
-      const codItem = (line.fields[0] || '').trim();
-      const descrItem = line.fields[1] || '';
-      const cest = (line.fields[11] || '').trim();
-
-      if (cest) {
-        const cleanCest = cest.replace(/\D/g, '');
-        const isInvalid = !isValidOfficialCest(cleanCest);
-
-        if (isInvalid) {
-          fixedCount++;
-          fixedItems.push(`${codItem} - ${descrItem} (CEST inválido: "${cest}")`);
-          const newFields = [...line.fields];
-          newFields[11] = ''; // Limpa para vazio perante o Guia Prático da EFD
-          return {
-            ...line,
-            fields: newFields,
-            raw: `|0200|${newFields.join('|')}|`,
-          };
-        }
-      }
-    }
-    return line;
-  });
-
-  return { updatedLines, fixedCount, fixedItems };
-}
-
-/**
  * Executa em lote a resolução de todos os erros e advertências do PVA
  */
 export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstDestination | null = '900'): {
@@ -1921,11 +1878,10 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
   // 3. Corrige 0200 TIPO_ITEM
   const res0200 = fixMissingTipoItem0200(resFieldLen.updatedLines, '07');
 
-  // 4. Corrige 0200 CESTs inválidos ou inexistentes (ex: "1111111", "1500100")
-  const res0200Cest = fixInvalid0200Cest(res0200.updatedLines);
+  // 4. CEST exige conferência fiscal: não é removido pela correção em lote.
 
   // 5. Corrige D100 Participante pela Chave CT-e (incluindo atualização de filial em 0150)
-  const resD100Part = fixD100ParticipantMismatch(res0200Cest.updatedLines);
+  const resD100Part = fixD100ParticipantMismatch(res0200.updatedLines);
 
   // 6. Remove participantes 0150 não referenciados em nenhum bloco
   const resClean0150 = cleanUnused0150(resD100Part.updatedLines);
@@ -1970,7 +1926,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
     resMojibake.fixedCount +
     resFieldLen.fixedCount +
     res0200.fixedCount +
-    res0200Cest.fixedCount +
     res0150Mun.fixedCount +
     res0150Ie.fixedCount +
     resD100Part.fixedCount +
@@ -1986,7 +1941,6 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
 
   const partsSummary: string[] = [];
   if (res0150Ie.fixedCount > 0) partsSummary.push(`${res0150Ie.fixedCount} Inscrição Estadual inválida (0150) limpa`);
-  if (res0200Cest.fixedCount > 0) partsSummary.push(`${res0200Cest.fixedCount} CEST inexistente/fictício (0200) corrigido`);
   if (resMojibake.fixedCount > 0) partsSummary.push(`${resMojibake.fixedCount} registro(s) com caracteres corrigidos`);
   if (resFieldLen.fixedCount > 0) partsSummary.push(`${resFieldLen.fixedCount} campo(s) com tamanho ajustado ao limite`);
   if (totalMergedC190 > 0) partsSummary.push(`${totalMergedC190} C190 duplicado(s) unificado(s)`);
@@ -2011,7 +1965,7 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
     summary,
     stats: {
       fixed0200: res0200.fixedCount,
-      fixed0200Cest: res0200Cest.fixedCount,
+      fixed0200Cest: 0,
       fixed0150Ie: res0150Ie.fixedCount,
       fixed0150Mun: res0150Mun.fixedCount,
       fixedD100Part: resD100Part.fixedCount,

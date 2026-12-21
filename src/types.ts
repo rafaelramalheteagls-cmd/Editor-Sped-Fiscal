@@ -101,7 +101,6 @@ export interface ValidationIssue {
     | 'fix_field_lengths'
     | 'heal_mojibake_encoding'
     | 'fix_invalid_0150_ie'
-    | 'fix_invalid_0200_cest'
     | 'convert_utility_to_c500'
     | 'fix_all_pva_errors';
   relatedLines?: number[];

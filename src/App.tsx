@@ -70,7 +70,6 @@ import {
   healAllMojibake,
   fixFieldLengths,
   fixInvalid0150Ie,
-  fixInvalid0200Cest,
   fixAllPvaReportErrors
 } from './lib/spedFiscalSync';
 import type { SimplesCstDestination } from './lib/spedFiscalSync';
@@ -371,6 +370,18 @@ export const App: React.FC = () => {
     return issues.map(issue => issue.fixAction === 'fix_c100_structure' && metadata?.codVer === '021'
       ? issue : { ...issue, canFix: false, fixAction: undefined });
   }, [lines, fiscalLayoutNotice, metadata?.codVer]);
+
+  const registrationCounts = useMemo(() => {
+    let errors = 0;
+    let review = 0;
+    for (const issue of validationIssues) {
+      if (issue.code !== 'REG-0150-MUN' && issue.code !== 'REG-0150-MUN-IBGE'
+        && issue.code !== 'REGRA_0200_CEST_INVALIDO' && !issue.code.startsWith('REG-0200-CEST-')) continue;
+      if (issue.severity === 'ERRO') errors++;
+      else review++;
+    }
+    return { errors, review };
+  }, [validationIssues]);
 
   const validationErrorCount = validationIssues.filter(i => i.severity === 'ERRO').length;
   const validationWarningCount = validationIssues.filter(i => i.severity === 'ADVERTENCIA').length;
@@ -781,19 +792,6 @@ export const App: React.FC = () => {
     }
   };
 
-  // PVA Fix: 0200 Invalid/Dummy CEST (1111111, 1500100)
-  const handleFixInvalid0200Cest = () => {
-    const { updatedLines, fixedCount, fixedItems } = fixInvalid0200Cest(lines);
-    if (fixedCount > 0) {
-      commitLines(
-        updatedLines,
-        `CEST inexistente/fictício limpo em ${fixedCount} produto(s) do registro 0200 conforme Convênio ICMS 142/2018.`
-      );
-    } else {
-      showToast('Todos os códigos CEST do registro 0200 constam na tabela oficial do PVA.', 'info');
-    }
-  };
-
   // Export handlers
   const exportFileName = metadata?.fileName ? metadata.fileName.replace(/\.txt$/i, '') + '_editado.txt' : 'SPED_Fiscal_Editado.txt';
   const handleExportTxt = (options?: SpedTxtExportOptions) => {
@@ -983,7 +981,6 @@ export const App: React.FC = () => {
               onFixFieldLengths={handleFixFieldLengths}
               onHealMojibake={handleHealMojibake}
               onFixInvalid0150Ie={handleFixInvalid0150Ie}
-              onFixInvalid0200Cest={handleFixInvalid0200Cest}
               onFixAllPvaReportErrors={handleFixAllPvaReportErrors}
               onPreviewBatch={previewBatchCorrections}
               onOpenUtilityModal={handleOpenUtilityModal}
@@ -1113,6 +1110,8 @@ export const App: React.FC = () => {
         lines={lines}
         fileName={exportFileName}
         onExport={handleExportTxt}
+        registrationCounts={registrationCounts}
+        onReviewRegistration={() => { setIsExportModalOpen(false); setActiveTab('validacao'); }}
       />}
     </div>
   );
