@@ -60,6 +60,8 @@ export interface SpedExtractedDoc {
   lineId: number;
   indOper: string;
   codSit: string;
+  codMod: string;
+  sourceHeaderRaw: string;
   isCancelled: boolean;
   codPart: string;
   cnpjCpf: string;
@@ -76,6 +78,7 @@ export interface SpedExtractedDoc {
   dtEntrada: string; // DD/MM/YYYY
   vlDoc: number;
   vlDocHeader: number;
+  hasReportedHeaderValue: boolean;
   vlBcIcms: number;
   vlIcms: number;
   analyticBuckets: ReconciledBucket[];
@@ -104,6 +107,7 @@ export interface ReconciledDocument {
   matchedByOwnIssueParticipant?: boolean;
   /** Totais podem conferir sem que a distribuição do ICMS esteja confirmada. */
   icmsBreakdownNeedsReview?: boolean;
+  internalSpedDifference?: boolean;
   numero: string;
   numeroNormalizado: string;
   serie: string;
@@ -206,6 +210,28 @@ const TOLERANCE = 0.005;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function hasExplicitSpedAmount(value: string | undefined): boolean {
+  return /^[-+]?\d+(?:[,.]\d+)?$/.test(value?.trim() ?? '');
+}
+
+function comparableIssueDate(value: string | undefined): string | undefined {
+  const raw = value?.trim() ?? '';
+  const key = /^\d{2}\/\d{2}\/\d{4}$/.test(raw) ? raw.replace(/\//g, '') : raw;
+  return /^\d{8}$/.test(key) && parseSpedDate(key) ? key : undefined;
+}
+
+const FISCAL_SPECIES_MODELS = new Map([
+  ['NFE', '55'], ['NFCE', '65'], ['CTE', '57'], ['CTEOS', '67'], ['NFCOM', '62'], ['NF3E', '66'], ['CFESAT', '59'],
+]);
+
+function comparableFiscalModel(value: string | undefined): string | undefined {
+  const token = (value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const explicit = token.match(/^(?:MOD(?:ELO)?)?(\d{2})$/);
+  if (explicit) return explicit[1];
+  return FISCAL_SPECIES_MODELS.get(token);
 }
 
 function isPdfDocumentZeroValues(pdfDoc: {
@@ -311,6 +337,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
       if (indOper === targetOper) {
         const codPart = (line.fields[2] || '').trim();
         const codSit = (line.fields[4] || '').trim();
+        const codMod = (line.fields[3] || '').trim();
         const isCancelled = ['02', '03', '04', '05'].includes(codSit);
         const serie = (line.fields[5] || '').trim();
 
@@ -318,6 +345,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
         let dtDoc = '';
         let dtEntrada = '';
         let vlDoc = 0;
+        let hasReportedHeaderValue = false;
         let vlBcIcms = 0;
         let vlIcms = 0;
         let chvDoc = '';
@@ -328,6 +356,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtDoc = formatDateSped(line.fields[8]);
           dtEntrada = formatDateSped(line.fields[9] || line.fields[8]);
           vlDoc = parseFloatSped(line.fields[10]);
+          hasReportedHeaderValue = hasExplicitSpedAmount(line.fields[10]);
           vlBcIcms = parseFloatSped(line.fields[19]);
           vlIcms = parseFloatSped(line.fields[20]);
         } else if (reg === 'C500') {
@@ -336,6 +365,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtDoc = formatDateSped(line.fields[9]);
           dtEntrada = formatDateSped(line.fields[10] || line.fields[9]);
           vlDoc = parseFloatSped(line.fields[11]);
+          hasReportedHeaderValue = hasExplicitSpedAmount(line.fields[11]);
           vlBcIcms = parseFloatSped(line.fields[17]);
           vlIcms = parseFloatSped(line.fields[18]);
         } else if (reg === 'D100') {
@@ -344,6 +374,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtDoc = formatDateSped(line.fields[9]);
           dtEntrada = formatDateSped(line.fields[10] || line.fields[9]);
           vlDoc = parseFloatSped(line.fields[13]);
+          hasReportedHeaderValue = hasExplicitSpedAmount(line.fields[13]);
           vlBcIcms = parseFloatSped(line.fields[17]);
           vlIcms = parseFloatSped(line.fields[18]);
         } else if (reg === 'D500') {
@@ -351,6 +382,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtDoc = formatDateSped(line.fields[8]);
           dtEntrada = formatDateSped(line.fields[9] || line.fields[8]);
           vlDoc = parseFloatSped(line.fields[10]);
+          hasReportedHeaderValue = hasExplicitSpedAmount(line.fields[10]);
           vlBcIcms = parseFloatSped(line.fields[16]);
           vlIcms = parseFloatSped(line.fields[17]);
         } else if (reg === 'D700') {
@@ -362,6 +394,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtDoc = formatDateSped(line.fields[7]);
           dtEntrada = formatDateSped(line.fields[8] || line.fields[7]);
           vlDoc = parseFloatSped(line.fields[9]);
+          hasReportedHeaderValue = hasExplicitSpedAmount(line.fields[9]);
           vlBcIcms = parseFloatSped(line.fields[15]);
           vlIcms = parseFloatSped(line.fields[16]);
         }
@@ -428,6 +461,8 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           lineId: line.id,
           indOper,
           codSit,
+          codMod,
+          sourceHeaderRaw: line.raw,
           isCancelled,
           codPart,
           cnpjCpf,
@@ -448,6 +483,7 @@ function extractSpedDocuments(lines: SpedLine[], targetOper: '0' | '1'): SpedExt
           dtEntrada,
           vlDoc: analyticBuckets.length > 0 ? sumAnalyticOpr : round2(vlDoc),
           vlDocHeader: round2(vlDoc),
+          hasReportedHeaderValue,
           vlBcIcms: analyticBuckets.length > 0 ? sumAnalyticBc : round2(vlBcIcms),
           vlIcms: analyticBuckets.length > 0 ? sumAnalyticIcms : round2(vlIcms),
           analyticBuckets,
@@ -729,11 +765,13 @@ export function reconcileAccountingPdfWithSped(
 
   for (const pdfDoc of pdfDocs) {
     const candidates = pdfDoc.identity ? spedByKey.get(pdfDoc.identity) ?? [] : [];
-    const pdfDates = new Set(pdfDoc.entries.map(entry => entry.dataDocto).filter(Boolean));
-    const pdfModels = new Set(pdfDoc.entries.map(entry => entry.especie?.toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean));
+    const pdfDates = new Set(pdfDoc.entries.map(entry => comparableIssueDate(entry.dataDocto)).filter(Boolean));
+    const pdfModels = new Set(pdfDoc.entries.map(entry =>
+      comparableFiscalModel(entry.especie) || entry.especie?.toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean));
     const ownIssueMatches = !candidates.length && pdfDoc.identity && pdfDates.size === 1
-      && pdfModels.size === 1 && pdfModels.has('NFE')
-      ? (spedByOwnIssueParticipant.get(pdfDoc.identity) ?? []).filter(candidate => !candidate.isCancelled && pdfDates.has(candidate.dtDoc))
+      && pdfModels.size === 1 && pdfModels.has('55')
+      ? (spedByOwnIssueParticipant.get(pdfDoc.identity) ?? []).filter(candidate =>
+        !candidate.isCancelled && pdfDates.has(comparableIssueDate(candidate.dtDoc)))
       : [];
     const possibleMatches = candidates.length ? candidates : ownIssueMatches;
     const explicit = pdfDoc.serie?.trim() ? normalizeSerie(pdfDoc.serie) : '';
@@ -741,13 +779,22 @@ export function reconcileAccountingPdfWithSped(
     const seriesUncertain = !!siblings && siblings.size > 1 && (siblings.has('') || possibleMatches.some(s => !s.serie.trim()));
     const compatible = possibleMatches.filter(s => !explicit || !s.serie.trim() || explicit === s.serieNormalizada);
     const seriesConflict = possibleMatches.length > 0 && !compatible.length;
-    const ambiguous = compatible.length > 1 || seriesConflict || seriesUncertain || pdfDates.size > 1 || pdfModels.size > 1;
+    const candidate = compatible.length === 1 ? compatible[0] : undefined;
+    const candidateDate = comparableIssueDate(candidate?.dtDoc);
+    const candidateModel = comparableFiscalModel(candidate?.codMod);
+    const [pdfModel] = pdfModels;
+    const dateConflict = Boolean(candidateDate && pdfDates.size === 1 && !pdfDates.has(candidateDate));
+    const modelConflict = Boolean(candidateModel && pdfModels.size === 1 && /^\d{2}$/.test(pdfModel ?? '')
+      && pdfModel !== candidateModel);
+    const ambiguous = compatible.length > 1 || seriesConflict || seriesUncertain || dateConflict || modelConflict
+      || pdfDates.size > 1 || pdfModels.size > 1;
     const spedMatch = !ambiguous && compatible.length === 1 ? compatible[0] : undefined;
 
     const pdfZeroValues = isPdfDocumentZeroValues(pdfDoc);
 
     if (!spedMatch) {
-      if (!ambiguous && pdfZeroValues && possibleMatches.every(candidate => candidate.isCancelled)) {
+      if (!ambiguous && pdfZeroValues && possibleMatches.length > 0
+        && possibleMatches.every(candidate => candidate.isCancelled)) {
         continue;
       }
       if (ambiguous) possibleMatches.forEach(candidate => ambiguousSpedIds.add(candidate.lineId));
@@ -758,6 +805,10 @@ export function reconcileAccountingPdfWithSped(
         : ambiguous
           ? 'A mesma identificação aponta para mais de um documento. Confira o PDF e o SPED antes de ajustar.'
           : 'Documento com o mesmo emitente e número não localizado no SPED Fiscal.';
+      const conflicts = [
+        ...(dateConflict ? ['A data de emissão do PDF difere da data de emissão no SPED.'] : []),
+        ...(modelConflict ? ['A espécie/modelo fiscal do PDF difere do modelo no SPED.'] : []),
+      ];
       documents.push({
         key: pdfDoc.key,
         status: !pdfDoc.identity || ambiguous ? 'UNCONFIRMED_IDENTITY' : 'MISSING_IN_SPED',
@@ -784,7 +835,7 @@ export function reconcileAccountingPdfWithSped(
         diffContabil: round2(pdfDoc.totalContabil),
         diffBcIcms: round2(pdfDoc.totalBcIcms),
         diffIcms: round2(pdfDoc.totalIcms),
-        discrepancies: [discrepancy],
+        discrepancies: conflicts.length ? conflicts : [discrepancy],
         suggestedFixes: [],
       });
       continue;
@@ -799,6 +850,7 @@ export function reconcileAccountingPdfWithSped(
     }));
     const discrepancies: string[] = [];
     let status: ReconciledDocStatus = 'MATCH';
+    let internalSpedDifference = false;
 
     const diffContabil = round2(pdfDoc.totalContabil - spedMatch.vlDoc);
     const diffBcIcms = round2(pdfDoc.totalBcIcms - spedMatch.vlBcIcms);
@@ -872,14 +924,15 @@ export function reconcileAccountingPdfWithSped(
         }
       }
 
-      if (spedMatch.analyticBuckets.length > 0 && spedMatch.vlDocHeader > 0
+      if (spedMatch.analyticBuckets.length > 0 && spedMatch.hasReportedHeaderValue
         && Math.abs(spedMatch.vlDocHeader - spedMatch.vlDoc) > TOLERANCE) {
+        internalSpedDifference = true;
         if (status === 'MATCH') {
           status = 'SPED_INTERNAL_DIFFERENCE';
           discrepancies.push(`O PDF e a soma analítica do SPED conferem em ${formatCurrencyBRL(spedMatch.vlDoc)}.`);
         }
         discrepancies.push(
-          `Diferença dentro do SPED. O cabeçalho ${spedMatch.reg} tem ${formatCurrencyBRL(spedMatch.vlDocHeader)} e a soma dos analíticos tem ${formatCurrencyBRL(spedMatch.vlDoc)}.`
+          `Diferença dentro do SPED. O cabeçalho ${spedMatch.reg} tem ${formatCurrencyBRL(spedMatch.vlDocHeader)} e a soma dos analíticos tem ${formatCurrencyBRL(spedMatch.vlDoc)}. Ajuste automático bloqueado.`
         );
       }
     }
@@ -888,7 +941,7 @@ export function reconcileAccountingPdfWithSped(
     if (uncertainCfops.size) {
       discrepancies.push('Desdobramento de ICMS não confirmado: há múltiplas alíquotas no mesmo lançamento ou alíquota ausente para valor de ICMS. Confira manualmente; sem ajuste automático.');
     }
-    const proposedFixes = canApplyCorrections && !uncertainCfops.size && !estimatedOperations
+    const proposedFixes = canApplyCorrections && !internalSpedDifference && !uncertainCfops.size && !estimatedOperations
       && status !== 'MATCH' && status !== 'SPED_INTERNAL_DIFFERENCE' && !matchedByOwnIssueParticipant
       ? buildSuggestedFixes(pdfDoc, spedMatch) : [];
     const sourceIndex = sourceIndexes.get(spedMatch.lineId)!;
@@ -903,6 +956,7 @@ export function reconcileAccountingPdfWithSped(
       status,
       matchedByOwnIssueParticipant,
       icmsBreakdownNeedsReview: uncertainCfops.size > 0,
+      internalSpedDifference,
       numero: pdfDoc.numero,
       numeroNormalizado: pdfDoc.numeroNormalizado,
       serie: pdfDoc.serie || spedMatch.serie,
@@ -1189,6 +1243,11 @@ function prepareReconciliationDocument(source: SpedLine[], fix: ReconciliationFi
 
   const isNfcom = parent.reg === 'D700';
   const analyticReg = isNfcom ? 'D730' : 'C190';
+  const headerAmount = parent.fields[isNfcom ? 9 : 10];
+  const sourceAnalytics = source.filter(line => line.reg === analyticReg);
+  if (sourceAnalytics.length > 0 && hasExplicitSpedAmount(headerAmount)
+    && Math.round(parseFloatSped(headerAmount) * 100) !== sourceAnalytics
+      .reduce((total, line) => total + Math.round(parseFloatSped(line.fields[3]) * 100), 0)) return undefined;
   const consolidate = isNfcom ? consolidateDuplicateD730 : consolidateDuplicateC190;
   const synchronize = isNfcom ? synchronizeD700Totals : synchronizeC100Totals;
   let document = source.map(line => ({ ...line, fields: [...line.fields] }));
@@ -1255,7 +1314,7 @@ export function applyReconciliationFixToDoc(
 ): { updatedLines: SpedLine[]; description: string } {
   const target = doc.spedDoc;
   if (!doc.suggestedFixes?.includes(fix) || doc.status === 'UNCONFIRMED_IDENTITY' || doc.status === 'SPED_INTERNAL_DIFFERENCE'
-    || doc.matchedByOwnIssueParticipant
+    || doc.internalSpedDifference || doc.matchedByOwnIssueParticipant
     || !target || (target.reg !== 'C100' && target.reg !== 'D700')) {
     return { updatedLines: lines, description: 'Documento não suporta ajuste automático direto.' };
   }
@@ -1263,7 +1322,11 @@ export function applyReconciliationFixToDoc(
   const parentIdx = lines.findIndex(line => line.reg === target.reg && line.id === target.lineId);
   if (parentIdx < 0) return { updatedLines: lines, description: 'Registro ' + target.reg + ' não localizado.' };
 
-  const source = [lines[parentIdx], ...getDependentSpedLines(lines, parentIdx)];
+  const parent = lines[parentIdx];
+  if (parent.raw !== target.sourceHeaderRaw) {
+    return { updatedLines: lines, description: 'O documento mudou desde a conferência. Reabra a conciliação antes de ajustar.' };
+  }
+  const source = [parent, ...getDependentSpedLines(lines, parentIdx)];
   const adjusted = prepareReconciliationDocument(source, fix);
   if (!adjusted) return { updatedLines: lines, description: ICMS_RECONCILIATION_NOTICE };
   if (adjusted.length === source.length && adjusted.every((line, index) => line.raw === source[index].raw)) {

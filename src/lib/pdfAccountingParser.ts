@@ -1879,6 +1879,30 @@ function headerPeriodEvidence(header: Partial<AccountingPdfHeader>) {
   return `01/${header.mesAno}|${lastDay}/${header.mesAno}`;
 }
 
+type CfopMoney = [contabil: number, base: number, imposto: number];
+const isDetailCfop = (code: string) => /^\d{4}$/.test(code) && !code.endsWith('000');
+
+function checkPrintedCfopSummary(entries: AccountingPdfEntry[], printedRows: AccountingPdfCfopRow[]) {
+  const byCfop = new Map<string, CfopMoney>();
+  for (const entry of entries) {
+    const values = [entry.valorContabil, entry.icmsBase, entry.icmsCreditado] as const;
+    if (!isDetailCfop(entry.cfop)) {
+      if (values.some(value => Math.round(value * 100) !== 0)) return false;
+      continue;
+    }
+    const sums = byCfop.get(entry.cfop) ?? [0, 0, 0];
+    for (let i = 0; i < sums.length; i++) sums[i] += Math.round(values[i] * 100);
+    byCfop.set(entry.cfop, sums);
+  }
+  for (const row of printedRows) {
+    const actual = byCfop.get(row.cfop) ?? [0, 0, 0];
+    const expected = [row.valorContabil, row.baseCalculo, row.impostoCreditado];
+    if (!expected.every((value, index) => Math.round(value * 100) === actual[index])) return false;
+    byCfop.delete(row.cfop);
+  }
+  return Array.from(byCfop.values()).every(amounts => amounts.every(value => value === 0));
+}
+
 /**
  * Faz o parse completo de um arquivo PDF de relatório contábil (Modelo P1/P1A Entradas e P2/P2A Saídas)
  */
@@ -2086,6 +2110,8 @@ export async function parseAccountingPdf(
     warnings.push('Há cabeçalhos incompatíveis entre páginas (CNPJ, período ou livro). Separe os relatórios; ajustes automáticos bloqueados.');
   }
 
+  const printedCfopRows = cfopSummary.filter(row => isDetailCfop(row.cfop));
+
   // Fallback se o PDF não tiver página de Resumo por CFOP (calcula a partir das notas extraídas)
   if (cfopSummary.length === 0 && entries.length > 0) {
     const map = new Map<string, AccountingPdfCfopRow>();
@@ -2129,7 +2155,13 @@ export async function parseAccountingPdf(
     }), { valorContabil: 0, baseCalculo: 0, impostoCreditado: 0 });
     const fields = ['valorContabil', 'baseCalculo', 'impostoCreditado'] as const;
     const agrees = fields.every(field => entriesTotals[field] === Math.round(cfopTotals[field] * 100));
-    detailTotalsCheck = agrees ? 'MATCH' : 'DIFFERENT';
+    if (!agrees || (printedCfopRows.length > 0 && !checkPrintedCfopSummary(entries, printedCfopRows))) {
+      detailTotalsCheck = 'DIFFERENT';
+    } else if (printedCfopRows.length > 0) {
+      detailTotalsCheck = 'MATCH';
+    } else {
+      warnings.push('O total geral confere, mas não há linhas impressas por CFOP para confirmar os lançamentos. Relatório somente para consulta.');
+    }
   } else {
     warnings.push('Sem total geral impresso para conferir os lançamentos. Relatório somente para consulta.');
   }

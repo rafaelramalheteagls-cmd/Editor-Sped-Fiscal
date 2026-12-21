@@ -414,12 +414,12 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
       {/* Header Compatibility / Parser Warnings */}
       <p className="fiscal-muted text-xs">{CFOP_SUMMARY_SCOPE} no SPED.</p>
       {pdfReport.detailTotalsCheck === 'MATCH' && (
-        <p className="fiscal-muted text-xs">Os lançamentos do PDF conferem com o resumo por CFOP impresso no relatório.</p>
+        <p className="fiscal-muted text-xs">O valor contábil, a base e o ICMS conferem por CFOP e no total geral impresso.</p>
       )}
       {(hasHeaderMismatch || hasMultipleAssessments || hasUnverifiedTotals || pdfReport.warnings.length > 0) && (
         <div className="bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/70 rounded-xl px-4 py-3 text-xs text-amber-800 dark:text-amber-300 space-y-1">
           {hasHeaderMismatch && <p className="font-semibold">Ajustes bloqueados até confirmar o mesmo CNPJ e a mesma competência no PDF e no SPED.</p>}
-          {hasUnverifiedTotals && <p className="font-semibold">Os lançamentos extraídos do PDF divergem do resumo por CFOP impresso no relatório. Confira o PDF antes de aplicar ajustes.</p>}
+          {hasUnverifiedTotals && <p className="font-semibold">Os lançamentos extraídos divergem do total geral ou do detalhamento por CFOP impresso. Confira o PDF; ajustes bloqueados.</p>}
           {hasMultipleAssessments && <p>{MULTIPLE_ICMS_ASSESSMENTS_NOTICE}</p>}
           {!headerChecks.cnpjMatches && (
             <div className="flex items-center gap-2 font-semibold">
@@ -833,7 +833,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                           <td className="text-right tabular-nums">{doc.spedDoc ? formatCurrencyBRL(row.sped) : '—'}</td>
                                         </tr>
                                       ))}
-                                      {doc.status === 'SPED_INTERNAL_DIFFERENCE' && doc.spedDoc && (
+                                      {doc.internalSpedDifference && doc.spedDoc && (
                                         <tr>
                                           <th scope="row">Valor do cabeçalho {doc.spedDoc.reg}</th>
                                           <td className="text-right">—</td>
@@ -1018,7 +1018,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                                     )}
 
                                     {doc.spedDoc?.reg === 'C100' && doc.status !== 'UNCONFIRMED_IDENTITY'
-                                      && doc.status !== 'SPED_INTERNAL_DIFFERENCE'
+                                      && doc.status !== 'SPED_INTERNAL_DIFFERENCE' && !doc.internalSpedDifference
                                       && !doc.matchedByOwnIssueParticipant && (
                                       <button
                                         type="button"

@@ -9,7 +9,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { parseSpedContent } = await vite.ssrLoadModule('/src/lib/spedParser.ts');
-const { reconcileAccountingPdfWithSped, applyBatchReconciliationFixes } = await vite.ssrLoadModule('/src/lib/fiscalReconciler.ts');
+const { reconcileAccountingPdfWithSped, applyBatchReconciliationFixes, applyReconciliationFixToDoc } = await vite.ssrLoadModule('/src/lib/fiscalReconciler.ts');
 const { getCteIcmsAssessmentNotice, integrateCteIntoSped } = await vite.ssrLoadModule('/src/lib/cteParser.ts');
 const { normalizeTaxDocument, parseAccountingPdf } = await vite.ssrLoadModule('/src/lib/pdfAccountingParser.ts');
 
@@ -92,7 +92,7 @@ test('totais derivados, desconhecidos, divergentes ou cabeçalhos mistos não ge
 });
 
 // Build a real digital P1/A PDF: same CFOP with two printed rates under one anchor.
-function digitalPdf({ secondCompany = company, secondMonth = 'ABRIL/2026', secondBook = 'ENTRADAS', summary = true,
+function digitalPdf({ secondCompany = company, secondMonth = 'ABRIL/2026', secondBook = 'ENTRADAS', summary = true, printedCfop = '1102', detailCfop = '1102',
   ratedRows = [['100,00', '12,00', '12,00'], ['100,00', '18,00', '18,00']],
   totals = ['200,00', '30,00'] } = {}) {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
@@ -104,7 +104,7 @@ function digitalPdf({ secondCompany = company, secondMonth = 'ABRIL/2026', secon
   };
   drawHeader(company, 'ABRIL/2026', 'ENTRADAS');
   for (const [x, value] of [[24, '02/04/2026'], [64, 'NF-E'], [93, '1'], [109, '123'], [143, '02/04/2026'],
-    [177, issuer], [234, 'SP'], [329, '200,00'], [412, '1102'], [443, 'ICMS']]) doc.text(value, x, 180);
+    [177, issuer], [234, 'SP'], [329, '200,00'], [412, detailCfop], [443, 'ICMS']]) doc.text(value, x, 180);
   ratedRows.forEach(([base, rate, tax], i) => {
     for (const [x, value] of [[463, '1'], [480, base], [525, rate], [570, tax]]) {
       if (value) doc.text(value, x, 180 + i * 14);
@@ -113,6 +113,10 @@ function digitalPdf({ secondCompany = company, secondMonth = 'ABRIL/2026', secon
   doc.addPage(); drawHeader(secondCompany, secondMonth, secondBook);
   if (summary) {
     doc.text('RESUMO MENSAL DE OPERACOES E PRESTACOES POR CODIGO FISCAL', 90, 120);
+    if (printedCfop) {
+      for (const [x, value] of [[25, printedCfop + ' - ENTRADA'], [400, '200,00'], [475, totals[0]], [550, totals[1]]])
+        doc.text(value, x, 195);
+    }
     for (const [x, value] of [[25, 'TOTAL GERAL'], [400, '200,00'], [475, totals[0]], [550, totals[1]]]) doc.text(value, x, 220);
   }
   return doc.output('arraybuffer');
@@ -217,4 +221,82 @@ test('CT-e: tipo ou modelo não suportado não materializa registros; CNPJ alfan
 test('CT-e não promete recálculo do E110 por uma regra de outro leiaute', () => {
   const lines = parseSpedContent(opening.replace('|020|', '|021|') + '\n|E110|0|').lines;
   assert.match(getCteIcmsAssessmentNotice(lines), /leiaute 021.*preservados/i);
+});
+
+
+test('total geral igual não valida CFOP impresso diferente, nem resumo sem linhas', async () => {
+  const options = { detailCfop: '1403', ratedRows: [['200,00', '18,00', '36,00']], totals: ['200,00', '36,00'] };
+  const lines = source([['1102', 200]]);
+  for (const [printedCfop, expected] of [['1102', 'DIFFERENT'], ['', 'DERIVED'], ['1403', 'MATCH']]) {
+    const pdf = await parseAccountingPdf(digitalPdf({ ...options, printedCfop }), 'resumo-sintetico.pdf');
+    assert.equal(pdf.detailTotalsCheck, expected);
+    assert.equal(pdf.entries[0].cfop, '1403');
+    assert.equal(pdf.cfopTotals.valorContabil, 200);
+    const result = reconcileAccountingPdfWithSped(pdf, lines);
+    assert.equal(result.canApplyCorrections, expected === 'MATCH');
+    assert.equal(result.kpis.fixableCount, expected === 'MATCH' ? 1 : 0);
+  }
+});
+
+test('data de emissão conflitante e espécie fiscal incompatível impedem o cruzamento', () => {
+  const lines = source([['1102', 200]]);
+  const basic = entry('1403', 200);
+  for (const [pdfEntry, explanation] of [
+    [{...basic, dataDocto:'17/04/2026'}, /data de emissão/],
+    [{...basic, especie:'CT-e'}, /espécie\/modelo/],
+    [{...basic, especie:'Modelo 65'}, /espécie\/modelo/],
+  ]) {
+    const r = compare(lines,[pdfEntry]);
+    assert.equal(r.documents.length,2);
+    assert.ok(r.documents.every(d=>d.status==='UNCONFIRMED_IDENTITY' && !d.suggestedFixes.length));
+    assert.match(r.documents.find(d=>d.pdfEntries.length).discrepancies.join(' '), explanation);
+    assert.equal(applyBatchReconciliationFixes(lines,r.documents).updatedLines,lines);
+  }
+  const valid = compare(lines,[{...basic, especie:'Modelo 55', dataDocto:'02042026', dataEntrada:'05/04/2026'}]);
+  assert.equal(valid.kpis.fixableCount,1); // A data de entrada não interfere na identidade de emissão.
+});
+
+test('diferença interna visível prevalece sobre a sugestão de CFOP e bloqueia alteração tardia', () => {
+  const original=source([['1102',200]]);
+  const edited=vl=>original.map(l=>{
+    if(l.reg!=='C100') return l;
+    const fields=[...l.fields]; fields[10]=vl;
+    return {...l,fields,raw:'|C100|'+fields.join('|')+'|'};
+  });
+  const pdf=entry('1403',200);
+  const [old] = compare(original,[pdf]).documents;
+  assert.equal(old.suggestedFixes[0].type,'FIX_CFOP');
+  for (const amount of ['211,00','0,00']) {
+    const lines=edited(amount);
+    const [d]=compare(lines,[pdf]).documents;
+    assert.equal(d.status,'CFOP_MISMATCH');
+    assert.equal(d.internalSpedDifference,true);
+    assert.match(d.discrepancies.join(' '),/CFOP divergente/);
+    assert.deepEqual(d.suggestedFixes,[]);
+    assert.equal(applyBatchReconciliationFixes(lines,[d]).updatedLines,lines);
+    assert.equal(applyReconciliationFixToDoc(lines,old,old.suggestedFixes[0]).updatedLines,lines);
+  }
+  const changedChild=original.map(l=>{
+    if(l.reg!=='C190') return l;
+    const fields=[...l.fields];fields[3]='199,00';
+    return {...l,fields,raw:'|C190|'+fields.join('|')+'|'};
+  });
+  assert.equal(applyReconciliationFixToDoc(changedChild,old,old.suggestedFixes[0]).updatedLines,changedChild);
+});
+
+test('documento zerado sem vínculo continua na lista e cancelado confirmado não gera ruído', () => {
+  const lines=source([['1102',200]]);
+  const zero=entry('1102',0);
+  const missing=compare(lines,[{...zero,numero:'999',numeroNormalizado:'999'}]);
+  assert.equal(missing.kpis.pdfDocCount,1);
+  assert.equal(missing.kpis.missingInSpedCount,1);
+  assert.equal(missing.documents.find(d=>d.pdfEntries.length).pdfTotalContabil,0);
+  const cancelled=lines.map(l=>{
+    if(l.reg!=='C100')return l;
+    const fields=[...l.fields]; fields[4]='02';
+    return {...l,fields,raw:'|C100|'+fields.join('|')+'|'};
+  });
+  const matched=compare(cancelled,[zero]);
+  assert.equal(matched.kpis.missingInSpedCount,0);
+  assert.equal(matched.documents[0].status,'MATCH');
 });

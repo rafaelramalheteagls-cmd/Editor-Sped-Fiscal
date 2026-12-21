@@ -185,12 +185,17 @@ test('a conciliação considera as séries explícitas e não reutiliza document
 test('o lote mantém a nota correta após uma consolidação mudar o número da linha', () => {
   const { lines: original } = parseSpedContent(sample);
   const firstAnalytic = original.find(line => line.reg === 'C190');
-  const { lines } = parseSpedContent(sample.replace(firstAnalytic.raw, firstAnalytic.raw + '\n' + firstAnalytic.raw));
+  const split = [...firstAnalytic.fields];
+  for (const i of [3, 4, 5, 6, 7, 8, 9]) {
+    split[i] = (Number((split[i] || '0').replace(',', '.')) / 2).toFixed(2).replace('.', ',');
+  }
+  const half = '|C190|' + split.join('|') + '|';
+  const { lines } = parseSpedContent(sample.replace(firstAnalytic.raw, half + '\n' + half));
   const [first, second] = lines.filter(line => line.reg === 'C100');
   const itemFor = (source, parent) => source.find(line => line.reg === 'C170' && line.parentId === parent.id);
   const fixFor = (invoice, toCfop) => ({
     numero: invoice.fields[6],
-    spedDoc: { reg: 'C100', lineNumber: invoice.lineNumber, lineId: invoice.id },
+    spedDoc: { reg: 'C100', lineNumber: invoice.lineNumber, lineId: invoice.id, sourceHeaderRaw: invoice.raw },
     suggestedFixes: [{
       type: 'FIX_CFOP', label: 'Ajuste fictício',
       cfopMappings: [{ fromCfop: itemFor(lines, invoice).fields[9], toCfop }],
@@ -297,6 +302,7 @@ test('conciliação de ICMS só aplica valores atribuíveis a analíticos e iten
   const participant = lines.find(line => line.reg === '0150' && line.fields[0] === first.fields[2]).raw;
   const headerFields = [...first.fields];
   headerFields[7] = headerFields[7].slice(0, 6) + issuer + headerFields[7].slice(20);
+  headerFields[10] = '500,00'; // Compatível com os dois analíticos abaixo.
   const cfop = analytic.fields[1];
   const itemFields = [...item.fields];
   itemFields[9] = cfop;
@@ -727,6 +733,9 @@ test('totais impressos no PDF bloqueiam ajustes quando divergem dos lançamentos
     ]) doc.text(value, x, 180);
     doc.addPage();
     doc.text('RESUMO MENSAL DE OPERACOES E PRESTACOES POR CODIGO FISCAL', 90, 45);
+    for (const [x, value] of [[25, '1102 - COMPRA'], [400, '500,00'], [475, reportedBase], [550, '90,00']]) {
+      doc.text(value, x, 195);
+    }
     for (const [x, value] of [[25, 'TOTAL GERAL'], [400, '500,00'], [475, reportedBase], [550, '90,00']]) {
       doc.text(value, x, 220);
     }
@@ -860,6 +869,8 @@ test('diferença entre o cabeçalho e o analítico do SPED tem classificação p
   const external = compare({ ...entry, icmsCreditado: 17 });
   assert.equal(external.documents[0].status, 'VALUE_MISMATCH');
   assert.equal(external.kpis.valueMismatchCount, 1);
+  assert.equal(external.documents[0].internalSpedDifference, true);
+  assert.deepEqual(external.documents[0].suggestedFixes, []);
   assert.ok(external.documents[0].discrepancies.some(message => message.includes('Diferença dentro do SPED')));
 });
 
@@ -988,7 +999,7 @@ test('o registro de saídas Modelo P2/A lê lançamentos, resumo CFOP e demonstr
   assert.equal(reconciliation.kpis.divergentCount, 0);
 });
 
-test('notas canceladas ou zeradas não geram divergência na conciliação', () => {
+test('canceladas confirmadas não geram divergência, documentos zerados sem vínculo permanecem visíveis', () => {
   const { lines, metadata } = parseSpedContent(sample);
   const opening = lines.find(line => line.reg === '0000').raw;
   const sampleC100 = lines.find(line => line.reg === 'C100');
@@ -1039,7 +1050,7 @@ test('notas canceladas ou zeradas não geram divergência na conciliação', () 
       zeroPdfEntry('0000338482'),
       zeroPdfEntry('0000338490'),
       zeroPdfEntry('0000379500', { especie: 'NVC-E', serie: '0' }),
-      // Cancelada/inutilizada presente apenas no PDF (ex.: omitida do SPED), incluindo faixa sem número único
+      // Ausente no SPED: valor zero, por si só, não comprova cancelamento ou inutilização.
       zeroPdfEntry('0000338521'),
       zeroPdfEntry('338600-338605', { numeroNormalizado: '338600-338605', cnpjNormalizado: '' }),
     ],
@@ -1049,12 +1060,12 @@ test('notas canceladas ou zeradas não geram divergência na conciliação', () 
     cfopTotals: { valorContabil: 0, impostoCreditado: 0 },
   }, spedLines);
 
-  assert.equal(cancelledOnlyResult.kpis.divergentCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.divergentCount, 2);
   assert.equal(cancelledOnlyResult.kpis.cancelledMismatchCount, 0);
-  assert.equal(cancelledOnlyResult.kpis.missingInSpedCount, 0);
-  assert.equal(cancelledOnlyResult.kpis.unconfirmedIdentityCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.missingInSpedCount, 1);
+  assert.equal(cancelledOnlyResult.kpis.unconfirmedIdentityCount, 1);
   assert.equal(cancelledOnlyResult.kpis.matchCount, 3);
-  assert.equal(cancelledOnlyResult.documents.every(d => d.status === 'MATCH'), true);
+  assert.ok(cancelledOnlyResult.documents.every(d => d.suggestedFixes.length === 0));
 
   // Quando o PDF traz valor monetário positivo para nota marcada como cancelada no SPED, mantém CANCELLED_MISMATCH
   const activePdfVsCancelledSped = reconcileAccountingPdfWithSped({
