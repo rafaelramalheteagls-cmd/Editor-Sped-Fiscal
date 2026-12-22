@@ -31,6 +31,20 @@ try {
   test('Id facultativo compatível com nProt', () => {
     expect(parseCteXml(xml.replace('<infProt>', '<infProt Id="ID135260000000001">')).chvCte === key, 'Id válido negado');
   });
+  // O protocolo de resposta pode não ser assinado. O prefixo CTe seguido do
+  // próprio nProt foi observado na prática, sem assinatura em protCTe.
+  test('Id CTe facultativo em protocolo não assinado', () => {
+    expect(parseCteXml(xml.replace('<infProt>', '<infProt Id="CTe135260000000001">')).chvCte === key, 'Id CTe coerente negado');
+  });
+  const simulatedSignature = '<Signature xmlns="http://www.w3.org/2000/09/xmldsig#"/>';
+  const withProtocolSignature = candidate => candidate.replace('</protCTe>', simulatedSignature + '</protCTe>');
+  test('protocolo com elemento de assinatura e Id ID coerente passa apenas na verificação estrutural', () => {
+    expect(parseCteXml(withProtocolSignature(xml.replace('<infProt>', '<infProt Id="ID135260000000001">'))).chvCte === key, 'Id ID negado');
+  });
+  reject('Id CTe com número diferente', xml.replace('<infProt>', '<infProt Id="CTe235260000000001">'), /infProt.Id/);
+  reject('Id arbitrário', xml.replace('<infProt>', '<infProt Id="OUTRO135260000000001">'), /infProt.Id/);
+  reject('protocolo com assinatura e sem Id', withProtocolSignature(xml), /infProt.Id/);
+  reject('protocolo com assinatura e Id CTe', withProtocolSignature(xml.replace('<infProt>', '<infProt Id="CTe135260000000001">')), /infProt.Id/);
   reject('XML bruto sem protocolo', xml.match(/<CTe\s[\s\S]*?<\/CTe>/)[0], /processado/);
   reject('namespace alheio', xml.replaceAll('http://www.portalfiscal.inf.br/cte','urn:exemplo'), /processado/);
   reject('protocolo ausente', xml.replace(prot,''), /protCTe/);

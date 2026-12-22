@@ -106,9 +106,17 @@ export function parseCteXml(xmlText: string): CteData {
     protocolNumber: getTagValue('nProt', infProt),
   };
   assertLocalAuthorization(chvCte, authorization);
+  // MOC CT-e 4.00 §4.2.3 PR04: Id é facultativo; com assinatura do
+  // protocolo, o prefixo é ID. Sem assinatura, alguns autorizadores preenchem
+  // CTe + nProt. Aceite somente identificadores que correspondam ao nProt.
+  // A presença de Signature não autentica a assinatura digital.
   const protocolId = infProt.getAttribute('Id');
-  if (protocolId !== null && protocolId !== 'ID' + authorization.protocolNumber) {
-    throw new Error('O identificador infProt.Id não confere com o número de protocolo (nProt).');
+  const protocolHasSignature = protocol.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#', 'Signature').length > 0;
+  const officialId = 'ID' + authorization.protocolNumber;
+  const compatibleUnsignedId = 'CTe' + authorization.protocolNumber;
+  if (protocolHasSignature ? protocolId !== officialId
+    : protocolId !== null && protocolId !== officialId && protocolId !== compatibleUnsignedId) {
+    throw new Error('O identificador infProt.Id não confere com o número de protocolo (nProt) ou com a estrutura de assinatura do protocolo.');
   }
   if (!getTagValue('verAplic', infProt) || !getTagValue('dhRecbto', infProt) || !getTagValue('xMotivo', infProt)) {
     throw new Error('Protocolo incompleto: confira a identificação da aplicação, a data de processamento e o motivo (verAplic, dhRecbto e xMotivo).');
