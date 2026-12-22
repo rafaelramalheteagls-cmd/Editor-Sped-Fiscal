@@ -53,6 +53,8 @@ import { ZeroOutboundIcmsModal } from './components/ZeroOutboundIcmsModal';
 import { UtilityBillsConvertModal } from './components/UtilityBillsConvertModal';
 import { ExportModal } from './components/ExportModal';
 import { CnpjMunicipalityDialog } from './components/CnpjMunicipalityDialog';
+import { CfopSplitReviewDialog } from './components/CfopSplitReviewDialog';
+import { applyReviewedCfopSplit, prepareCfopSplitReview, type CfopSplitReview } from './lib/cfopSplitReview';
 import { detectUtilityCandidateInvoices, UtilityConversionResult } from './lib/utilityBillsConverter';
 import { 
   FiscalSyncResult,
@@ -128,6 +130,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     setMunicipalityLookup(current => current && (current.snapshot !== lines || current.session !== currentSpedSession) ? null : current);
   }, [lines, currentSpedSession]);
+  const [cfopSplitReview, setCfopSplitReview] = useState<CfopSplitReview | null>(null);
   const [deletion, setDeletion] = useState<{ source: SpedLine[]; records: SpedLine[] } | null>(null);
 
   // Target navigation for Editor (e.g. from Validation issue or Search)
@@ -318,6 +321,7 @@ export const App: React.FC = () => {
   // File Upload Handler
   const handleFileUpload = useCallback(async (file: File) => {
     setMunicipalityLookup(null);
+    setCfopSplitReview(null);
     const request = ++spedLoadRequest.current;
     try {
       const buffer = await file.arrayBuffer();
@@ -430,6 +434,29 @@ export const App: React.FC = () => {
   }, [pdfReport, pdfImport, lines, fiscalLayoutNotice]);
 
   const reconciliationCanApply = Boolean(reconciliationResult?.canApplyCorrections);
+
+  useEffect(() => {
+    setCfopSplitReview(current => current && (current.source !== lines || current.reconciliation !== reconciliationResult)
+      ? null : current);
+  }, [lines, reconciliationResult]);
+
+  const handleReviewCfopSplit = (doc: ReconciledDocument) => {
+    if (!reconciliationResult) return;
+    const draft = prepareCfopSplitReview(lines, reconciliationResult, doc);
+    if ('review' in draft) setCfopSplitReview(draft.review);
+    else showToast(draft.reason, 'info');
+  };
+
+  const handleApplyCfopSplit = () => {
+    if (!cfopSplitReview || !reconciliationResult || blockFiscalAction()) return;
+    const updated = applyReviewedCfopSplit(lines, reconciliationResult, cfopSplitReview);
+    if (updated !== lines) {
+      commitLines(updated, `CFOP revisado na NF-e ${cfopSplitReview.doc.numeroNormalizado}.`);
+    } else {
+      showToast('A prévia mudou. Abra a nota novamente e confira os itens.', 'info');
+    }
+    setCfopSplitReview(null);
+  };
 
   const handleApplyReconciliationFix = (doc: ReconciledDocument, fix: ReconciliationFix) => {
     if (!reconciliationCanApply) return;
@@ -1039,6 +1066,7 @@ export const App: React.FC = () => {
               onNavigateToRecord={handleNavigateToRecord}
               onApplyFix={handleApplyReconciliationFix}
               onApplyBatchFixes={handleApplyBatchReconciliationFixes}
+              onReviewCfopSplit={handleReviewCfopSplit}
               onOpenIcmsCstModal={handleOpenIcmsCstModal}
             />
           )}
@@ -1133,6 +1161,9 @@ export const App: React.FC = () => {
         lines={lines}
         onApplyConversion={handleApplyUtilityConversion}
       />
+
+      {cfopSplitReview && cfopSplitReview.source === lines && cfopSplitReview.reconciliation === reconciliationResult &&
+        <CfopSplitReviewDialog review={cfopSplitReview} onClose={() => setCfopSplitReview(null)} onApply={handleApplyCfopSplit} />}
 
       {municipalityLookup && municipalityLookup.snapshot === lines && municipalityLookup.session === currentSpedSession &&
         <CnpjMunicipalityDialog cnpj={municipalityLookup.cnpj} lineNumber={municipalityLookup.record.lineNumber}

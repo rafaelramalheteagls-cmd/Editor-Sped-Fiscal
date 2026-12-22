@@ -1,3 +1,4 @@
+import { canOpenCfopSplitReview } from '../lib/cfopSplitReview';
 import { ActionMenu } from './ActionMenu';
 import React, { useState, useRef, useMemo } from 'react';
 import {
@@ -52,6 +53,7 @@ interface ReconciliationTabProps {
   onNavigateToRecord: (reg: string, lineId?: number) => void;
   onApplyFix: (doc: ReconciledDocument, fix: ReconciliationFix) => void;
   onApplyBatchFixes: () => void;
+  onReviewCfopSplit?: (doc: ReconciledDocument) => void;
   onOpenIcmsCstModal: (invoiceId: number) => void;
 }
 
@@ -117,6 +119,7 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
   onNavigateToRecord,
   onApplyFix,
   onApplyBatchFixes,
+  onReviewCfopSplit,
   onOpenIcmsCstModal,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -760,6 +763,10 @@ export const ReconciliationTab: React.FC<ReconciliationTabProps> = ({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-1.5">
+                                {onReviewCfopSplit && canOpenCfopSplitReview(reconciliation, doc) && (
+                                  <button type="button" className="fiscal-button"
+                                    onClick={() => onReviewCfopSplit(doc)}>Revisar CFOP dividido</button>
+                                )}
                                 {primaryFix && (
                                   <button
                                     type="button"
