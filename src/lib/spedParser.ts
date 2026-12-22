@@ -169,13 +169,14 @@ export function getSpedFieldStructureError(value: string): string | undefined {
 }
 
 export function parseSpedFileForEditing(content: string, fileName: string) {
-  const firstRecord = content.trimStart().split(/\r?\n/, 1)[0].trimEnd();
-  const fieldCount = firstRecord.split('|').length - (firstRecord.endsWith('|') ? 3 : 2);
+  const parsed = parseSpedContent(content, fileName);
+  const firstRecord = parsed.lines[0];
   // Recognize the opening record while allowing fiscal inconsistencies to be edited.
-  if (!firstRecord.startsWith('|0000|') || fieldCount < 5) {
-    throw new Error('O TXT deve começar com um registro de abertura 0000 do SPED. O arquivo atual foi mantido.');
+  if (firstRecord?.reg !== '0000' || firstRecord.fields.length < 5) {
+    const at = firstRecord ? ` (linha ${firstRecord.lineNumber})` : '';
+    throw new Error(`O TXT deve começar com um registro de abertura 0000 do SPED${at}, com pelo menos cinco campos. O arquivo atual foi mantido.`);
   }
-  return parseSpedContent(content, fileName);
+  return parsed;
 }
 
 export function getSpedMetadata(lines: SpedLine[], source: Pick<SpedMetadata, 'fileName' | 'fileSize'>): SpedMetadata {
@@ -220,7 +221,14 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
   lines: SpedLine[];
   metadata: SpedMetadata;
 } {
-  const rawLines = content.split(/\r?\n/);
+  const rawLines = content.split(/\r\n|[\r\n]/);
+  const invalidLineNumbers: number[] = [];
+  let invalidCount = 0;
+  let counterWithExtraData = false;
+  const flagInvalid = (index: number) => {
+    invalidCount++;
+    if (invalidLineNumbers.length < 8) invalidLineNumbers.push(index + 1);
+  };
   const lines: SpedLine[] = [];
 
   let currentParentId: number | undefined = undefined;
@@ -231,14 +239,26 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
     const source = rawLines[i].trimStart();
     const trimmed = source.trimEnd();
     const raw = trimmed.endsWith('|') ? trimmed : source;
-    if (!raw || !raw.startsWith('|')) continue;
+    if (!raw) continue; // Blank physical lines are not SPED records.
+    // Check shape, not catalog membership: an unknown record is still data.
+    if (!/^\|[A-Za-z0-9]{4}(?:\||$)/.test(raw)) {
+      flagInvalid(i);
+      continue;
+    }
 
     const parts = raw.split('|');
     // SPED format: |REG|CAMPO1|CAMPO2|...|
-    if (!parts[1]) continue;
-
     const reg = parts[1].toUpperCase();
     const fields = parts.slice(2, raw.endsWith('|') ? -1 : undefined);
+    // These counters are regenerated on export. Extra payload (such as a record
+    // fused to the counter by a missing newline) would otherwise disappear.
+    const counterFields = reg === '9900' ? 2 : reg === '9990' || reg === '9999' ? 1 : undefined;
+    if (counterFields !== undefined && fields.slice(counterFields).some(field => field.trim() !== '')) {
+      counterWithExtraData = true;
+      flagInvalid(i);
+      continue;
+    }
+    if (invalidCount) continue; // No partial document will be returned.
     const lineNumber = i + 1;
     const id = lineNumber;
 
@@ -264,6 +284,15 @@ export function parseSpedContent(content: string, fileName: string = 'sped_fisca
       parentId: isChild ? currentParentId : undefined,
       parentDoc: isChild ? currentParentDoc : undefined,
     });
+  }
+
+  if (invalidCount) {
+    const more = invalidCount > invalidLineNumbers.length ? ` (mais ${invalidCount - invalidLineNumbers.length})` : '';
+    const where = invalidCount === 1 ? `Linha ${invalidLineNumbers[0]}` : `Linhas ${invalidLineNumbers.join(', ')}${more}`;
+    const hint = counterWithExtraData
+      ? 'Há dados extras em um totalizador. Confira se dois registros estão na mesma linha e se cada um começa com | e um código de quatro caracteres.'
+      : 'cada registro deve começar com | e um código de quatro caracteres (ex.: |0000|).';
+    throw new Error(`TXT não importado. ${where}: ${hint} Corrija uma cópia do TXT e tente novamente. O arquivo atual foi mantido.`);
   }
 
   return { lines, metadata: getSpedMetadata(lines, { fileName, fileSize: content.length }) };

@@ -5,6 +5,7 @@
  */
 
 import { SpedLine, ValidationIssue } from '../types';
+import { c100Documents, centsText, inspectC100Money } from './c100MonetarySafety';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems } from './spedParser';
 import { validateCnpj, validateCpf, validateChaveNfe, isSpedAccessKeyShape, normalizeCnpj, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
@@ -490,11 +491,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // ========================================================================
   // 6. VALIDAÇÃO OFICIAL PVA - BLOCO C (DOCUMENTOS FISCAIS DE MERCADORIAS)
   // ========================================================================
-  let currentC100Line: SpedLine | null = null;
-  let currentC170s: SpedLine[] = [];
-  let currentC190s: SpedLine[] = [];
 
-  const validateInvoiceWithPvaRules = (c100: SpedLine, c170List: SpedLine[], c190List: SpedLine[]) => {
+  const validateInvoiceWithPvaRules = (c100: SpedLine, c170List: SpedLine[], c190List: SpedLine[], children: SpedLine[]) => {
     const docNum = c100.fields[6] || `Linha ${c100.lineNumber}`;
     const indOper = c100.fields[0] || '';
     const codMod = c100.fields[3] || '';
@@ -511,6 +509,19 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
 
     // Ignora notas canceladas ou inutilizadas para regras de somatórios
     if (['02', '03', '04', '05'].includes(codSit)) return;
+
+    const money = inspectC100Money(c100, c170List, c190List, children);
+    if (money.reason) {
+      const display = (cents?: number) => cents === undefined ? 'ausente/inválido' : centsText(cents);
+      const total = (rows: SpedLine[], cents?: number) => rows.length ? display(cents) : 'sem registros';
+      issues.push({
+        id: `C100_MONEY_REVIEW_${c100.lineNumber}`, code: 'REG-C100-REVISAO-MONETARIA', severity: 'ADVERTENCIA',
+        record: 'C100', field: 'VL_DOC / VL_MERC / VL_ITEM / VL_OPR', line: c100.lineNumber,
+        title: 'Conferir valores da nota no XML',
+        message: `NF #${docNum}: ${money.reason} C100 VL_DOC: ${display(money.doc)}; VL_MERC: ${display(money.goods)}; soma C170 VL_ITEM: ${total(c170List, money.gross)}; soma C190 VL_OPR: ${total(c190List, money.operations)}. Confira o XML ou o documento fiscal original; os valores não foram escolhidos automaticamente.`,
+        canFix: false, relatedLines: [c100.lineNumber, ...c170List.map(l => l.lineNumber), ...c190List.map(l => l.lineNumber)],
+      });
+    }
 
     // Chave de acesso SEFAZ
     if (chvNfe) {
@@ -532,7 +543,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     // REGRA_VL_MERC_C170 (PVA): C100.VL_MERC >= Σ(C170.VL_ITEM)
     if (c170List.length > 0 && !(codMod === '55' && c100.fields[1] === '0')) {
       const sumVlItem = c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0);
-      if (vlMerc - sumVlItem < -0.05) {
+      if (Math.round(sumVlItem * 100) - Math.round(vlMerc * 100) > 5) {
         const rule = getPvaRule('REGRA_VL_MERC_C170');
         issues.push({
           id: `PVA_REGRA_VL_MERC_C170_${c100.lineNumber}`,
@@ -545,14 +556,14 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_MERC_C170',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlItem, found: vlMerc, fieldName: 'VL_MERC' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VALIDA_DESC_DOC_ITEM (PVA): C100.VL_DESC == Σ(C170.VL_DESC)
       const sumVlDesc = c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[6]), 0);
-      if (Math.abs(vlDesc - sumVlDesc) > 0.05) {
+      if (Math.abs(Math.round(vlDesc * 100) - Math.round(sumVlDesc * 100)) > 5) {
         const rule = getPvaRule('REGRA_VALIDA_DESC_DOC_ITEM');
         issues.push({
           id: `PVA_REGRA_VALIDA_DESC_DOC_ITEM_${c100.lineNumber}`,
@@ -565,8 +576,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VALIDA_DESC_DOC_ITEM',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlDesc, found: vlDesc, fieldName: 'VL_DESC' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
@@ -659,8 +670,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             message: `Duplicidade de ocorrência da chave CST_ICMS (${cst}), CFOP (${cfop}), ALIQ_ICMS (${aliq}) na NF #${docNum}.`,
             pvaRuleId: 'REGRA_C190_DUPLICIDADE_CHAVE',
             pvaGuidance: rule?.guidance || 'No mesmo documento fiscal (C100), não podem existir dois registros C190 com a mesma combinação de CST, CFOP e Alíquota de ICMS.',
-            canFix: true,
-            fixAction: 'consolidate_c190_duplicates',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'consolidate_c190_duplicates',
             relatedLines: [firstOccur.lineNumber, c190.lineNumber],
           });
         } else {
@@ -676,7 +687,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       const sumVlIpi = c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[9]), 0);
 
       // Total da operação C190 vs VL_DOC (REGRA_C190_SOMA_VL_OPR)
-      if (Math.abs(sumVlOpr - vlDoc) > 0.05) {
+      if (money.operations !== undefined && money.doc !== undefined && money.operations !== money.doc) {
         const rule = getPvaRule('REGRA_C190_SOMA_VL_OPR');
         issues.push({
           id: `C100_DIFF_DOC_${c100.lineNumber}`,
@@ -688,15 +699,15 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `Soma de VL_OPR nos registros C190 (${formatCurrencyBRL(sumVlOpr)}) difere de VL_DOC no C100 (${formatCurrencyBRL(vlDoc)}) na NF #${docNum}.`,
           pvaRuleId: 'REGRA_C190_SOMA_VL_OPR',
           pvaGuidance: rule?.guidance,
-          canFix: true,
-          fixAction: 'fix_c190_vl_opr_balance',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'fix_c190_vl_opr_balance',
           difference: { expected: vlDoc, found: sumVlOpr, fieldName: 'VL_OPR' },
           relatedLines: [c100.lineNumber, ...c190List.map(l => l.lineNumber)],
         });
       }
 
       // REGRA_VL_BC_ICMS_ANALIT (PVA): C100.VL_BC_ICMS == Σ(C190.VL_BC_ICMS)
-      if (Math.abs(sumBcIcms - vlBcIcms) > 0.05) {
+      if (Math.abs(Math.round(sumBcIcms * 100) - Math.round(vlBcIcms * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_BC_ICMS_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_BC_ICMS_ANALIT_${c100.lineNumber}`,
@@ -709,13 +720,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_BC_ICMS_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumBcIcms, found: vlBcIcms, fieldName: 'VL_BC_ICMS' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_ICMS_ANALIT (PVA): C100.VL_ICMS == Σ(C190.VL_ICMS)
-      if (Math.abs(sumVlIcms - vlIcms) > 0.05) {
+      if (Math.abs(Math.round(sumVlIcms * 100) - Math.round(vlIcms * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_ICMS_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_ICMS_ANALIT_${c100.lineNumber}`,
@@ -728,13 +739,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_ICMS_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIcms, found: vlIcms, fieldName: 'VL_ICMS' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_BC_ICMS_ST_ANALIT (PVA)
-      if (Math.abs(sumBcIcmsSt - vlBcIcmsSt) > 0.05) {
+      if (Math.abs(Math.round(sumBcIcmsSt * 100) - Math.round(vlBcIcmsSt * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_BC_ICMS_ST_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_BC_ICMS_ST_ANALIT_${c100.lineNumber}`,
@@ -747,13 +758,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_BC_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumBcIcmsSt, found: vlBcIcmsSt, fieldName: 'VL_BC_ICMS_ST' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_ICMS_ST_ANALIT (PVA)
-      if (Math.abs(sumVlIcmsSt - vlIcmsSt) > 0.05) {
+      if (Math.abs(Math.round(sumVlIcmsSt * 100) - Math.round(vlIcmsSt * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_ICMS_ST_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_ICMS_ST_ANALIT_${c100.lineNumber}`,
@@ -766,13 +777,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIcmsSt, found: vlIcmsSt, fieldName: 'VL_ICMS_ST' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_IPI_C190 (PVA)
-      if (Math.abs(sumVlIpi - vlIpi) > 0.05) {
+      if (Math.abs(Math.round(sumVlIpi * 100) - Math.round(vlIpi * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_IPI_C190');
         issues.push({
           id: `PVA_REGRA_VL_IPI_C190_${c100.lineNumber}`,
@@ -785,8 +796,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_IPI_C190',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIpi, found: vlIpi, fieldName: 'VL_IPI' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
@@ -829,8 +840,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c170.lineNumber,
             field: '14 - ALIQ_ICMS',
             message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Item [${numItem}] com CST ${cst}.`,
-            canFix: true,
-            fixAction: 'normalize_simples_cst102',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'normalize_simples_cst102',
           });
         }
       }
@@ -852,8 +863,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c190.lineNumber,
             field: '04 - ALIQ_ICMS',
             message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Registro C190 com CST ${cst}.`,
-            canFix: true,
-            fixAction: 'normalize_simples_cst102',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'normalize_simples_cst102',
           });
         }
       }
@@ -897,32 +908,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.reg === 'C100') {
-      if (currentC100Line) {
-        validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-      }
-      currentC100Line = line;
-      currentC170s = [];
-      currentC190s = [];
-    } else if (line.reg === 'C170') {
-      currentC170s.push(line);
-    } else if (line.reg === 'C190') {
-      currentC190s.push(line);
-    } else if (['C500', 'D100', 'D500', 'D700', 'D750', 'E001', 'C001'].includes(line.reg)) {
-      if (currentC100Line) {
-        validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-        currentC100Line = null;
-        currentC170s = [];
-        currentC190s = [];
-      }
-    }
-  }
-
-  if (currentC100Line) {
-    validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-  }
+  for (const { header, items, analytics, children } of c100Documents(lines))
+    validateInvoiceWithPvaRules(header, items, analytics, children);
 
   // 6.4.1. Validação de Sequência Hierárquica no Bloco C (PVA: C001 -> C100 -> C300/C400 -> C500 -> C600..C800 -> C990)
   let foundC500InBlockC = false;

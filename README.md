@@ -78,6 +78,9 @@ public/
 ## Limitações
 
 - O validador cobre um subconjunto das regras do PVA; **não substitui** o PVA oficial nem garante aceitação do arquivo pela SEFAZ.
+- Se uma linha não vazia não puder ser lida como registro, a abertura é recusada. Confira a linha indicada no arquivo original; o SPED que já estava aberto é mantido.
+- As correções de valores de C100 e C190 não escolhem uma fonte quando o cabeçalho, os itens e os analíticos são incompatíveis. Confira a nota e o XML original antes de editar.
+- No ajuste de inventário, informe o total no formato brasileiro, por exemplo `700,00` ou `1.700,00`. Revise o total exibido antes de aplicar.
 - Não há persistência: recarregar a página perde as edições. Exporte o TXT antes.
 - Escopo atual: EFD ICMS/IPI (blocos 0, C, D, E, H, 9). EFD-Contribuições, ECD e outros não são tratados.
 

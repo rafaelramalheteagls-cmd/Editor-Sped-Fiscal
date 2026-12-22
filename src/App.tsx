@@ -122,10 +122,11 @@ export const App: React.FC = () => {
   const pdfLoadRequest = useRef(0);
   const spedSession = useRef(0);
   const spedLoadRequest = useRef(0);
+  const settledSpedLoad = useRef(0);
   const currentSpedSession = spedSession.current;
   const [encodingReport, setEncodingReport] = useState<EncodingRepairReport | null>(null);
   const [municipalityLookup, setMunicipalityLookup] = useState<{
-    snapshot: SpedLine[]; record: SpedLine; cnpj: string; session: number; loadRequest: number;
+    snapshot: SpedLine[]; record: SpedLine; cnpj: string; session: number;
   } | null>(null);
   useEffect(() => {
     setMunicipalityLookup(current => current && (current.snapshot !== lines || current.session !== currentSpedSession) ? null : current);
@@ -283,6 +284,18 @@ export const App: React.FC = () => {
       return false;
     }
     spedSession.current++;
+    // A pending file read may complete while a tool is open. Its draft belongs
+    // to the previous SPED, not to the newly accepted file.
+    setIsCteModalOpen(false);
+    setIsInventoryModalOpen(false);
+    setIsIcmsCstModalOpen(false);
+    setIsZeroOutboundIcmsModalOpen(false);
+    setIsUtilityModalOpen(false);
+    setIsPdfModalOpen(false);
+    setIsExportModalOpen(false);
+    setMunicipalityLookup(null);
+    setCfopSplitReview(null);
+    setEncodingReport(null);
     pdfLoadRequest.current++;
     setPdfImport(null);
     setPdfReport(null);
@@ -311,6 +324,8 @@ export const App: React.FC = () => {
     } catch (error) {
       if (request === spedLoadRequest.current)
         showToast(error instanceof Error ? error.message : 'Erro ao carregar exemplo.', 'error');
+    } finally {
+      if (request === spedLoadRequest.current) settledSpedLoad.current = request;
     }
   }, [replaceSped, showToast]);
 
@@ -320,8 +335,6 @@ export const App: React.FC = () => {
 
   // File Upload Handler
   const handleFileUpload = useCallback(async (file: File) => {
-    setMunicipalityLookup(null);
-    setCfopSplitReview(null);
     const request = ++spedLoadRequest.current;
     try {
       const buffer = await file.arrayBuffer();
@@ -345,6 +358,8 @@ export const App: React.FC = () => {
     } catch (error) {
       if (request === spedLoadRequest.current)
         showToast(error instanceof Error ? error.message : 'Erro ao ler o arquivo SPED.', 'error');
+    } finally {
+      if (request === spedLoadRequest.current) settledSpedLoad.current = request;
     }
   }, [replaceSped, showToast]);
 
@@ -610,13 +625,13 @@ export const App: React.FC = () => {
     const record = lines.find(line => line.reg === '0150' && line.lineNumber === lineNumber);
     const cnpj = record && get0150LookupCnpj(record);
     if (!record || !cnpj) return;
-    setMunicipalityLookup({ snapshot: lines, record, cnpj, session: spedSession.current, loadRequest: spedLoadRequest.current });
+    setMunicipalityLookup({ snapshot: lines, record, cnpj, session: spedSession.current });
   };
 
   const confirmMunicipalityLookup = (result: CnpjMunicipality) => {
     const lookup = municipalityLookup;
     if (!lookup || lookup.snapshot !== lines || lookup.session !== spedSession.current
-      || lookup.loadRequest !== spedLoadRequest.current || result.cnpj !== lookup.cnpj) return;
+      || settledSpedLoad.current !== spedLoadRequest.current || result.cnpj !== lookup.cnpj) return;
     const updated = applyCnpjMunicipality(lookup.record, result);
     if (updated !== lookup.record) {
       commitSyncedLines(lines.map(line => line === lookup.record ? updated : line),
@@ -704,25 +719,31 @@ export const App: React.FC = () => {
   };
 
   // PVA Fix: Balance C190 VL_OPR with C100 VL_DOC
-  const handleFixC190VlOprBalance = () => {
-    const { updatedLines, fixedCount } = fixC190VlOprBalance(lines);
+  const handleFixC190VlOprBalance = (lineNumber?: number) => {
+    if (blockFiscalAction()) return;
+    const { updatedLines, fixedCount, blockedCount } = fixC190VlOprBalance(lines, lineNumber);
     if (fixedCount > 0) {
-      commitLines(updatedLines, `Valor da operação (VL_OPR) balanceado no registro C190 em ${fixedCount} nota(s) fiscal(is).`);
+      commitLines(updatedLines, `Valor da operação (VL_OPR) balanceado no C190 de ${fixedCount} nota(s).`);
+    } else if (blockedCount > 0) {
+      showToast('C190 preservado. Compare o cabeçalho e os itens com o XML antes de ajustar.', 'info');
     } else {
-      showToast('Todos os registros C190 já estão devidamente balanceados com o C100.', 'info');
+      showToast('Não há valor de operação a balancear no C190 selecionado.', 'info');
     }
   };
 
   // PVA Fix: Synchronize C100 totals with C170 and C190
-  const handleSyncC100Totals = (lineId?: number) => {
-    const { updatedLines, fixedCount } = synchronizeC100Totals(lines, lineId);
+  const handleSyncC100Totals = (lineNumber?: number) => {
+    if (blockFiscalAction()) return;
+    const { updatedLines, fixedCount, blockedCount } = synchronizeC100Totals(lines, lineNumber);
     if (fixedCount > 0) {
       commitLines(
         updatedLines,
         `Totais e bases fiscais do cabeçalho C100 sincronizados com C170/C190 em ${fixedCount} nota(s) fiscal(is).`
       );
+    } else if (blockedCount > 0) {
+      showToast('C100 preservado. Compare o cabeçalho e os itens com o XML antes de ajustar.', 'info');
     } else {
-      showToast('Os totais do cabeçalho C100 já estão sincronizados com C170 e C190.', 'info');
+      showToast('Não há totais a sincronizar no C100 selecionado.', 'info');
     }
   };
 
@@ -751,7 +772,7 @@ export const App: React.FC = () => {
 
   const previewBatchCorrections = (simplesCst?: SimplesCstDestination): BatchCorrectionPreview => {
     const draft = lines.map(line => ({ ...line, fields: [...line.fields] }));
-    const { updatedLines, summary, stats } = fixAllPvaReportErrors(draft, simplesCst ?? null);
+    const { updatedLines, summary, stats, blockedCount } = fixAllPvaReportErrors(draft, simplesCst ?? null);
     const labels: Record<Exclude<keyof typeof stats, 'totalFixed'>, string> = {
       healedMojibake: 'Registros com caracteres reparados',
       fixedFieldLengths: 'Campos ajustados ao limite do leiaute',
@@ -780,6 +801,7 @@ export const App: React.FC = () => {
       sourceLines: lines,
       updatedLines,
       summary,
+      blockedCount,
     };
   };
 
@@ -1114,7 +1136,7 @@ export const App: React.FC = () => {
 
       {/* Modals */}
       <CteImportModal
-        key={currentSpedSession}
+        key={'cte:' + currentSpedSession}
         isOpen={isCteModalOpen}
         onClose={() => setIsCteModalOpen(false)}
         onImportCte={handleImportCte}
@@ -1122,6 +1144,7 @@ export const App: React.FC = () => {
       />
 
       <InventoryAdjustModal
+        key={'inventory:' + currentSpedSession}
         isOpen={isInventoryModalOpen}
         onClose={() => setIsInventoryModalOpen(false)}
         lines={lines}
@@ -1129,6 +1152,7 @@ export const App: React.FC = () => {
       />
 
       <PdfReportModal
+        key={'pdf:' + currentSpedSession}
         isOpen={isPdfModalOpen}
         onClose={() => setIsPdfModalOpen(false)}
         metadata={metadata}
@@ -1148,6 +1172,7 @@ export const App: React.FC = () => {
       />}
 
       <ZeroOutboundIcmsModal
+        key={'outbound:' + currentSpedSession}
         isOpen={isZeroOutboundIcmsModalOpen}
         onClose={() => setIsZeroOutboundIcmsModalOpen(false)}
         lines={lines}
@@ -1156,6 +1181,7 @@ export const App: React.FC = () => {
       />
 
       <UtilityBillsConvertModal
+        key={'utility:' + currentSpedSession}
         isOpen={isUtilityModalOpen}
         onClose={() => setIsUtilityModalOpen(false)}
         lines={lines}

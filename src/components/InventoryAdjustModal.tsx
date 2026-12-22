@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import type { SpedLine } from '../types';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL, allocateSpedCents } from '../lib/spedParser';
+import { parseInventoryTarget } from '../lib/inventoryTarget';
 import { FiscalDialog } from './FiscalDialog';
 
 interface InventoryAdjustModalProps {
@@ -32,9 +33,9 @@ export function InventoryAdjustModal({ isOpen, onClose, lines, onApplyAdjustment
   const items = useMemo(() => inventories.flatMap(group => group.items), [inventories]);
   const declared = inventories.reduce((sum, group) => sum + parseFloatSped(group.header.fields[1]), 0);
   const before = items.reduce((sum, item) => sum + parseFloatSped(item.fields[4]), 0);
-  const targetCents = Math.round(parseFloatSped(targetValueInput) * 100);
-  const after = targetCents / 100;
-  const hasTarget = before > 0 && Number.isSafeInteger(targetCents) && targetCents > 0;
+  const target = parseInventoryTarget(targetValueInput);
+  const after = target.kind === 'valid' ? target.cents / 100 : 0;
+  const hasTarget = before > 0 && target.kind === 'valid';
 
   const preview = useMemo(() => {
     if (!isOpen || !hasTarget) return undefined;
@@ -85,9 +86,12 @@ export function InventoryAdjustModal({ isOpen, onClose, lines, onApplyAdjustment
         <form onSubmit={event => { event.preventDefault(); apply(); }}>
           <div className="p-4 space-y-3">
             <label className="block text-sm">Novo total do estoque (R$)
-              <input className="fiscal-input w-full mt-1" inputMode="decimal" placeholder="Ex.: 70000,00" value={targetValueInput}
+              <input className="fiscal-input w-full mt-1" inputMode="decimal" placeholder="Ex.: 700,00" value={targetValueInput}
+                aria-invalid={target.kind === 'invalid'} aria-describedby={target.kind === 'invalid' ? 'inventory-target-hint inventory-target-error' : 'inventory-target-hint'}
                 onChange={event => setTargetValueInput(event.target.value)} />
             </label>
+            <p id="inventory-target-hint" className="fiscal-muted text-xs">Exemplos: 700, 700,50 ou 1.234,56. Para mil reais, digite 1000 ou 1.000,00.</p>
+            {target.kind === 'invalid' && <p id="inventory-target-error" className="fiscal-warning text-sm" role="status">{target.message}</p>}
             {before <= 0 ? <p className="fiscal-warning text-sm">Nenhum inventário com itens e total positivo para ajustar.</p> : <>
               <div className="fiscal-scroll">
                 <table className="fiscal-table">

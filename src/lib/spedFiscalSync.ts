@@ -7,7 +7,8 @@
 import { checkParticipantMunicipality, isBrazilianParticipant, isKnownMunicipality } from './cadastroFiscal';
 import { getIbgeMunicipality, municipalityFrom0150Address } from './municipioEndereco';
 import { SpedLine } from '../types';
-import { parseFloatSped, formatFloatSped, getDependentSpedLines, allocateSpedCents } from './spedParser';
+import { c100Documents, centsText, inspectC100Money, moneyCents, canRegenerateC190 } from './c100MonetarySafety';
+import { parseFloatSped, formatFloatSped, getDependentSpedLines } from './spedParser';
 import { canShortenSpedText, recalculateAllSpedTotalizers } from './spedExporter';
 import { CHILD_RECORDS_MAP, SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
 import { healMojibakeText, type SpedTextRepair } from './spedEncoding';
@@ -86,6 +87,7 @@ export interface FiscalSyncResult {
     totalIcmsAfter: number;
     invoicesWithIncompleteItems: number;
     invoicesWithProtectedC191: number;
+    invoicesWithMonetaryConflict: number;
   };
 }
 
@@ -99,57 +101,19 @@ export interface GroupedInvoice {
   c170Lines: SpedLine[];
   c190Lines: SpedLine[];
   hasC191: boolean;
+  children: SpedLine[];
 }
 
 /**
  * Agrupa as linhas do SPED em torno de cada registro pai C100 com seus filhos C170 e C190
  */
 export function groupInvoicesByC100(lines: SpedLine[]): GroupedInvoice[] {
-  const invoices: GroupedInvoice[] = [];
-  let currentInv: GroupedInvoice | null = null;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-
-    if (line.reg === 'C100') {
-      if (currentInv) {
-        invoices.push(currentInv);
-      }
-      const docNum = line.fields[6] || `NF-${line.lineNumber}`;
-      const indOper = line.fields[0] || '0';
-      const codPart = line.fields[2] || '';
-      const dtDoc = line.fields[8] || '';
-
-      currentInv = {
-        c100Index: line.lineNumber,
-        c100Line: line,
-        docNum,
-        indOper,
-        codPart,
-        dtDoc,
-        hasC191: false,
-        c170Lines: [],
-        c190Lines: [],
-      };
-    } else if (line.reg === 'C170' && currentInv) {
-      currentInv.c170Lines.push(line);
-    } else if (line.reg === 'C190' && currentInv) {
-      currentInv.c190Lines.push(line);
-    } else if (line.reg === 'C191' && currentInv) {
-      currentInv.hasC191 = true;
-    } else if (!line.reg.startsWith('C1')) {
-      if (currentInv) {
-        invoices.push(currentInv);
-        currentInv = null;
-      }
-    }
-  }
-
-  if (currentInv) {
-    invoices.push(currentInv);
-  }
-
-  return invoices;
+  return Array.from(c100Documents(lines), ({ header, items, analytics, children }) => ({
+    c100Index: header.lineNumber, c100Line: header,
+    docNum: header.fields[6] || `NF-${header.lineNumber}`, indOper: header.fields[0] || '0',
+    codPart: header.fields[2] || '', dtDoc: header.fields[8] || '',
+    c170Lines: items, c190Lines: analytics, hasC191: children.some(l => l.reg === 'C191'), children,
+  }));
 }
 
 /**
@@ -335,6 +299,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
   let globalIcmsAfter = 0;
   let invoicesWithIncompleteItems = 0;
   let invoicesWithProtectedC191 = 0;
+  let invoicesWithMonetaryConflict = 0;
   let nextId = lines.reduce((max, line) => Math.max(max, line.id), 0) + 1;
 
   const targetOper = options.indOper || options.activeOper || '0';
@@ -375,6 +340,15 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
       continue;
     }
 
+    const money = inspectC100Money(inv.c100Line, inv.c170Lines, inv.c190Lines, inv.children);
+    if (money.exempt || money.reason || (inv.c170Lines.length && (!money.simpleConfirmed
+      || !canRegenerateC190(inv.c100Line, inv.c170Lines, inv.c190Lines)))) {
+      invoicesWithMonetaryConflict++;
+      const originalTax = inv.c190Lines.reduce((sum, line) => sum + parseFloatSped(line.fields[5]), 0);
+      globalIcmsBefore += originalTax;
+      globalIcmsAfter += originalTax;
+      continue;
+    }
     const modifiedItems: ModifiedItemDetail[] = [];
     const updatedC170s: SpedLine[] = [];
 
@@ -485,7 +459,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
         cst: string;
         cfop: string;
         aliq: number;
-        vlOpr: number;
+        vlOprCents: number;
         bcIcms: number;
         vlIcms: number;
         bcIcmsSt: number;
@@ -521,7 +495,6 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           ? Math.max(0, Math.round(((vlItem - vlDesc) - bc) * 100) / 100)
           : 0;
 
-        const netOpr = Math.max(0, vlItem - vlDesc);
 
         // Chave oficial de consolidação analítica C190: CST + CFOP + ALIQ
         const key = c190GroupKey(cst, cfop, aliq);
@@ -538,7 +511,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           cst,
           cfop,
           aliq,
-          vlOpr: 0,
+          vlOprCents: 0,
           bcIcms: 0,
           vlIcms: 0,
           bcIcmsSt: 0,
@@ -548,7 +521,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           codObs: matchingOrigC190?.fields[10] || '',
         };
 
-        cur.vlOpr += netOpr;
+        cur.vlOprCents += moneyCents(item.fields[5])! - (moneyCents(item.fields[6]) ?? 0);
         cur.bcIcms += bc;
         cur.vlIcms += icms;
         cur.bcIcmsSt += bcSt;
@@ -558,16 +531,33 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
         c190Agg.set(key, cur);
       }
 
-      // Garante balanceamento de VL_OPR com o VL_DOC do cabeçalho C100 (REGRA_C190_SOMA_VL_OPR)
-      const vlDoc = parseFloatSped(inv.c100Line.fields[10]);
+      // Regenerate only from proven item amounts; never smear a header residual
+      // (e.g. freight) across tax groups by proportional weights. Protected
+      // groups must already agree with the items they replace, to the cent.
       const aggList = Array.from(c190Agg.values());
-      const preservedValue = preservedC190s.reduce((sum, line) => sum + parseFloatSped(line.fields[3]), 0);
-
-      if (vlDoc > preservedValue) {
-        const cents = allocateSpedCents(vlDoc - preservedValue, aggList.map(group => group.vlOpr));
-        cents?.forEach((amount, index) => { aggList[index].vlOpr = amount / 100; });
+      const protectedValues = new Map<string, number>();
+      for (const l of preservedC190s) {
+        const key = c190GroupKey(l.fields[0], l.fields[1], parseFloatSped(l.fields[2]));
+        protectedValues.set(key, (protectedValues.get(key) ?? 0) + moneyCents(l.fields[3])!);
       }
-
+      for (const l of updatedC170s) {
+        const key = c190GroupKey(l.fields[8], l.fields[9], parseFloatSped(l.fields[12]));
+        if (protectedValues.has(key)) protectedValues.set(key, protectedValues.get(key)! - moneyCents(l.fields[5])! + (moneyCents(l.fields[6]) ?? 0));
+      }
+      // There is no item column that carries the original analytical reduction
+      // or observation. Only an analytical row retained verbatim may keep them
+      // without guessing at a new destination after the regrouping.
+      const unportable = inv.c190Lines.some(l =>
+        !preservedGroups.has(c190GroupKey(l.fields[0], l.fields[1], parseFloatSped(l.fields[2])))
+        && ((moneyCents(l.fields[8]) ?? 0) > 0 || !!l.fields[10]?.trim()));
+      if (unportable || [...protectedValues.values()].some(n => n !== 0)) {
+        for (const l of inv.c170Lines) if (modifiedLinesMap.delete(l.id)) totalC170Modified--;
+        invoicesWithMonetaryConflict++;
+        const originalTax = inv.c190Lines.reduce((sum, line) => sum + parseFloatSped(line.fields[5]), 0);
+        globalIcmsBefore += originalTax;
+        globalIcmsAfter += originalTax;
+        continue;
+      }
       const generatedC190Lines: SpedLine[] = [];
 
       for (const agg of aggList) {
@@ -575,7 +565,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
           agg.cst,
           agg.cfop,
           formatFloatSped(agg.aliq),
-          formatFloatSped(agg.vlOpr),
+          centsText(agg.vlOprCents),
           formatFloatSped(agg.bcIcms),
           formatFloatSped(agg.vlIcms),
           formatFloatSped(agg.bcIcmsSt),
@@ -653,6 +643,7 @@ export function applyFiscalSync(lines: SpedLine[], options: FiscalSyncOptions): 
     totalIcmsAfter: globalIcmsAfter,
     invoicesWithIncompleteItems,
     invoicesWithProtectedC191,
+    invoicesWithMonetaryConflict,
   };
   if (modifiedInvoices.length === 0) return { lines, updatedLines: lines, modifiedInvoices, stats };
 
@@ -1083,6 +1074,19 @@ export function cleanUnused0150(lines: SpedLine[]): { updatedLines: SpedLine[]; 
   return { updatedLines, removedCount };
 }
 
+function protectedC100Records(lines: SpedLine[]) {
+  let blockedCount = 0;
+  const protectedIds = new Set<number>();
+  for (const { header, children, items, analytics } of c100Documents(lines)) {
+    const check = inspectC100Money(header, items, analytics, children);
+    if (!check.reason && !check.exempt) continue;
+    if (check.reason) blockedCount++;
+    protectedIds.add(header.id);
+    for (const child of children) protectedIds.add(child.id);
+  }
+  return { blockedCount, protectedIds };
+}
+
 /**
  * Consolida registros C190 duplicados pertencentes ao mesmo documento fiscal C100.
  * No SPED Fiscal da EFD-ICMS/IPI, a chave primária do C190 é (CST_ICMS, CFOP, ALIQ_ICMS).
@@ -1090,10 +1094,11 @@ export function cleanUnused0150(lines: SpedLine[]): { updatedLines: SpedLine[]; 
  * Os registros duplicados são unificados somando-se os valores de VL_OPR, VL_BC_ICMS, VL_ICMS,
  * VL_BC_ICMS_ST, VL_ICMS_ST, VL_RED_BC e VL_IPI.
  */
-export function consolidateDuplicateC190(lines: SpedLine[], target?: number | ReadonlyMap<number, ReadonlySet<string>>): {
+export function consolidateDuplicateC190(lines: SpedLine[], target?: number | ReadonlyMap<number, ReadonlySet<string>>, protectedIds?: ReadonlySet<number>): {
   updatedLines: SpedLine[];
   mergedCount: number;
 } {
+  protectedIds ??= protectedC100Records(lines).protectedIds;
   let mergedCount = 0;
   const result: SpedLine[] = [];
   let i = 0;
@@ -1102,7 +1107,7 @@ export function consolidateDuplicateC190(lines: SpedLine[], target?: number | Re
     const line = lines[i];
     const targetGroups = typeof target === 'object' ? target.get(line.id) : undefined;
 
-    if (line.reg === 'C100' && (target === undefined || line.id === target || targetGroups !== undefined)) {
+    if (line.reg === 'C100' && !protectedIds?.has(line.id) && (target === undefined || line.id === target || targetGroups !== undefined)) {
       result.push(line);
       i++;
 
@@ -1119,10 +1124,27 @@ export function consolidateDuplicateC190(lines: SpedLine[], target?: number | Re
       const keyOf = (line: SpedLine) => c190GroupKey(line.fields[0] || '', line.fields[1] || '', parseFloatSped(line.fields[2]));
       const protectedKeys = new Set<string>();
       const observations = new Map<string, string>();
+      const presence = new Map<string, string>();
+      const fieldTotals = new Map<string, number[]>();
       for (let idx = 0; idx < noteLines.length; idx++) {
         const analytic = noteLines[idx];
         if (analytic.reg !== 'C190') continue;
         const key = keyOf(analytic);
+        // Never erase malformed/missing source amounts by summing them as zero.
+        const f = analytic.fields;
+        if (!/^\d{3}$/.test(f[0] ?? '') || !/^\d{4}$/.test(f[1] ?? '') || moneyCents(f[2]) === undefined)
+          protectedKeys.add(key);
+        // Different missing-value patterns cannot be combined into a documented sum.
+        const shape = [3,4,5,6,7,8,9].map(i => f[i] ? '1' : '0').join('');
+        if (presence.has(key) && presence.get(key) !== shape) protectedKeys.add(key);
+        presence.set(key, shape);
+        const totals = fieldTotals.get(key) ?? new Array<number>(7).fill(0);
+        for (let i = 3; i <= 9; i++) {
+          if (i !== 3 && !f[i]) continue;
+          const value = moneyCents(f[i]);
+          if (value === undefined || !Number.isSafeInteger(totals[i - 3] += value)) protectedKeys.add(key);
+        }
+        fieldTotals.set(key, totals);
         const obs = analytic.fields[10]?.trim();
         if (noteLines[idx + 1]?.reg === 'C191' || (obs && observations.has(key) && observations.get(key) !== obs)) protectedKeys.add(key);
         if (obs) observations.set(key, obs);
@@ -1136,7 +1158,7 @@ export function consolidateDuplicateC190(lines: SpedLine[], target?: number | Re
         if (first === undefined) { positions.set(key, result.length); result.push(entry); continue; }
         const existing = result[first];
         const fields = [...existing.fields];
-        for (let f = 3; f <= 9; f++) fields[f] = formatFloatSped(parseFloatSped(fields[f]) + parseFloatSped(entry.fields[f]));
+        for (let f = 3; f <= 9; f++) if (fields[f]) fields[f] = centsText(moneyCents(fields[f])! + moneyCents(entry.fields[f])!);
         fields[10] ||= entry.fields[10] || '';
         result[first] = { ...existing, fields, raw: `|C190|${fields.join('|')}|` };
         mergedCount++;
@@ -1345,18 +1367,19 @@ export function matchesSimplesIcmsRateWarning(indOper: string, cst: string, rate
 }
 
 /** Ajusta C170/C190 de entrada com a advertência de alíquota e reúne os C190 resultantes. */
-export function normalizeSimplesCst102(lines: SpedLine[], destination: SimplesCstDestination = '900'): {
+export function normalizeSimplesCst102(lines: SpedLine[], destination: SimplesCstDestination = '900', protectedIds?: ReadonlySet<number>): {
   updatedLines: SpedLine[];
   fixedCount: number;
   mergedDuplicates: number;
 } {
+  protectedIds ??= protectedC100Records(lines).protectedIds;
   const changedGroups = new Map<number, Set<string>>();
   let fixedCount = 0;
   let invoice: SpedLine | undefined;
 
   const mappedLines = lines.map(line => {
     if (line.reg === 'C100') {
-      invoice = line;
+      invoice = protectedIds?.has(line.id) ? undefined : line;
       return line;
     }
     if (!CHILD_RECORDS_MAP.C100.includes(line.reg)) invoice = undefined;
@@ -1380,7 +1403,7 @@ export function normalizeSimplesCst102(lines: SpedLine[], destination: SimplesCs
 
   if (!fixedCount) return { updatedLines: lines, fixedCount, mergedDuplicates: 0 };
   if (!changedGroups.size) return { updatedLines: mappedLines, fixedCount, mergedDuplicates: 0 };
-  const consolidated = consolidateDuplicateC190(mappedLines, changedGroups);
+  const consolidated = consolidateDuplicateC190(mappedLines, changedGroups, protectedIds);
   return {
     updatedLines: consolidated.updatedLines,
     fixedCount,
@@ -1413,206 +1436,45 @@ export function fixWhitespace0200(lines: SpedLine[]): { updatedLines: SpedLine[]
   return { updatedLines, fixedCount };
 }
 
-/**
- * Corrige divergências onde a soma de VL_OPR nos registros C190 difere de VL_DOC no C100 (REGRA_C190_SOMA_VL_OPR).
- * Ajusta o valor unitário ou distribui proporcionalmente entre os registros analíticos.
+/** Both correction entry points use exactly the same evidence as the validator.
+ * Targets are current line numbers, including children, never the NF number.
  */
-export function fixC190VlOprBalance(lines: SpedLine[]): { updatedLines: SpedLine[]; fixedCount: number } {
-  let fixedCount = 0;
-  const updatedLines: SpedLine[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.reg === 'C100') {
-      updatedLines.push(line);
-      const vlDoc = parseFloatSped(line.fields[10]);
-      i++;
-
-      const noteLines: SpedLine[] = [];
-      const c190Indices: number[] = [];
-
-      while (i < lines.length) {
-        const sub = lines[i];
-        if (sub.reg === 'C100' || !sub.reg.startsWith('C')) {
-          break;
-        }
-        if (sub.reg === 'C190') {
-          c190Indices.push(noteLines.length);
-        }
-        noteLines.push(sub);
-        i++;
+function applyC100MonetaryCorrection(lines: SpedLine[], kind: 'balance' | 'sync', targetLineNumber?: number) {
+  let fixedCount = 0, blockedCount = 0;
+  const replacements = new Map<number, SpedLine>();
+  for (const { header, children, items, analytics } of c100Documents(lines)) {
+    if (targetLineNumber !== undefined && header.lineNumber !== targetLineNumber
+      && !children.some(line => line.lineNumber === targetLineNumber)) continue;
+    const check = inspectC100Money(header, items, analytics, children);
+    if (check.exempt) continue;
+    if (check.reason) { blockedCount++; continue; }
+    if (kind === 'sync' && check.headerChanges.size) {
+      const fields = [...header.fields];
+      while (fields.length < 28) fields.push('');
+      for (const [i, amount] of check.headerChanges) fields[i] = centsText(amount);
+      replacements.set(header.id, { ...header, fields, raw: '|C100|' + fields.join('|') + '|' });
+      fixedCount++;
+    }
+    if (kind === 'balance' && check.operationChanges.size) {
+      for (const analytic of analytics) {
+        const amount = check.operationChanges.get(analytic.id);
+        if (amount === undefined) continue;
+        const fields = [...analytic.fields];
+        fields[3] = centsText(amount);
+        replacements.set(analytic.id, { ...analytic, fields, raw: '|C190|' + fields.join('|') + '|' });
       }
-
-      const weights = c190Indices.map(index => parseFloatSped(noteLines[index].fields[3]));
-      const sumOpr = weights.reduce((sum, weight) => sum + weight, 0);
-      if (weights.length && Math.abs(sumOpr - vlDoc) > 0.05) {
-        const cents = allocateSpedCents(vlDoc, weights);
-        if (cents) {
-          fixedCount++;
-          c190Indices.forEach((index, position) => {
-            const analytic = noteLines[index];
-            const fields = [...analytic.fields];
-            fields[3] = formatFloatSped(cents[position] / 100);
-            noteLines[index] = { ...analytic, fields, raw: `|C190|${fields.join('|')}|` };
-          });
-        }
-      }
-
-      noteLines.forEach(l => updatedLines.push(l));
-    } else {
-      updatedLines.push(line);
-      i++;
+      fixedCount++;
     }
   }
-
-  return { updatedLines, fixedCount };
+  return { updatedLines: fixedCount ? lines.map(line => replacements.get(line.id) ?? line) : lines, fixedCount, blockedCount };
 }
 
-/**
- * Sincroniza os totais e bases fiscais do cabeçalho C100 com seus itens (C170) e analíticos (C190):
- * - C100.VL_MERC (campo 15 / index 14): deve ser >= somatório de C170.VL_ITEM (campo 07 / index 5). Regra PVA: REGRA_VL_MERC_C170.
- * - C100.VL_DESC (campo 13 / index 12): sincroniza com somatório de C170.VL_DESC (campo 08 / index 6). Regra PVA: REGRA_VALIDA_DESC_DOC_ITEM.
- * - C100.VL_BC_ICMS (campo 20 / index 19): sincroniza com somatório de C190.VL_BC_ICMS (campo 06 / index 4). Regra PVA: REGRA_VL_BC_ICMS_ANALIT.
- * - C100.VL_ICMS (campo 21 / index 20): sincroniza com somatório de C190.VL_ICMS (campo 07 / index 5). Regra PVA: REGRA_VL_ICMS_ANALIT.
- * - C100.VL_BC_ICMS_ST (campo 22 / index 21): sincroniza com somatório de C190.VL_BC_ICMS_ST (campo 08 / index 6). Regra PVA: REGRA_VL_BC_ICMS_ST_ANALIT.
- * - C100.VL_ICMS_ST (campo 23 / index 22): sincroniza com somatório de C190.VL_ICMS_ST (campo 09 / index 7). Regra PVA: REGRA_VL_ICMS_ST_ANALIT.
- * - C100.VL_IPI (campo 24 / index 23): sincroniza com somatório de C190.VL_IPI (campo 11 / index 9). Regra PVA: REGRA_VL_IPI_C190.
- */
-export function synchronizeC100Totals(
-  lines: SpedLine[],
-  targetLineNumber?: number
-): {
-  updatedLines: SpedLine[];
-  fixedCount: number;
-} {
-  let fixedCount = 0;
-  const updatedLines: SpedLine[] = [];
-  let i = 0;
+export function fixC190VlOprBalance(lines: SpedLine[], targetLineNumber?: number) {
+  return applyC100MonetaryCorrection(lines, 'balance', targetLineNumber);
+}
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    if (line.reg === 'C100') {
-      const c100 = line;
-      i++;
-
-      const childLines: SpedLine[] = [];
-      while (i < lines.length) {
-        const sub = lines[i];
-        if (!CHILD_RECORDS_MAP.C100.includes(sub.reg)) {
-          break;
-        }
-        childLines.push(sub);
-        i++;
-      }
-
-      const codSit = (c100.fields[4] || '').trim();
-      const isCancelled = ['02', '03', '04', '05'].includes(codSit);
-
-      const matchesTarget =
-        targetLineNumber === undefined ||
-        c100.lineNumber === targetLineNumber ||
-        childLines.some(c => c.lineNumber === targetLineNumber);
-
-      if (!isCancelled && matchesTarget) {
-        const c170List = childLines.filter(c => c.reg === 'C170');
-        const c190List = childLines.filter(c => c.reg === 'C190');
-
-        let c100Updated = false;
-        const newFields = [...c100.fields];
-        while (newFields.length < 28) {
-          newFields.push('');
-        }
-
-        // 1. Sincronização C170 -> C100 (VL_MERC e VL_DESC)
-        if (c170List.length > 0) {
-          const sumVlItem = Math.round(c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0) * 100) / 100;
-          const vlMerc = parseFloatSped(newFields[14]);
-
-          // REGRA_VL_MERC_C170: C100.VL_MERC >= Σ(C170.VL_ITEM)
-          if (vlMerc - sumVlItem < -0.05) {
-            newFields[14] = formatFloatSped(sumVlItem);
-            c100Updated = true;
-          }
-
-          // REGRA_VALIDA_DESC_DOC_ITEM: C100.VL_DESC == Σ(C170.VL_DESC)
-          const sumVlDesc = Math.round(c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[6]), 0) * 100) / 100;
-          const vlDesc = parseFloatSped(newFields[12]);
-          if (Math.abs(vlDesc - sumVlDesc) > 0.05) {
-            newFields[12] = formatFloatSped(sumVlDesc);
-            c100Updated = true;
-          }
-        }
-
-        // 2. Sincronização C190 -> C100 (VL_BC_ICMS, VL_ICMS, VL_BC_ICMS_ST, VL_ICMS_ST, VL_IPI)
-        if (c190List.length > 0) {
-          const sumBcIcms = Math.round(c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[4]), 0) * 100) / 100;
-          const sumVlIcms = Math.round(c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0) * 100) / 100;
-          const sumBcIcmsSt = Math.round(c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[6]), 0) * 100) / 100;
-          const sumVlIcmsSt = Math.round(c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[7]), 0) * 100) / 100;
-          const sumVlIpi = Math.round(c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[9]), 0) * 100) / 100;
-
-          const vlBcIcms = parseFloatSped(newFields[19]);
-          const vlIcms = parseFloatSped(newFields[20]);
-          const vlBcIcmsSt = parseFloatSped(newFields[21]);
-          const vlIcmsSt = parseFloatSped(newFields[22]);
-          const vlIpi = parseFloatSped(newFields[23]);
-
-          // REGRA_VL_BC_ICMS_ANALIT
-          if (Math.abs(sumBcIcms - vlBcIcms) > 0.05) {
-            newFields[19] = formatFloatSped(sumBcIcms);
-            c100Updated = true;
-          }
-
-          // REGRA_VL_ICMS_ANALIT
-          if (Math.abs(sumVlIcms - vlIcms) > 0.05) {
-            newFields[20] = formatFloatSped(sumVlIcms);
-            c100Updated = true;
-          }
-
-          // REGRA_VL_BC_ICMS_ST_ANALIT
-          if (Math.abs(sumBcIcmsSt - vlBcIcmsSt) > 0.05) {
-            newFields[21] = formatFloatSped(sumBcIcmsSt);
-            c100Updated = true;
-          }
-
-          // REGRA_VL_ICMS_ST_ANALIT
-          if (Math.abs(sumVlIcmsSt - vlIcmsSt) > 0.05) {
-            newFields[22] = formatFloatSped(sumVlIcmsSt);
-            c100Updated = true;
-          }
-
-          // REGRA_VL_IPI_C190
-          if (Math.abs(sumVlIpi - vlIpi) > 0.05) {
-            newFields[23] = formatFloatSped(sumVlIpi);
-            c100Updated = true;
-          }
-        }
-
-        if (c100Updated) {
-          fixedCount++;
-          updatedLines.push({
-            ...c100,
-            fields: newFields,
-            raw: `|C100|${newFields.join('|')}|`,
-          });
-        } else {
-          updatedLines.push(c100);
-        }
-      } else {
-        updatedLines.push(c100);
-      }
-
-      childLines.forEach(cl => updatedLines.push(cl));
-    } else {
-      updatedLines.push(line);
-      i++;
-    }
-  }
-
-  return { updatedLines, fixedCount };
+export function synchronizeC100Totals(lines: SpedLine[], targetLineNumber?: number) {
+  return applyC100MonetaryCorrection(lines, 'sync', targetLineNumber);
 }
 
 /**
@@ -1720,7 +1582,7 @@ export function synchronizeD700Totals(
 /**
  * Repara caracteres corrompidos, mojibake (ï¿½, \uFFFD) e dupla codificação UTF-8 em todos os registros
  */
-export function healAllMojibake(lines: SpedLine[]): {
+export function healAllMojibake(lines: SpedLine[], protectedIds?: ReadonlySet<number>): {
   updatedLines: SpedLine[];
   fixedCount: number;
   repairs: SpedTextRepair[];
@@ -1728,6 +1590,7 @@ export function healAllMojibake(lines: SpedLine[]): {
   let fixedCount = 0;
   const repairs: SpedTextRepair[] = [];
   const updatedLines = lines.map(line => {
+    if (protectedIds?.has(line.id)) return line;
     let lineModified = false;
     const newFields = line.fields.map(f => {
       const healed = healMojibakeText(f);
@@ -1754,7 +1617,7 @@ export function healAllMojibake(lines: SpedLine[]): {
  * Trunca de forma segura campos que ultrapassem os limites de caracteres do layout oficial do SPED PVA
  * Previne o erro "Tamanho do campo inválido" (ex: 0500.NOME_CTA max 60, 0150.NOME max 100, etc.)
  */
-export function fixFieldLengths(lines: SpedLine[]): {
+export function fixFieldLengths(lines: SpedLine[], protectedIds?: ReadonlySet<number>): {
   updatedLines: SpedLine[];
   fixedCount: number;
   fixedDetails: Array<{ line: number; reg: string; field: string; beforeLen: number; maxLen: number }>;
@@ -1763,6 +1626,7 @@ export function fixFieldLengths(lines: SpedLine[]): {
   const fixedDetails: Array<{ line: number; reg: string; field: string; beforeLen: number; maxLen: number }> = [];
 
   const updatedLines = lines.map(line => {
+    if (protectedIds?.has(line.id)) return line;
     const limits = SPED_FIELD_LIMITS[line.reg];
     if (!limits) return line;
 
@@ -1855,6 +1719,7 @@ export function fixInvalid0150Ie(lines: SpedLine[]): {
 export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstDestination | null = '900'): {
   updatedLines: SpedLine[];
   summary: string;
+  blockedCount: number;
   stats: {
     fixed0200: number;
     fixed0200Cest: number;
@@ -1877,17 +1742,21 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
 } {
   const unsupported = getUnsupportedFiscalLayoutNotice(lines);
   if (unsupported) return {
-    updatedLines: lines, summary: unsupported,
+    updatedLines: lines, summary: unsupported, blockedCount: 0,
     stats: { fixed0200: 0, fixed0200Cest: 0, fixed0150Ie: 0, fixed0150Mun: 0, fixedD100Part: 0,
       removedUnused0150: 0, normalizedCst102: 0, consolidatedC190: 0, consolidatedD190: 0, consolidatedD730: 0,
       fixedC190VlOpr: 0, fixedWhitespace: 0, syncC100Totals: 0, syncD700Totals: 0, healedMojibake: 0,
       fixedFieldLengths: 0, totalFixed: 0 },
   };
   // 1. Repara caracteres corrompidos (mojibake ï¿½, \uFFFD) que causam expansão de tamanho
-  const resMojibake = healAllMojibake(lines);
+  // Decide before any normalization/merging: a later pass cannot turn missing or
+  // conflicting source values into apparently reliable evidence. Preserve the
+  // whole subtree without removing it from participant/reference lookups.
+  const { blockedCount, protectedIds } = protectedC100Records(lines);
+  const resMojibake = healAllMojibake(lines, protectedIds);
 
   // 2. Trunca campos que excedam o limite oficial do layout (ex: 0500.NOME_CTA <= 60)
-  const resFieldLen = fixFieldLengths(resMojibake.updatedLines);
+  const resFieldLen = fixFieldLengths(resMojibake.updatedLines, protectedIds);
 
   // 3. Corrige 0200 TIPO_ITEM
   const res0200 = fixMissingTipoItem0200(resFieldLen.updatedLines, '07');
@@ -1907,11 +1776,11 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
   const res0150Mun = fixMissing0150Municipios(res0150Ie.updatedLines);
 
   // 10. Usa o código escolhido para a correção de alíquota em entradas.
-  const resNormCst = simplesCst ? normalizeSimplesCst102(res0150Mun.updatedLines, simplesCst)
+  const resNormCst = simplesCst ? normalizeSimplesCst102(res0150Mun.updatedLines, simplesCst, protectedIds)
     : { updatedLines: res0150Mun.updatedLines, fixedCount: 0, mergedDuplicates: 0 };
 
   // 11. Consolida registros C190 duplicados pertencentes ao mesmo documento C100 (chave CST, CFOP, ALIQ)
-  const resConsolC190 = consolidateDuplicateC190(resNormCst.updatedLines);
+  const resConsolC190 = consolidateDuplicateC190(resNormCst.updatedLines, undefined, protectedIds);
 
   // 12. Consolida registros D190 duplicados pertencentes ao mesmo documento D100 (chave CST, CFOP, ALIQ)
   const resConsolD190 = consolidateDuplicateD190(resConsolC190.updatedLines);
@@ -1975,8 +1844,9 @@ export function fixAllPvaReportErrors(lines: SpedLine[], simplesCst: SimplesCstD
     : 'Nenhum ajuste automático aplicável foi encontrado.';
 
   return {
-    updatedLines: finalLines,
-    summary,
+    updatedLines: totalFixed ? finalLines : lines,
+    blockedCount,
+    summary: summary + (blockedCount ? ` ${blockedCount} nota(s) com valores não confirmados: confira o XML antes de corrigir.` : ''),
     stats: {
       fixed0200: res0200.fixedCount,
       fixed0200Cest: 0,

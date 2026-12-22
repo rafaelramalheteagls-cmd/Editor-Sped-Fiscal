@@ -15,8 +15,8 @@ const { convertUtilityInvoices } = await vite.ssrLoadModule('/src/lib/utilityBil
 const catalogue = JSON.parse(await readFile(new URL('../src/lib/pvaLayout.json', import.meta.url), 'utf8'));
 const parse = rows => parseSpedContent(rows.join('\n')).lines;
 const row = (reg, fields) => '|' + [reg, ...fields].join('|') + '|';
-const head = (op = '1', num = '100', model = '55') => row('C100', [
-  op, '0', 'FORN', model, '00', '1', num, '', '01042026', '01042026', '100', '', '', '', '100', '', '', '', '', '100', '18', '0', '0',
+const head = (op = '1', num = '100', model = '55', amount = '100', tax = '18') => row('C100', [
+  op, '0', 'FORN', model, '00', '1', num, '', '01042026', '01042026', amount, '', '', '', amount, '', '', '', '', amount, tax, '0', '0',
 ]);
 const analytic = (cfop, rate = '18', cst = '000') => row('C190', [cst, cfop, rate, '100', '100', '18', '0', '0', '0', '0', '']);
 const fcpA = '|C191|1,23|0|0|';
@@ -45,7 +45,7 @@ test('a ação de ordem só permuta subárvores; não calcula CST/CFOP, tributos
 });
 
 test('ajuste de C190 in situ e zeramento mantêm os dois vínculos de FCP no TXT reaberto', () => {
-  const adjust = freeze(full(head('0'), analytic('1556'), fcpA, analytic('1102'), fcpB));
+  const adjust = freeze(full(head('0','100','55','200','36'), analytic('1556'), fcpA, analytic('1102'), fcpB));
   const adjusted = applyFiscalSync(adjust, { scope: 'ALL', indOper: '0', zeroUsoConsumo: true });
   assert.equal(adjusted.stats.invoicesUpdated, 1);
   assert.deepEqual(pairs(parse(adjusted.lines.map(l => l.raw))), [['C190','1556',fcpA],['C190','1102',fcpB]]);

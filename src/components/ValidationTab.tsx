@@ -28,6 +28,7 @@ export interface BatchCorrectionPreview {
   sourceLines: readonly SpedLine[];
   updatedLines: SpedLine[];
   summary: string;
+  blockedCount: number;
 }
 
 function SimplesCstChoice({ value, onChange }: {
@@ -63,7 +64,7 @@ interface ValidationTabProps {
   onFixD100ParticipantMismatch?: () => void;
   onCleanUnused0150?: () => void;
   onNormalizeSimplesCst102?: (destination: SimplesCstDestination) => void;
-  onFixC190VlOprBalance?: () => void;
+  onFixC190VlOprBalance?: (lineNumber?: number) => void;
   onConsolidateDuplicateC190?: () => void;
   onConsolidateDuplicateD190?: () => void;
   onConsolidateDuplicateD730?: () => void;
@@ -259,6 +260,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
           const rule = first.pvaRuleId && getPvaRule(first.pvaRuleId);
           const listLimit = first.code === 'REG-0200-CEST-NCM' ? cestReviewLimit : group.length;
           const groupFix = first.fixAction && first.fixAction !== 'sync_c100_totals' && first.fixAction !== 'sync_d700_totals'
+            && first.fixAction !== 'fix_c190_vl_opr_balance'
             && group.some(issue => issue.canFix) && correctionActions[first.fixAction];
           return (
             <details key={key}>
@@ -355,6 +357,10 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 setSimplesCst(destination);
                 setBatchPreview(onPreviewBatch(destination));
               }} />}
+              {batchPreview.blockedCount > 0 && <p className="fiscal-warning text-sm" role="status">
+                {batchPreview.blockedCount} nota(s) com valores a conferir. Os ajustes de valores
+                nessas notas não serão feitos pelo lote. Compare C100, C170 e C190 com o XML.
+              </p>}
               {batchPreview.changes.length ? <>
                 <p className="text-sm">Pendências antes: <strong>{batchPreview.before}</strong> · Depois: <strong>{batchPreview.after}</strong></p>
                 <ul className="overview-rank">{batchPreview.changes.map(change => (
