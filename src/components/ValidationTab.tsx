@@ -28,6 +28,7 @@ export interface BatchCorrectionPreview {
   sourceLines: readonly SpedLine[];
   updatedLines: SpedLine[];
   summary: string;
+  blockedCount: number;
 }
 
 function SimplesCstChoice({ value, onChange }: {
@@ -52,16 +53,18 @@ function SimplesCstChoice({ value, onChange }: {
 
 interface ValidationTabProps {
   issues: ValidationIssue[];
+  allowBatch?: boolean;
   onRevalidate: () => void;
   onFixWhitespace0200: () => void;
   onCleanUnused0200: () => void;
   onFixInvoiceStructure?: () => void;
   onFixMissingTipoItem0200?: () => void;
   onFixMissing0150Municipios?: () => void;
+  onLookupCnpjMunicipality?: (lineNumber: number) => void;
   onFixD100ParticipantMismatch?: () => void;
   onCleanUnused0150?: () => void;
   onNormalizeSimplesCst102?: (destination: SimplesCstDestination) => void;
-  onFixC190VlOprBalance?: () => void;
+  onFixC190VlOprBalance?: (lineNumber?: number) => void;
   onConsolidateDuplicateC190?: () => void;
   onConsolidateDuplicateD190?: () => void;
   onConsolidateDuplicateD730?: () => void;
@@ -70,7 +73,6 @@ interface ValidationTabProps {
   onFixFieldLengths?: () => void;
   onHealMojibake?: () => void;
   onFixInvalid0150Ie?: () => void;
-  onFixInvalid0200Cest?: () => void;
   onFixAllPvaReportErrors: (preview: BatchCorrectionPreview) => void;
   onPreviewBatch: (destination?: SimplesCstDestination) => BatchCorrectionPreview;
   onOpenUtilityModal?: () => void;
@@ -79,12 +81,14 @@ interface ValidationTabProps {
 
 export const ValidationTab: React.FC<ValidationTabProps> = ({
   issues,
+  allowBatch = true,
   onRevalidate,
   onFixWhitespace0200,
   onCleanUnused0200,
   onFixInvoiceStructure,
   onFixMissingTipoItem0200,
   onFixMissing0150Municipios,
+  onLookupCnpjMunicipality,
   onFixD100ParticipantMismatch,
   onCleanUnused0150,
   onNormalizeSimplesCst102,
@@ -97,7 +101,6 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
   onFixFieldLengths,
   onHealMojibake,
   onFixInvalid0150Ie,
-  onFixInvalid0200Cest,
   onFixAllPvaReportErrors,
   onPreviewBatch,
   onOpenUtilityModal,
@@ -105,6 +108,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
 }) => {
   const [filterSeverity, setFilterSeverity] = useState<'ALL' | 'ERRO' | 'ADVERTENCIA' | 'INFO'>('ALL');
   const [searchFilter, setSearchFilter] = useState('');
+  const [cestReviewLimit, setCestReviewLimit] = useState(50);
   
   // Modal CST
   const [showCstGuide, setShowCstGuide] = useState(false);
@@ -154,13 +158,12 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
     fix_field_lengths: onFixFieldLengths,
     heal_mojibake_encoding: onHealMojibake,
     fix_invalid_0150_ie: onFixInvalid0150Ie,
-    fix_invalid_0200_cest: onFixInvalid0200Cest,
     convert_utility_to_c500: onOpenUtilityModal,
     fix_all_pva_errors: openBatchPreview,
   };
   const severityLabels = { ALL: 'Todas', ERRO: 'Erros', ADVERTENCIA: 'Advertências', INFO: 'Informativos' } as const;
   const severityStyle = { ERRO: 'fiscal-error', ADVERTENCIA: 'fiscal-warning', INFO: 'fiscal-muted' };
-  const canReviewBatch = issues.some(issue => issue.fixAction && correctionActions[issue.fixAction]);
+  const canReviewBatch = allowBatch && issues.some(issue => issue.fixAction && correctionActions[issue.fixAction]);
 
   const filteredIssues = issues.filter(issue => {
     if (filterSeverity !== 'ALL' && issue.severity !== filterSeverity) return false;
@@ -248,14 +251,16 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
           ))}
         </div>
         <input className="fiscal-input" type="search" aria-label="Filtrar pendências"
-          placeholder="Regra, campo ou linha" value={searchFilter} onChange={event => setSearchFilter(event.target.value)} />
+          placeholder="Regra, campo ou linha" value={searchFilter} onChange={event => { setSearchFilter(event.target.value); setCestReviewLimit(50); }} />
       </div>
       <div className="fiscal-panel validation-queue">
         {groups.size === 0 && <p className="fiscal-muted p-4">Nenhuma pendência encontrada com esses filtros.</p>}
         {Array.from(groups, ([key, group]) => {
           const first = group[0];
           const rule = first.pvaRuleId && getPvaRule(first.pvaRuleId);
+          const listLimit = first.code === 'REG-0200-CEST-NCM' ? cestReviewLimit : group.length;
           const groupFix = first.fixAction && first.fixAction !== 'sync_c100_totals' && first.fixAction !== 'sync_d700_totals'
+            && first.fixAction !== 'fix_c190_vl_opr_balance'
             && group.some(issue => issue.canFix) && correctionActions[first.fixAction];
           return (
             <details key={key}>
@@ -274,13 +279,16 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                   </button>}
                   {groupFix && <button type="button" className="fiscal-button" onClick={() => groupFix()}>
                     {first.fixAction === 'convert_utility_to_c500' ? 'Revisar conversão' :
+                      first.fixAction === 'fix_c100_structure' ? 'Corrigir apenas a ordem do Bloco C' :
+                      first.fixAction === 'fix_missing_0150_municipios' ? 'Preencher códigos IBGE' :
                       first.fixAction === 'fix_all_pva_errors' ? 'Revisar correções em lote' :
                         first.fixAction === 'normalize_simples_cst102' ? 'Escolher código para correção' : 'Aplicar correção ao arquivo'}
                   </button>}
                 </div>
-                {group.map(issue => {
+                {group.slice(0, listLimit).map(issue => {
                   const fix = issue.fixAction && correctionActions[issue.fixAction];
                   const locations = issue.relatedLines?.length ? issue.relatedLines : [issue.line];
+                  const row = issue.line;
                   return (
                     <article key={issue.id}>
                       <p className="text-sm">{issue.message}</p>
@@ -289,6 +297,11 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                           onClick={() => onNavigateToRecord(issue.record, line)}>
                           {line === undefined ? 'Ver no editor' : 'Abrir linha ' + line}
                         </button>)}
+                        {issue.canLookupCnpjMunicipality && row !== undefined && onLookupCnpjMunicipality && (
+                          <button type="button" className="fiscal-button" onClick={() => onLookupCnpjMunicipality(row)}>
+                            Consultar CNPJ
+                          </button>
+                        )}
                         {!groupFix && issue.canFix && fix && <button type="button" className="fiscal-button" onClick={() => fix(issue.line)}>
                           Aplicar nesta linha
                         </button>}
@@ -304,6 +317,10 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                     </article>
                   );
                 })}
+                {group.length > listLimit && <button type="button" className="fiscal-button"
+                  onClick={() => setCestReviewLimit(limit => limit + 50)}>
+                  Mostrar mais {Math.min(50, group.length - listLimit)} avisos
+                </button>}
               </div>
             </details>
           );
@@ -340,6 +357,10 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 setSimplesCst(destination);
                 setBatchPreview(onPreviewBatch(destination));
               }} />}
+              {batchPreview.blockedCount > 0 && <p className="fiscal-warning text-sm" role="status">
+                {batchPreview.blockedCount} nota(s) com valores a conferir. Os ajustes de valores
+                nessas notas não serão feitos pelo lote. Compare C100, C170 e C190 com o XML.
+              </p>}
               {batchPreview.changes.length ? <>
                 <p className="text-sm">Pendências antes: <strong>{batchPreview.before}</strong> · Depois: <strong>{batchPreview.after}</strong></p>
                 <ul className="overview-rank">{batchPreview.changes.map(change => (
@@ -347,7 +368,7 @@ export const ValidationTab: React.FC<ValidationTabProps> = ({
                 ))}</ul>
               </> : <p className="text-sm">{hasSimplesWarning && !simplesCst
                 ? 'Escolha um código para calcular a prévia.'
-                : 'Nenhuma alteração disponível para aplicação em lote.'}</p>}
+                : batchPreview.summary || 'Nenhuma alteração disponível para aplicação em lote.'}</p>}
             </div>
             <div className="fiscal-dialog-footer fiscal-row justify-end">
               <button type="button" className="fiscal-button" onClick={() => setBatchPreview(null)}>Cancelar</button>

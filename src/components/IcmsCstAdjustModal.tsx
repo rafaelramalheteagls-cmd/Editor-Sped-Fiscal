@@ -752,6 +752,12 @@ export const IcmsCstAdjustModal: React.FC<IcmsCstAdjustModalProps> = ({
                   </dd>
                 </div>
               </dl>
+              {previewResult.stats.invoicesWithProtectedC191 > 0 && <p className="fiscal-warning px-4 py-2 text-xs" role="status">
+                {previewResult.stats.invoicesWithProtectedC191} nota(s) preservada(s): o ajuste não garante manter o FCP (C191) com o C190 de origem.
+              </p>}
+              {previewResult.stats.invoicesWithMonetaryConflict > 0 && <p className="fiscal-warning px-4 py-2 text-xs" role="status">
+                {previewResult.stats.invoicesWithMonetaryConflict} nota(s) preservada(s): confira C100, C170 e C190 no XML antes de recalcular.
+              </p>}
               {previewResult.stats.invoicesWithIncompleteItems > 0 && <p className="fiscal-warning px-4 py-2 text-xs" role="status">
                 {previewResult.stats.invoicesWithIncompleteItems} notas ficaram fora do ajuste por terem itens com CST ou CFOP incompleto.
               </p>}

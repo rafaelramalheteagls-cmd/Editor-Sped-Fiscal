@@ -150,15 +150,16 @@ export function repairSpedText(text: string): {
 } {
   const repairs: SpedTextRepair[] = [];
   const unresolvedLines: number[] = [];
-  const lines = text.split('\n').map((rawLine, index) => {
-    const carriageReturn = rawLine.endsWith('\r') ? '\r' : '';
-    const before = carriageReturn ? rawLine.slice(0, -1) : rawLine;
+  const linesAndSeparators = text.split(/(\r\n|[\r\n])/);
+  for (let index = 0; index < linesAndSeparators.length; index += 2) {
+    const before = linesAndSeparators[index];
     const after = healMojibakeText(before);
-    if (after !== before) repairs.push({ line: index + 1, before, after });
-    if (after.includes('\uFFFD')) unresolvedLines.push(index + 1);
-    return after + carriageReturn;
-  });
-  return { text: lines.join('\n'), repairs, unresolvedLines };
+    const line = index / 2 + 1;
+    if (after !== before) repairs.push({ line, before, after });
+    if (after.includes('\uFFFD')) unresolvedLines.push(line);
+    linesAndSeparators[index] = after;
+  }
+  return { text: linesAndSeparators.join(''), repairs, unresolvedLines };
 }
 
 /**

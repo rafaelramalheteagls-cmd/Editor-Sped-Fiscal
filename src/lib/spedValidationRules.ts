@@ -2,38 +2,26 @@
  * Regras e validadores auxiliares de integridade fiscal para o SPED Fiscal EFD ICMS/IPI
  */
 
-export function validateCnpj(cnpjRaw: string): boolean {
-  if (!cnpjRaw) return false;
-  const digits = cnpjRaw.replace(/\D/g, '');
-  if (digits.length !== 14) return false;
-  if (/^(\d)\1{13}$/.test(digits)) return false;
+// Receita Federal, Manual de cálculo do DV do CNPJ alfanumérico; NT Conjunta DFe 2025.001.
+export function normalizeCnpj(raw: string): string {
+  if (/^[A-Z0-9]{12}\d{2}$/.test(raw)) return raw;
+  return /^[A-Z0-9]{2}\.[A-Z0-9]{3}\.[A-Z0-9]{3}\/[A-Z0-9]{4}-\d{2}$/.test(raw)
+    ? raw.replace(/[.\/-]/g, '') : '';
+}
 
-  let size = 12;
-  let numbers = digits.substring(0, size);
-  const digitsCheck = digits.substring(size);
-  let pos = size - 7;
+function modulo11Ascii(body: string): number {
   let sum = 0;
-
-  for (let i = size; i >= 1; i--) {
-    sum += parseInt(numbers.charAt(size - i), 10) * pos--;
-    if (pos < 2) pos = 9;
+  for (let i = body.length - 1, weight = 2; i >= 0; i--, weight = weight === 9 ? 2 : weight + 1) {
+    sum += (body.charCodeAt(i) - 48) * weight;
   }
+  const remainder = sum % 11;
+  return remainder < 2 ? 0 : 11 - remainder;
+}
 
-  let result = sum % 11 < 2 ? 0 : 11 - (sum % 11);
-  if (result !== parseInt(digitsCheck.charAt(0), 10)) return false;
-
-  size = size + 1;
-  numbers = digits.substring(0, size);
-  pos = size - 7;
-  sum = 0;
-
-  for (let i = size; i >= 1; i--) {
-    sum += parseInt(numbers.charAt(size - i), 10) * pos--;
-    if (pos < 2) pos = 9;
-  }
-
-  result = sum % 11 < 2 ? 0 : 11 - (sum % 11);
-  return result === parseInt(digitsCheck.charAt(1), 10);
+export function validateCnpj(cnpjRaw: string): boolean {
+  const id = normalizeCnpj(cnpjRaw);
+  if (!id || /^(\d)\1{13}$/.test(id)) return false;
+  return modulo11Ascii(id.slice(0, 12)) === Number(id[12]) && modulo11Ascii(id.slice(0, 13)) === Number(id[13]);
 }
 
 export function validateCpf(cpfRaw: string): boolean {
@@ -59,21 +47,12 @@ export function validateCpf(cpfRaw: string): boolean {
   return rev === parseInt(digits.charAt(10), 10);
 }
 
-export function validateChaveNfe(chaveRaw: string): boolean {
-  if (!chaveRaw) return false;
-  const clean = chaveRaw.replace(/\D/g, '');
-  if (clean.length !== 44) return false;
+export function isSpedAccessKeyShape(key: string): boolean {
+  return /^\d{6}[A-Z0-9]{12}\d{26}$/.test(key);
+}
 
-  // Cálculo módulo 11 com pesos 2 a 9 da chave de acesso
-  let sum = 0;
-  let weight = 2;
-  for (let i = 42; i >= 0; i--) {
-    sum += parseInt(clean.charAt(i), 10) * weight;
-    weight = weight >= 9 ? 2 : weight + 1;
-  }
-  const remainder = sum % 11;
-  const dv = remainder === 0 || remainder === 1 ? 0 : 11 - remainder;
-  return dv === parseInt(clean.charAt(43), 10);
+export function validateChaveNfe(key: string): boolean {
+  return isSpedAccessKeyShape(key) && modulo11Ascii(key.slice(0, 43)) === Number(key[43]);
 }
 
 export function parseSpedDate(dateStr: string): Date | null {

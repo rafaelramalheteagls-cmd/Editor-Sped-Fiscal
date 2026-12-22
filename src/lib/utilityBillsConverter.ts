@@ -5,6 +5,7 @@
  */
 
 import { SpedLine } from '../types';
+import layout from './pvaLayout.json';
 import { parseFloatSped, formatFloatSped } from './spedParser';
 import { recalculateAllSpedTotalizers } from './spedExporter';
 
@@ -50,6 +51,7 @@ export interface UtilityConversionConfig {
 export interface UtilityConversionResult {
   updatedLines: SpedLine[];
   convertedCount: number;
+  skippedInvoices: Array<{ docNum: string; reason: string }>;
   removedRecordsCount: Record<string, number>;
   addedRecordsCount: Record<string, number>;
   convertedInvoices: {
@@ -307,86 +309,48 @@ export function detectUtilityCandidateInvoices(lines: SpedLine[]): UtilityCandid
   return candidates;
 }
 
-/**
- * Garante a estrita conformidade da ordem hierárquica dos registros no Bloco C
- * conforme o Guia Prático da EFD ICMS/IPI da Receita Federal:
- * C001 -> C100 (e filhos C101..C197) -> C300/C350/C400 -> C500 (e filhos C510/C590) -> C600/C700/C800 -> C990
- * Evita o erro de estrutura do PVA quando registros C500 ficam intercalados no meio de C100.
- */
+const blockCLayout = new Map(layout.records.filter(record => record.id.startsWith('C')).map(record => [record.id, record]));
+
+function blockCBounds(lines: SpedLine[]): [number, number] | undefined {
+  const header = lines.find(line => line.reg === '0000');
+  if (header && !layout.versions.includes(header.fields[0]?.trim())) return;
+  const start = lines.findIndex(line => line.reg === 'C001');
+  const end = lines.findIndex(line => line.reg === 'C990');
+  if (start < 0 || start >= end) return;
+  // Um bloco truncado ou duplicado não oferece um destino seguro.
+  if (lines.some((line, i) => line.reg.startsWith('C') && (i < start || i > end)
+      || (line.reg === 'C001' && i !== start) || (line.reg === 'C990' && i !== end))) return;
+  return [start, end];
+}
+
+/** Ordena irmãos pelo catálogo, mantendo os descendentes junto ao pai e preservando o TXT.
+ * Se houver uma quebra de hierarquia, registro desconhecido ou bloco incompleto, não adivinha o vínculo. */
 export function reorganizeBlockCStructure(lines: SpedLine[]): SpedLine[] {
-  const c001Index = lines.findIndex(l => l.reg === 'C001');
-  const c990Index = lines.findIndex(l => l.reg === 'C990');
-
-  if (c001Index === -1 || c990Index === -1 || c001Index >= c990Index) {
-    return lines;
+  const bounds = blockCBounds(lines);
+  if (!bounds) return lines;
+  const [start, end] = bounds;
+  interface Group { line: SpedLine; order: number; children: Group[] }
+  const root: Group = { line: lines[start], order: 0, children: [] };
+  const stack = [root];
+  for (let i = start + 1; i < end; i++) {
+    const line = lines[i];
+    const record = blockCLayout.get(line.reg);
+    if (!record) return lines;
+    while (stack.length && stack[stack.length - 1].line.reg !== record.parent) stack.pop();
+    if (!stack.length) return lines;
+    const group: Group = { line, order: record.order, children: [] };
+    stack[stack.length - 1].children.push(group);
+    stack.push(group);
   }
-
-  const beforeBlockC = lines.slice(0, c001Index);
-  const blockCLines = lines.slice(c001Index, c990Index + 1);
-  const afterBlockC = lines.slice(c990Index + 1);
-
-  const c001 = blockCLines[0];
-  const c990 = blockCLines[blockCLines.length - 1];
-
-  // Agrupamentos de registros no Bloco C
-  const c010Blocks: SpedLine[] = [];
-  const c100Blocks: SpedLine[] = [];
-  const c300c400Blocks: SpedLine[] = [];
-  const c500Blocks: SpedLine[] = [];
-  const c600c800Blocks: SpedLine[] = [];
-  const otherLines: SpedLine[] = [];
-
-  let currentTarget: 'C010' | 'C100' | 'C300' | 'C500' | 'C600' | 'OTHER' = 'OTHER';
-
-  for (let idx = 1; idx < blockCLines.length - 1; idx++) {
-    const line = blockCLines[idx];
-    const reg = line.reg;
-
-    if (reg === 'C010' || reg === 'C050') {
-      currentTarget = 'C010';
-      c010Blocks.push(line);
-    } else if (reg === 'C100') {
-      currentTarget = 'C100';
-      c100Blocks.push(line);
-    } else if (reg === 'C500') {
-      currentTarget = 'C500';
-      c500Blocks.push(line);
-    } else if (reg === 'C300' || reg === 'C350' || reg === 'C400' || reg === 'C495') {
-      currentTarget = 'C300';
-      c300c400Blocks.push(line);
-    } else if (reg === 'C600' || reg === 'C700' || reg === 'C800' || reg === 'C860') {
-      currentTarget = 'C600';
-      c600c800Blocks.push(line);
-    } else {
-      // Filhos
-      if (currentTarget === 'C010') {
-        c010Blocks.push(line);
-      } else if (currentTarget === 'C100' && (reg.startsWith('C1') || ['C101', 'C105', 'C110', 'C111', 'C112', 'C113', 'C114', 'C115', 'C116', 'C120', 'C130', 'C140', 'C141', 'C160', 'C165', 'C170', 'C190', 'C195', 'C197'].includes(reg))) {
-        c100Blocks.push(line);
-      } else if (currentTarget === 'C500' && (reg === 'C510' || reg === 'C590')) {
-        c500Blocks.push(line);
-      } else if (currentTarget === 'C300' && (reg.startsWith('C3') || reg.startsWith('C4'))) {
-        c300c400Blocks.push(line);
-      } else if (currentTarget === 'C600' && (reg.startsWith('C6') || reg.startsWith('C7') || reg.startsWith('C8'))) {
-        c600c800Blocks.push(line);
-      } else {
-        otherLines.push(line);
-      }
-    }
-  }
-
-  const orderedBlockC = [
-    c001,
-    ...c010Blocks,
-    ...c100Blocks,
-    ...c300c400Blocks,
-    ...c500Blocks,
-    ...c600c800Blocks,
-    ...otherLines,
-    c990
-  ];
-
-  return [...beforeBlockC, ...orderedBlockC, ...afterBlockC];
+  const ordered: SpedLine[] = [];
+  const visit = (group: Group) => {
+    ordered.push(group.line);
+    group.children.sort((a, b) => a.order - b.order).forEach(visit);
+  };
+  visit(root);
+  if (ordered.every((line, i) => line === lines[start + i])) return lines;
+  return lines.slice(0, start).concat(ordered, lines.slice(end)).map((line, i) =>
+    line.lineNumber === i + 1 ? line : { ...line, lineNumber: i + 1 });
 }
 
 /**
@@ -402,6 +366,8 @@ export function convertUtilityInvoices(
     configMap.set(cfg.c100Id, cfg);
   }
 
+  const skippedInvoices: UtilityConversionResult['skippedInvoices'] = [];
+  const bounds = blockCBounds(lines);
   let updatedLines: SpedLine[] = [];
   const newUtilityBlocks: SpedLine[] = [];
   const removedRecordsCount: Record<string, number> = {};
@@ -429,12 +395,41 @@ export function convertUtilityInvoices(
       let j = i + 1;
       while (j < lines.length) {
         const nextReg = lines[j].reg;
-        if (nextReg !== 'C100' && (nextReg.startsWith('C1') || ['C110', 'C111', 'C112', 'C113', 'C114', 'C115', 'C116', 'C120', 'C130', 'C140', 'C141', 'C160', 'C165', 'C170', 'C190', 'C195', 'C197'].includes(nextReg))) {
+        if (nextReg.startsWith('C1') && nextReg !== 'C100') {
           children.push(lines[j]);
           j++;
         } else {
           break;
         }
+      }
+
+      const c190Lines = children.filter(c => c.reg === 'C190');
+      const c170Lines = children.filter(c => c.reg === 'C170');
+      const analyticsSource = c190Lines.length ? c190Lines : c170Lines;
+      const unsupported = children.find(child => !['C110', 'C140', 'C141', 'C170', 'C190'].includes(child.reg));
+      const invalidClassification = analyticsSource.some(child => {
+        const analytic = child.reg === 'C190';
+        return !/^\d{3}$/.test(child.fields[analytic ? 0 : 8] ?? '')
+          || !/^[123567]\d{3}$/.test(child.fields[analytic ? 1 : 9] ?? '');
+      });
+      // Não transfira um cabeçalho de ICMS-ST positivo com analíticos zerados (ou vice-versa).
+      const unmatchedSt = [[21, 6, 14], [22, 7, 16]].some(([headerIndex, analyticIndex, itemIndex]) => {
+        const cents = (value: string) => Math.round(parseFloatSped(value) * 100);
+        const total = analyticsSource.reduce((sum, row) => sum + cents(row.fields[row.reg === 'C190' ? analyticIndex : itemIndex]), 0);
+        return cents(c100Line.fields[headerIndex]) !== total;
+      });
+      const boundary = lines[j]?.reg;
+      const reason = !bounds || i <= bounds[0] || j > bounds[1]
+        || (boundary !== 'C990' && blockCLayout.get(boundary)?.parent !== 'C001') ? 'Limites do documento/bloco C não reconhecidos.'
+        : unsupported ? `Registro ${unsupported.reg} sem conversão segura para a fatura.`
+        : !analyticsSource.length ? 'Sem C170 ou C190 para determinar a classificação fiscal.'
+        : invalidClassification ? 'CST ou CFOP ausente/inválido na origem; confira o documento.'
+        : unmatchedSt ? 'ICMS-ST do cabeçalho diverge dos itens ou analíticos; confira o documento.' : '';
+      if (reason) {
+        skippedInvoices.push({ docNum: c100Line.fields[6] || cfg.docNum, reason });
+        for (let k = i; k < j; k++) updatedLines.push(lines[k]);
+        i = j;
+        continue;
       }
 
       // Registra remoções para estatísticas
@@ -444,18 +439,17 @@ export function convertUtilityInvoices(
       }
 
       // 1. Extração dos dados do C100
-      const indOper = c100Line.fields[0] || '0';
-      const indEmit = c100Line.fields[1] || '1';
+      const indOper = c100Line.fields[0] || '';
+      const indEmit = c100Line.fields[1] || '';
       const codPart = c100Line.fields[2] || '';
       const codMod = cfg.model; // '06' ou '29'
-      const codSit = c100Line.fields[4] || '00';
-      const rawSer = (c100Line.fields[5] || '').trim();
-      const ser = rawSer || '000';
+      const codSit = c100Line.fields[4] || '';
+      const ser = c100Line.fields[5] || '';
       const sub = '';
       const codCons = cfg.codConsumo || '';
       const numDoc = c100Line.fields[6] || '';
       const dtDoc = c100Line.fields[8] || '';
-      const dtES = c100Line.fields[9] || dtDoc;
+      const dtES = c100Line.fields[9] || '';
 
       // Formatação numérica conforme padrão PVA ("0" para zero, "X,XX" para valores positivos)
       const formatAmount = (val: number | string | undefined): string => {
@@ -544,23 +538,13 @@ export function convertUtilityInvoices(
 
       // 2. Geração dos registros analíticos C590 (10 campos)
       // Layout C590: ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'COD_OBS']
-      const c190Lines = children.filter(c => c.reg === 'C190');
-      const c170Lines = children.filter(c => c.reg === 'C170');
-
       if (c190Lines.length > 0) {
         // Converte C190 para C590
         for (const c190 of c190Lines) {
-          const cstIcms = c190.fields[0] || '090';
-          let cfop = c190.fields[1] || '';
-          
-          // Se o CFOP estiver vazio ou inválido (ex: 0000 do arquivo de amostra), recupera do C170 ou usa o padrão
-          if (!cfop || cfop === '0000' || cfop.length !== 4) {
-            const firstValidC170Cfop = c170Lines.find(it => it.fields[9] && it.fields[9] !== '0000')?.fields[9];
-            cfop = firstValidC170Cfop || (cfg.type === 'ENERGIA' ? '1253' : '1556');
-          }
-
+          const cstIcms = c190.fields[0];
+          const cfop = c190.fields[1];
           const aliqIcms = formatAmount(c190.fields[2]);
-          const vlOpr = formatAmount(c190.fields[3]) || vlDoc;
+          const vlOpr = formatAmount(c190.fields[3]);
           const vlBcIcmsField = formatAmount(c190.fields[4]);
           const vlIcmsField = formatAmount(c190.fields[5]);
           const vlBcIcmsStField = formatAmount(c190.fields[6]);
@@ -610,9 +594,8 @@ export function convertUtilityInvoices(
         }>();
 
         for (const c170 of c170Lines) {
-          const cst = c170.fields[8] || '090';
-          const rawCfop = c170.fields[9] || '';
-          const cfop = (rawCfop && rawCfop !== '0000') ? rawCfop : (cfg.type === 'ENERGIA' ? '1253' : '1556');
+          const cst = c170.fields[8];
+          const cfop = c170.fields[9];
           const aliq = parseFloatSped(c170.fields[12]);
           const key = `${cst}|${cfop}|${aliq.toFixed(2)}`;
 
@@ -641,48 +624,31 @@ export function convertUtilityInvoices(
           groupedMap.set(key, existing);
         }
 
-        if (groupedMap.size === 0) {
-          // Fallback caso não haja itens
-          const fallbackCfop = cfg.type === 'ENERGIA' ? '1253' : '1556';
-          const fallbackFields = ['090', fallbackCfop, '0', vlDoc, vlBcIcms, vlIcms, '0', '0', '0', ''];
-          const fallbackLine: SpedLine = {
+        for (const item of groupedMap.values()) {
+          const c590Fields = [
+            item.cst,
+            item.cfop,
+            formatAmount(item.aliq),
+            formatAmount(item.vlOpr),
+            formatAmount(item.bcIcms),
+            formatAmount(item.vlIcms),
+            formatAmount(item.bcIcmsSt),
+            formatAmount(item.vlIcmsSt),
+            '0',
+            ''
+          ];
+
+          const c590Line: SpedLine = {
             id: nextId++,
             lineNumber: 0,
             reg: 'C590',
-            fields: fallbackFields,
-            raw: `|C590|${fallbackFields.join('|')}|`,
+            fields: c590Fields,
+            raw: `|C590|${c590Fields.join('|')}|`,
             parentId: c500Line.id,
             parentDoc: numDoc
           };
-          newUtilityBlocks.push(fallbackLine);
+          newUtilityBlocks.push(c590Line);
           addedRecordsCount['C590'] = (addedRecordsCount['C590'] || 0) + 1;
-        } else {
-          for (const item of groupedMap.values()) {
-            const c590Fields = [
-              item.cst,
-              item.cfop,
-              formatAmount(item.aliq),
-              formatAmount(item.vlOpr),
-              formatAmount(item.bcIcms),
-              formatAmount(item.vlIcms),
-              formatAmount(item.bcIcmsSt),
-              formatAmount(item.vlIcmsSt),
-              '0',
-              ''
-            ];
-
-            const c590Line: SpedLine = {
-              id: nextId++,
-              lineNumber: 0,
-              reg: 'C590',
-              fields: c590Fields,
-              raw: `|C590|${c590Fields.join('|')}|`,
-              parentId: c500Line.id,
-              parentDoc: numDoc
-            };
-            newUtilityBlocks.push(c590Line);
-            addedRecordsCount['C590'] = (addedRecordsCount['C590'] || 0) + 1;
-          }
         }
       }
 
@@ -702,60 +668,21 @@ export function convertUtilityInvoices(
     }
   }
 
-  // 3. Posicionamento canônico no Bloco C conforme o Guia Prático EFD ICMS/IPI:
-  // Todos os registros C500 e C590 gerados são agrupados no local canônico do C500:
-  // Após todos os C100 e antes de C990 (ou anexados aos C500 pré-existentes).
-  if (newUtilityBlocks.length > 0) {
-    let insertIndex = -1;
-
-    // Se já existem registros C500/C510/C590 no arquivo, insere logo após o último deles
-    for (let idx = updatedLines.length - 1; idx >= 0; idx--) {
-      const reg = updatedLines[idx].reg;
-      if (reg === 'C500' || reg === 'C510' || reg === 'C590') {
-        insertIndex = idx + 1;
-        break;
-      }
-    }
-
-    // Se não existia nenhum C500, insere imediatamente antes do encerramento C990 ou antes de C600..C890
-    if (insertIndex === -1) {
-      const postC500Regs = new Set([
-        'C600', 'C601', 'C610', 'C690',
-        'C700', 'C790', 'C791',
-        'C800', 'C850', 'C860', 'C890',
-        'C990'
-      ]);
-      for (let idx = 0; idx < updatedLines.length; idx++) {
-        if (postC500Regs.has(updatedLines[idx].reg)) {
-          insertIndex = idx;
-          break;
-        }
-      }
-    }
-
-    // Fallback: se não encontrou registros posteriores no Bloco C, insere antes de D001 ou no fim do arquivo
-    if (insertIndex === -1) {
-      for (let idx = 0; idx < updatedLines.length; idx++) {
-        const reg = updatedLines[idx].reg;
-        if (reg.startsWith('D') || reg.startsWith('E') || reg.startsWith('9')) {
-          insertIndex = idx;
-          break;
-        }
-      }
-    }
-
-    if (insertIndex === -1) {
-      insertIndex = updatedLines.length;
-    }
-
+  // Inserir antes do primeiro documento posterior ao C500 (ou C990) não divide
+  // árvores C500/C590/C591 nem ordena documentos preexistentes.
+  if (newUtilityBlocks.length) {
+    const insertIndex = updatedLines.findIndex(line => line.reg === 'C990'
+      || (blockCLayout.get(line.reg)?.parent === 'C001'
+        && blockCLayout.get(line.reg)!.order > blockCLayout.get('C500')!.order));
     updatedLines = updatedLines.slice(0, insertIndex).concat(newUtilityBlocks, updatedLines.slice(insertIndex));
   }
 
   return {
     updatedLines: convertedInvoices.length > 0
-      ? recalculateAllSpedTotalizers(reorganizeBlockCStructure(updatedLines))
+      ? recalculateAllSpedTotalizers(updatedLines)
       : lines,
     convertedCount: convertedInvoices.length,
+    skippedInvoices,
     removedRecordsCount,
     addedRecordsCount,
     convertedInvoices

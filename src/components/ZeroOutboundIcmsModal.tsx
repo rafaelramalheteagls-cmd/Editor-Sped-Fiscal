@@ -18,7 +18,7 @@ import {
   OutboundMatchedInvoice
 } from '../lib/outboundIcmsZeroer';
 import { formatCurrencyBRL, formatDateSped } from '../lib/spedParser';
-import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
+import { getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE } from '../lib/spedFiscalSync';
 
 interface ZeroOutboundIcmsModalProps {
   isOpen: boolean;
@@ -59,7 +59,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
     const ids = new Set<number>();
     if (!basePreview) return ids;
     for (const inv of basePreview.matchedInvoices) {
-      if (!deselectedIds.has(inv.c100Id)) {
+      if (!deselectedIds.has(inv.c100Id) && !inv.alreadyZeroed && !inv.blockedReason) {
         ids.add(inv.c100Id);
       }
     }
@@ -76,7 +76,8 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   if (!isOpen || !preview) return null;
   const isSingleInvoice = targetInvoiceId !== undefined;
   const hasMultipleAssessments = hasMultipleIcmsAssessments(lines);
-  const showsE110Impact = !hasMultipleAssessments && preview.e110Before.exists;
+  const layoutNotice = getUnsupportedFiscalLayoutNotice(lines);
+  const showsE110Impact = !layoutNotice && !hasMultipleAssessments && preview.e110Before.exists;
 
   const toggleInvoiceSelection = (c100Id: number) => {
     setDeselectedIds(prev => {
@@ -91,7 +92,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   };
 
   const toggleAllSelection = () => {
-    const actionableInvoices = preview.matchedInvoices.filter(inv => !inv.alreadyZeroed);
+    const actionableInvoices = preview.matchedInvoices.filter(inv => !inv.alreadyZeroed && !inv.blockedReason);
     const allSelected =
       actionableInvoices.length > 0 &&
       actionableInvoices.every(inv => !deselectedIds.has(inv.c100Id));
@@ -118,13 +119,14 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
   const handleApply = () => {
     const actionableTargetIds = new Set(
       preview.matchedInvoices
-        .filter(inv => selectedC100Ids.has(inv.c100Id) && !inv.alreadyZeroed)
+        .filter(inv => selectedC100Ids.has(inv.c100Id) && !inv.alreadyZeroed && !inv.blockedReason)
         .map(inv => inv.c100Id)
     );
 
     if (actionableTargetIds.size === 0) return;
 
     const result = applyOutboundIcmsZero(lines, actionableTargetIds);
+    if (result.invoicesUpdated === 0) return;
     const mergeNote =
       result.c190Merged > 0
         ? ` e ${result.c190Merged} C190 consolidado(s)`
@@ -235,7 +237,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                 {preview.matchedInvoices.length}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                {preview.stats.actionableCount} pendente(s) · {preview.stats.alreadyZeroedCount} já zerada(s)
+                {preview.stats.actionableCount} pendente(s) · {preview.stats.alreadyZeroedCount} já zerada(s) · {preview.matchedInvoices.filter(inv => inv.blockedReason).length} bloqueada(s)
               </div>
             </div>
 
@@ -284,6 +286,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
             </div>
           </div>
 
+          {layoutNotice && <p className="fiscal-warning text-xs">{layoutNotice}</p>}
           {hasMultipleAssessments && (
             <p className="text-xs text-amber-800 dark:text-amber-300">{MULTIPLE_ICMS_ASSESSMENTS_NOTICE}</p>
           )}
@@ -359,7 +362,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                   onClick={toggleAllSelection}
                   className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  {preview.matchedInvoices.filter(i => !i.alreadyZeroed).every(i => !deselectedIds.has(i.c100Id))
+                  {preview.matchedInvoices.filter(i => !i.alreadyZeroed && !i.blockedReason).every(i => !deselectedIds.has(i.c100Id))
                     ? 'Desmarcar pendentes'
                     : 'Selecionar todas pendentes'}
                 </button>
@@ -387,7 +390,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-slate-900">
                     {preview.matchedInvoices.map((inv: OutboundMatchedInvoice) => {
-                      const isChecked = !deselectedIds.has(inv.c100Id);
+                      const isChecked = !deselectedIds.has(inv.c100Id) && !inv.blockedReason && !inv.alreadyZeroed;
                       const isExpanded = expandedIds.has(inv.c100Id);
                       const bcBefore = Math.max(inv.c100BcIcmsBefore, inv.c190BcIcmsBefore);
                       const vlBefore = Math.max(inv.c100VlIcmsBefore, inv.c190VlIcmsBefore);
@@ -407,7 +410,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                               <input
                                 type="checkbox"
                                 checked={isChecked && !inv.alreadyZeroed}
-                                disabled={inv.alreadyZeroed}
+                                disabled={inv.alreadyZeroed || Boolean(inv.blockedReason)}
                                 onChange={() => toggleInvoiceSelection(inv.c100Id)}
                                 aria-label={`Selecionar NF ${inv.docNum}, série ${inv.serie || 'não informada'}`}
                                 className="rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer disabled:cursor-not-allowed"
@@ -451,7 +454,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                             </td>
                             <td className="py-2 px-3 text-center font-mono tabular-nums whitespace-nowrap">
                               {inv.c190Items.length}
-                              {inv.willMergeC190 && (
+                              {inv.willMergeC190 && !inv.blockedReason && (
                                 <span className="text-[10px] text-amber-600 dark:text-amber-400 ml-1" title="Registros C190 com mesmo CST e CFOP serão unificados">
                                   (unifica)
                                 </span>
@@ -461,7 +464,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                               {formatCurrencyBRL(inv.vlDoc)}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {inv.alreadyZeroed ? (
+                              {inv.blockedReason ? formatCurrencyBRL(bcBefore) : inv.alreadyZeroed ? (
                                 <span className="text-slate-400 dark:text-slate-500">R$ 0,00</span>
                               ) : (
                                 <span className="inline-flex items-center gap-1">
@@ -476,7 +479,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                               )}
                             </td>
                             <td className="py-2 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                              {inv.alreadyZeroed ? (
+                              {inv.blockedReason ? formatCurrencyBRL(vlBefore) : inv.alreadyZeroed ? (
                                 <span className="text-slate-400 dark:text-slate-500">R$ 0,00</span>
                               ) : (
                                 <span className="inline-flex items-center gap-1">
@@ -491,7 +494,7 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                               )}
                             </td>
                             <td className="py-2 px-3 whitespace-nowrap">
-                              {inv.alreadyZeroed ? (
+                              {inv.blockedReason ? <span className="fiscal-warning whitespace-normal">{inv.blockedReason}</span> : inv.alreadyZeroed ? (
                                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
                                   <CheckCircle2 className="w-3.5 h-3.5" />
                                   <span>Já zerada</span>
@@ -535,14 +538,14 @@ export const ZeroOutboundIcmsModal: React.FC<ZeroOutboundIcmsModalProps> = ({
                                           <td className="py-1.5 px-2.5 text-center">{item.cst || '-'}</td>
                                           <td className="py-1.5 px-2.5 text-center">{item.cfop || '-'}</td>
                                           <td className="py-1.5 px-2.5 text-right">
-                                            {item.aliqBefore.toFixed(2).replace('.', ',')}% → 0,00%
+                                            {item.aliqBefore.toFixed(2).replace('.', ',')}%{!inv.blockedReason && ' → 0,00%'}
                                           </td>
                                           <td className="py-1.5 px-2.5 text-right">{formatCurrencyBRL(item.vlOpr)}</td>
                                           <td className="py-1.5 px-2.5 text-right">
-                                            {formatCurrencyBRL(item.bcIcmsBefore)} → R$ 0,00
+                                            {formatCurrencyBRL(item.bcIcmsBefore)}{!inv.blockedReason && ' → R$ 0,00'}
                                           </td>
                                           <td className="py-1.5 px-2.5 text-right">
-                                            {formatCurrencyBRL(item.vlIcmsBefore)} → R$ 0,00
+                                            {formatCurrencyBRL(item.vlIcmsBefore)}{!inv.blockedReason && ' → R$ 0,00'}
                                           </td>
                                         </tr>
                                       ))}

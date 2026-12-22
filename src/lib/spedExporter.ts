@@ -7,8 +7,8 @@
 import type { WorkSheet } from 'xlsx';
 import { loadXlsx } from './lazyLibs';
 import { SpedLine } from '../types';
-import { encodeSpedToWindows1252 } from './spedEncoding';
-import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { encodeSpedToWindows1252, WIN1252_SPECIAL_MAP } from './spedEncoding';
+import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 
 export interface SpedTxtExportOptions {
   encoding?: 'WINDOWS-1252' | 'ASCII' | 'UTF-8';
@@ -114,82 +114,98 @@ export function recalculateAllSpedTotalizers(lines: SpedLine[]): SpedLine[] {
   return result;
 }
 
-/**
- * Efetua o download do arquivo SPED em formato TXT com codificação nativa Windows-1252 (1 byte por caractere)
- * e garantia de totalizadores (0990, C990, 9900, 9990, 9999) e limites de tamanho de campos.
- */
+// Lista positiva: campos novos, valores fiscais, chaves e referências ficam protegidos por padrão.
+const FREE_TEXT_FIELDS: Record<string, readonly string[]> = {
+  '0000': ['NOME'], '0005': ['FANTASIA', 'END', 'COMPL', 'BAIRRO'],
+  '0100': ['NOME', 'END', 'COMPL', 'BAIRRO'], '0150': ['NOME', 'END', 'COMPL', 'BAIRRO'],
+  '0190': ['DESCR'], '0200': ['DESCR_ITEM'], '0205': ['DESCR_ANT_ITEM'],
+  '0300': ['DESCR_ITEM'], '0400': ['DESCR_NAT'], '0450': ['TXT'], '0460': ['TXT'],
+  '0500': ['NOME_CTA'], '0600': ['CCUS'], C110: ['TXT_COMPL'], C170: ['DESCR_COMPL'],
+  C195: ['TXT_COMPL'], D195: ['TXT_COMPL'], D735: ['TXT_COMPL'],
+  D737: ['DESCR_COMPL_AJ'], H010: ['TXT_COMPL'],
+};
+
+export function canShortenSpedText(reg: string, field: string): boolean {
+  return FREE_TEXT_FIELDS[reg]?.includes(field) === true;
+}
+
+/** Prepara o conteúdo antes de criar o download. Nunca altera os registros do editor. */
+export function prepareSpedTxt(lines: SpedLine[], options: SpedTxtExportOptions = {}) {
+  const encoding = options.encoding ?? 'WINDOWS-1252';
+  const asAscii = encoding === 'ASCII' || (encoding === 'WINDOWS-1252' && options.removeAccents === true);
+  let fieldsTruncated = 0;
+  let fieldsTransliterated = 0;
+
+  const layoutVersion = lines.find(line => line.reg === '0000')?.fields[0];
+  const layouts = new Map<string, string[]>();
+  const processedLines = lines.map(line => {
+    let layout = layouts.get(line.reg);
+    if (!layout) { layout = getSpedFieldNames(line.reg, layoutVersion); layouts.set(line.reg, layout); }
+    const limits = SPED_FIELD_LIMITS[line.reg];
+    let changed = false;
+    const fields = line.fields.map((original, idx) => {
+      const name = layout[idx] || `CAMPO_${idx + 2}`;
+      const where = `Linha ${line.lineNumber}, ${line.reg}.${name}`;
+      const isText = canShortenSpedText(line.reg, name);
+      const limit = limits?.[name];
+      let value = original;
+      if (options.truncateExceededFields && limit && value.length > limit) {
+        const chars = Array.from(value); // Não cortar no meio de um par substituto.
+        if (chars.length > limit) {
+          if (!isText) throw new Error(`${where} excede o limite de ${limit}. Este campo não pode ser encurtado automaticamente. Corrija-o no editor ou desmarque o encurtamento para preservar o valor.`);
+          value = chars.slice(0, limit).join('');
+          fieldsTruncated++;
+        }
+      }
+      if (asAscii && /[^\x00-\x7f]/u.test(value)) {
+        if (!isText) throw new Error(`${where} seria alterado pela conversão ASCII. Use outra codificação para preservar o valor.`);
+        value = value.normalize('NFD').replace(/\p{M}/gu, '').replace(/[^\x00-\x7f]/gu, ' ');
+        fieldsTransliterated++;
+      }
+      if (encoding === 'WINDOWS-1252' && !asAscii && /[^\x00-\x7f]/u.test(value)) {
+        for (const char of value) {
+          const code = char.codePointAt(0)!;
+          if (code > 127 && !(code >= 160 && code <= 255) && WIN1252_SPECIAL_MAP[code] === undefined) {
+            throw new Error(`${where} contém um caractere que o Windows-1252 não representa. Selecione UTF-8 para preservar o texto ou revise o campo.`);
+          }
+        }
+      }
+      if (value !== original) changed = true;
+      return value;
+    });
+    return changed ? { ...line, fields } : line;
+  });
+
+  const syncedLines = recalculateAllSpedTotalizers(processedLines);
+  const content = syncedLines.map(l => l.raw).join('\r\n') + '\r\n';
+  const matchesEditor = syncedLines.length === lines.length &&
+    syncedLines.every((line, idx) => line.raw === lines[idx].raw);
+  return { encoding, content, totalLines: syncedLines.length, fieldsTruncated, fieldsTransliterated, matchesEditor };
+}
+
 export function downloadSpedTxt(
   lines: SpedLine[],
   fileName: string = 'SPED_FISCAL_AJUSTADO.txt',
   options?: SpedTxtExportOptions
-): { totalLines: number; fieldsTruncated: number } {
-  const encoding = options?.encoding || 'WINDOWS-1252';
-  const removeAccents = encoding === 'ASCII' || options?.removeAccents;
-  const truncateExceededFields = options?.truncateExceededFields ?? true;
-
-  let processedLines = lines;
-  let fieldsTruncated = 0;
-  let mojibakeCleaned = 0;
-
-  // 1. Trunca campos que excedam o limite oficial do layout se ativado (evita erro "Tamanho do campo inválido" no PVA)
-  if (truncateExceededFields) {
-    processedLines = processedLines.map(line => {
-      const limits = SPED_FIELD_LIMITS[line.reg];
-      if (!limits) return line;
-
-      const fieldNames = SPED_LAYOUT[line.reg] || [];
-      let lineModified = false;
-      const newFields = [...line.fields];
-
-      for (let idx = 0; idx < newFields.length; idx++) {
-        const fieldName = fieldNames[idx];
-        const maxLen = limits[fieldName];
-        const val = newFields[idx] || '';
-
-        if (maxLen && val.length > maxLen) {
-          newFields[idx] = val.substring(0, maxLen).trim();
-          lineModified = true;
-          fieldsTruncated++;
-        }
-      }
-
-      if (lineModified) {
-        return {
-          ...line,
-          fields: newFields,
-          raw: `|${line.reg}|${newFields.join('|')}|`,
-        };
-      }
-      return line;
+) {
+  const { encoding, content, ...result } = prepareSpedTxt(lines, options);
+  const blob = encoding === 'UTF-8' ? new Blob([content], { type: 'text/plain;charset=utf-8' })
+    : new Blob([encodeSpedToWindows1252(content)], {
+      type: encoding === 'ASCII' ? 'text/plain;charset=us-ascii' : 'text/plain;charset=windows-1252',
     });
-  }
-
-  // 2. Garante que todos os totalizadores estejam perfeitamente sincronizados antes do download
-  const syncedLines = recalculateAllSpedTotalizers(processedLines);
-  const content = syncedLines.map(l => l.raw).join('\r\n') + '\r\n';
-
-  let blob: Blob;
-  if (encoding === 'UTF-8') {
-    blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  } else {
-    // Windows-1252 / ISO-8859-1 (1 byte por caractere) ou ASCII sem acentos
-    const bytes = encodeSpedToWindows1252(content, { removeAccents });
-    blob = new Blob([bytes], { type: encoding === 'ASCII' ? 'text/plain;charset=us-ascii' : 'text/plain;charset=windows-1252' });
-  }
 
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = fileName.endsWith('.txt') ? fileName : `${fileName}.txt`;
   document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-
-  return {
-    totalLines: syncedLines.length,
-    fieldsTruncated,
-  };
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+  return result;
 }
 
 /**

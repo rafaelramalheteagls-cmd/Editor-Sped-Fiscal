@@ -1,5 +1,6 @@
 import { FiscalDialog } from './FiscalDialog';
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
+import { createPortal, flushSync } from 'react-dom';
 import { 
   X, 
   Printer, 
@@ -51,6 +52,62 @@ function getCfopOriginsLabel(item: CfopSummaryItem): string {
     origins.add(getRecordOriginLabel(r));
   }
   return Array.from(origins).sort().join(', ');
+}
+
+const printCss = (landscape: boolean) => `
+  @page { size: A4 ${landscape ? 'landscape' : 'portrait'}; margin: 1.5cm; }
+  body { margin: 0; background: #fff; color: #000; font-family: Arial, Helvetica, sans-serif; }
+  table { width: 100%; border-collapse: collapse; margin: 15px 0 20px; font-size: 11px; }
+  th, td { border: 1px solid #000; padding: 5px 8px; }
+  th { background: #fff; font-weight: bold; text-align: center; }
+  .text-right { text-align: right; } .text-left { text-align: left; } .text-center { text-align: center; }
+  .font-bold { font-weight: bold; }
+  .page-break { break-before: page; }
+  .cover-page { min-height: 145mm; display: flex; flex-direction: column; justify-content: center;
+    align-items: center; text-align: center; }
+`;
+
+// The print frame is owned by the modal; it disappears when the dialog closes.
+function PrintReportButton({ renderReport, landscape, onNotice }: {
+  renderReport: () => React.ReactNode;
+  landscape: boolean;
+  onNotice: (message: string | null) => void;
+}) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [printSnapshot, setPrintSnapshot] = useState<React.ReactPortal | null>(null);
+
+  function print() {
+    onNotice(null);
+    try {
+      const target = frame.current?.contentWindow;
+      if (!target?.document.body) throw new Error('Quadro de impressão indisponível');
+      target.document.title = 'Relatório Fiscal SPED';
+      const snapshot = createPortal(<>
+        <style>{printCss(landscape)}</style>
+        {renderReport()}
+      </>, target.document.body);
+
+      // Commit the complete snapshot before opening the native print dialog.
+      // Do not switch the visible preview or retain a second report while browsing.
+      flushSync(() => setPrintSnapshot(snapshot));
+      target.onafterprint = () => setPrintSnapshot(null);
+      target.focus();
+      target.print();
+    } catch {
+      setPrintSnapshot(null);
+      onNotice('A impressão direta foi bloqueada pelo navegador. Use "Baixar PDF" para obter o relatório completo.');
+    }
+  }
+
+  return <>
+    <button type="button" onClick={print} title="Imprimir relatório" className="fiscal-button">
+      <Printer className="w-4 h-4" />
+      <span>Imprimir</span>
+    </button>
+    <iframe ref={frame} id="sped-print-frame" title="Impressão do relatório fiscal" aria-hidden="true" tabIndex={-1}
+      style={{ position: 'fixed', right: 0, bottom: 0, width: 0, height: 0, border: 0 }} />
+    {printSnapshot}
+  </>;
 }
 
 export interface PdfReportModalProps {
@@ -498,109 +555,260 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
     }
   };
 
-  const handlePrint = () => {
-    setNoticeMessage(null);
-    const reportElement = document.getElementById('printable-report');
-    if (!reportElement) {
-      window.print();
-      return;
-    }
-
-    try {
-      let printFrame = document.getElementById('sped-print-frame') as HTMLIFrameElement;
-      if (!printFrame) {
-        printFrame = document.createElement('iframe');
-        printFrame.id = 'sped-print-frame';
-        printFrame.style.position = 'fixed';
-        printFrame.style.right = '0';
-        printFrame.style.bottom = '0';
-        printFrame.style.width = '0';
-        printFrame.style.height = '0';
-        printFrame.style.border = '0';
-        document.body.appendChild(printFrame);
-      }
-
-      const doc = printFrame.contentWindow?.document;
-      if (doc) {
-        const isLandscape = reportType === 'cfop_consolidated';
-        doc.open();
-        doc.write(`
-          <!DOCTYPE html>
-          <html>
-            <head>
-              <title>Relatório Fiscal SPED</title>
-              <style>
-                body {
-                  font-family: Arial, Helvetica, sans-serif;
-                  color: #000000;
-                  margin: 0;
-                  background: #ffffff;
-                }
-                table {
-                  width: 100%;
-                  border-collapse: collapse;
-                  margin-top: 15px;
-                  margin-bottom: 20px;
-                  font-size: 11px;
-                }
-                th, td {
-                  border: 1px solid #000000;
-                  padding: 5px 8px;
-                }
-                th {
-                  background-color: #ffffff;
-                  font-weight: bold;
-                  text-align: center;
-                }
-                .text-right { text-align: right; }
-                .text-left { text-align: left; }
-                .text-center { text-align: center; }
-                .font-bold { font-weight: bold; }
-                .page-break { page-break-before: always; }
-                .cover-page {
-                  height: 90vh;
-                  display: flex;
-                  flex-direction: column;
-                  justify-content: center;
-                  align-items: center;
-                  text-align: center;
-                }
-                @media print {
-                  @page {
-                    size: A4 ${isLandscape ? 'landscape' : 'portrait'};
-                    margin: 1.5cm;
-                  }
-                  body { padding: 0; }
-                }
-              </style>
-            </head>
-            <body>
-              ${reportElement.innerHTML}
-            </body>
-          </html>
-        `);
-        doc.close();
-
-        setTimeout(() => {
-          try {
-            printFrame.contentWindow?.focus();
-            printFrame.contentWindow?.print();
-          } catch (err) {
-            console.warn('Frame print error:', err);
-            window.print();
-          }
-        }, 300);
-      } else {
-        window.print();
-      }
-    } catch (e) {
-      console.warn('Print sandbox restriction:', e);
-      setNoticeMessage('A impressão direta foi bloqueada pela proteção do navegador. Clique em "Salvar PDF" para baixar o arquivo.');
-    }
-  };
-
   const totalPreviewPages = 1 + relevantCfops.length;
   const currentPreviewCfop = previewPageIndex > 0 ? relevantCfops[previewPageIndex - 1] : null;
+
+  // -1 renders the cover and every filtered CFOP in report order.
+  const renderReport = (pageIndex: number): React.ReactNode =>
+    reportType === 'cfop_consolidated' ? (
+      /* CONSOLIDATED CFOP REPORT CONTAINER (Exact match to screenshots) */
+      <div id="printable-report" className="w-full flex flex-col items-center space-y-6">
+        {/* PAGE 1: COVER PAGE */}
+        {(pageIndex === 0 || pageIndex === -1) && (
+          <div className="cover-page w-full max-w-4xl bg-white shadow-md border border-slate-300 rounded p-8 sm:p-16 aspect-[1.414/1] flex flex-col justify-center items-center text-center text-slate-950 font-sans select-none">
+            <h1 className="text-xl sm:text-2xl font-bold mb-8 text-black">
+              {operationType === 'ENTRADA'
+                ? 'Relatório Consolidado - Entradas'
+                : operationType === 'SAIDA'
+                ? 'Relatório Consolidado - Saídas'
+                : 'Relatório Consolidado - Entradas e Saídas'}
+            </h1>
+
+            <div className="space-y-2 text-xs sm:text-sm text-black">
+              <p>Total de Registros: {consolidatedStats.totalRecords}</p>
+              <p>CFOPs Incluídos: {consolidatedStats.cfopsCount}</p>
+            </div>
+
+            <div className="mt-6 text-xs sm:text-sm text-black space-y-1">
+              <p>
+                Valor Total: {formatCurrency(consolidatedStats.totalValorOperacao)} | ICMS Total: {formatCurrency(consolidatedStats.totalValorIcms)}
+              </p>
+              {consolidatedStats.originsList.length > 0 && (
+                <p className="text-[11px] sm:text-xs text-slate-700">
+                  Origens Analíticas Incluídas: {consolidatedStats.originsList.join(', ')}
+                </p>
+              )}
+              <p className="text-[11px] sm:text-xs text-slate-700">{CFOP_SUMMARY_SCOPE}</p>
+            </div>
+          </div>
+        )}
+
+        {/* CFOP PAGES (One per CFOP, starting with centered title and crisp black bordered table) */}
+        {relevantCfops.map((item, idx) => {
+          const pageNumber = idx + 1;
+          const isVisible = pageIndex === -1 || pageIndex === pageNumber;
+          if (!isVisible) return null;
+
+          return (
+            <div
+              key={item.cfop}
+              className="w-full max-w-4xl bg-white shadow-md border border-slate-300 rounded p-6 sm:p-10 text-slate-950 font-sans page-break"
+            >
+              {/* Header above table */}
+              <div className="text-center font-bold text-sm sm:text-base text-black mb-4">
+                CFOP {item.cfop} - {item.records.length} registros
+              </div>
+
+              {/* Table with solid black borders matching the PDF screenshot */}
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse border border-black text-[11px] sm:text-xs">
+                  <thead>
+                    <tr className="border border-black font-bold text-black bg-white">
+                      <th className="border border-black px-3 py-1.5 text-left font-bold w-20">CFOP</th>
+                      <th className="border border-black px-3 py-1.5 text-center font-bold w-20">Origem</th>
+                      <th className="border border-black px-3 py-1.5 text-left font-bold">Nota Fiscal</th>
+                      <th className="border border-black px-3 py-1.5 text-right font-bold">Valor Operação</th>
+                      <th className="border border-black px-3 py-1.5 text-right font-bold">Base ICMS</th>
+                      <th className="border border-black px-3 py-1.5 text-center font-bold w-20">Alíquota</th>
+                      <th className="border border-black px-3 py-1.5 text-right font-bold">Valor ICMS</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {item.records.map((rec, rIdx) => (
+                      <tr key={rIdx} className="border border-black text-black">
+                        <td className="border border-black px-3 py-1 text-left font-mono">{item.cfop}</td>
+                        <td className="border border-black px-3 py-1 text-center font-mono font-semibold">{getRecordOriginLabel(rec)}</td>
+                        <td className="border border-black px-3 py-1 text-left font-mono">{formatDocNumber(rec.parentDoc)}</td>
+                        <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.valorOperacao)}</td>
+                        <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.baseIcms)}</td>
+                        <td className="border border-black px-3 py-1 text-center font-mono">{Number(rec.aliquota || 0).toFixed(1)}%</td>
+                        <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.valorIcms)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot>
+                    <tr className="border border-black font-bold text-black bg-white">
+                      <td colSpan={3} className="border border-black px-3 py-1.5 text-left font-bold uppercase">
+                        TOTAIS
+                      </td>
+                      <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
+                        {formatCurrency(item.totalOperacao)}
+                      </td>
+                      <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
+                        {formatCurrency(item.baseIcms)}
+                      </td>
+                      <td className="border border-black px-3 py-1.5 text-center font-bold font-mono"></td>
+                      <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
+                        {formatCurrency(item.valorIcms)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    ) : (
+      /* GENERAL DEMONSTRATIVO REPORT CONTAINER (Portrait) */
+      <div id="printable-report" className="w-full max-w-3xl bg-white shadow-md border border-slate-300 rounded p-8 text-slate-900 font-sans">
+        <div className="border-b-2 border-slate-900 pb-4 mb-6">
+          <div className="flex items-center justify-between">
+            <div>
+              <h1 className="text-xl font-bold tracking-tight text-slate-900 uppercase">
+                Relatório Demonstrativo de Apuração Fiscal
+              </h1>
+              <p className="text-xs text-slate-600">
+                SPED EFD ICMS/IPI — Resumo Consolidado de Operações e CFOPs
+              </p>
+            </div>
+            <div className="text-right text-xs text-slate-500">
+              <div>Emissão: {new Date().toLocaleDateString('pt-BR')}</div>
+              <div className="font-mono">Sistema: SPED Fiscal Editor Pro</div>
+            </div>
+          </div>
+
+          <div className="mt-4 p-3 bg-slate-50 rounded-lg border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div>
+              <span className="text-slate-500 block text-[10px]">RAZÃO SOCIAL:</span>
+              <strong className="text-slate-900">{metadata.razaoSocial}</strong>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px]">CNPJ / CPF:</span>
+              <strong className="font-mono text-slate-900">
+                {formatCnpjCpf(metadata.cnpj) || formatCnpjCpf(metadata.cpf) || 'N/A'}
+              </strong>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px]">INSCRIÇÃO ESTADUAL:</span>
+              <strong className="font-mono text-slate-900">{metadata.ie || 'ISENTO'}</strong>
+            </div>
+            <div>
+              <span className="text-slate-500 block text-[10px]">PERÍODO DE APURAÇÃO:</span>
+              <strong className="font-mono text-slate-900">
+                {formatDateSped(metadata.periodoInicio)} a {formatDateSped(metadata.periodoFim)}
+              </strong>
+            </div>
+          </div>
+        </div>
+
+        {/* Macro stats */}
+        <div className="mb-6">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
+            1. Resumo Consolidado do Período
+          </h2>
+          <p className="text-[10px] text-slate-600 mb-2">{CFOP_SUMMARY_SCOPE}</p>
+          <div className="grid grid-cols-4 gap-3 text-xs">
+            <div className="p-3 border border-slate-200 rounded-lg">
+              <span className="text-slate-500 block text-[10px]">TOTAL DE ENTRADAS</span>
+              <strong className="text-base text-slate-900 font-mono">{formatCurrencyBRL(totals.totalEntradas)}</strong>
+              <span className="text-[10px] text-blue-700 block mt-1">
+                ICMS: {formatCurrencyBRL(totals.valorIcmsEntradas)}
+              </span>
+            </div>
+            <div className="p-3 border border-slate-200 rounded-lg">
+              <span className="text-slate-500 block text-[10px]">TOTAL DE SAÍDAS</span>
+              <strong className="text-base text-slate-900 font-mono">{formatCurrencyBRL(totals.totalSaidas)}</strong>
+              <span className="text-[10px] text-emerald-700 block mt-1">
+                ICMS: {formatCurrencyBRL(totals.valorIcmsSaidas)}
+              </span>
+            </div>
+            <div className="p-3 border border-slate-200 rounded-lg">
+              <span className="text-slate-500 block text-[10px]">BALANÇO COMERCIAL</span>
+              <strong className="text-base font-mono text-slate-900">
+                {formatCurrencyBRL(totals.totalSaidas - totals.totalEntradas)}
+              </strong>
+            </div>
+            <div className="p-3 border border-slate-200 rounded-lg">
+              <span className="text-slate-500 block text-[10px]">DIFERENÇA DE ICMS POR CFOP</span>
+              <strong className="text-base font-mono text-slate-900">
+                {formatCurrencyBRL(totals.valorIcmsSaidas - totals.valorIcmsEntradas)}
+              </strong>
+            </div>
+          </div>
+        </div>
+
+        {/* Entradas table */}
+        <div className="mb-6">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
+            2. Entradas por CFOP
+          </h2>
+          <table className="min-w-full divide-y divide-slate-200 text-xs border border-slate-200">
+            <thead className="bg-slate-50 font-bold text-[10px] uppercase">
+              <tr>
+                <th className="px-2.5 py-1.5 text-left">CFOP</th>
+                <th className="px-2.5 py-1.5 text-center">Origem</th>
+                <th className="px-2.5 py-1.5 text-right">Qtd</th>
+                <th className="px-2.5 py-1.5 text-right">Total Operação</th>
+                <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
+                <th className="px-2.5 py-1.5 text-right">Valor ICMS</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+              {entradas.length > 0 ? entradas.map(i => (
+                <tr key={i.cfop}>
+                  <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
+                  <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
+                  <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
+                  <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
+                  <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
+                  <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
+                </tr>
+              )) : (
+                <tr>
+                  <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de entrada registrada.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Saídas table */}
+        <div className="mb-2">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
+            3. Saídas por CFOP
+          </h2>
+          <table className="min-w-full divide-y divide-slate-200 text-xs border border-slate-200">
+            <thead className="bg-slate-50 font-bold text-[10px] uppercase">
+              <tr>
+                <th className="px-2.5 py-1.5 text-left">CFOP</th>
+                <th className="px-2.5 py-1.5 text-center">Origem</th>
+                <th className="px-2.5 py-1.5 text-right">Qtd</th>
+                <th className="px-2.5 py-1.5 text-right">Total Operação</th>
+                <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
+                <th className="px-2.5 py-1.5 text-right">Valor ICMS</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
+              {saidas.length > 0 ? saidas.map(i => (
+                <tr key={i.cfop}>
+                  <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
+                  <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
+                  <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
+                  <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
+                  <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
+                  <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
+                </tr>
+              )) : (
+                <tr>
+                  <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de saída registrada.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
 
   return (
     <FiscalDialog label="Prévia do relatório fiscal" onClose={onClose}>
@@ -642,14 +850,11 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
             </button>
 
             {/* Secondary Action: Print */}
-            <button
-              onClick={handlePrint}
-              title="Imprimir relatório"
-              className="fiscal-button"
-            >
-              <Printer className="w-4 h-4" />
-              <span>Imprimir</span>
-            </button>
+            <PrintReportButton
+              landscape={reportType === 'cfop_consolidated'}
+              renderReport={() => renderReport(-1)}
+              onNotice={setNoticeMessage}
+            />
 
             <button type="button" aria-label="Fechar" onClick={onClose} className="fiscal-icon-button shrink-0">
               <X className="w-5 h-5" />
@@ -816,255 +1021,7 @@ export const PdfReportModal: React.FC<PdfReportModalProps> = ({
 
         {/* Printable & Preview Content Area */}
         <div className="p-4 sm:p-8 overflow-y-auto flex-1 bg-slate-200/50 dark:bg-slate-950/80 flex flex-col items-center transition-colors">
-          {reportType === 'cfop_consolidated' ? (
-            /* CONSOLIDATED CFOP REPORT CONTAINER (Exact match to screenshots) */
-            <div id="printable-report" className="w-full flex flex-col items-center space-y-6">
-              {/* PAGE 1: COVER PAGE */}
-              {(previewPageIndex === 0 || previewPageIndex === -1) && (
-                <div className="w-full max-w-4xl bg-white shadow-md border border-slate-300 rounded p-8 sm:p-16 aspect-[1.414/1] flex flex-col justify-center items-center text-center text-slate-950 font-sans select-none">
-                  <h1 className="text-xl sm:text-2xl font-bold mb-8 text-black">
-                    {operationType === 'ENTRADA'
-                      ? 'Relatório Consolidado - Entradas'
-                      : operationType === 'SAIDA'
-                      ? 'Relatório Consolidado - Saídas'
-                      : 'Relatório Consolidado - Entradas e Saídas'}
-                  </h1>
-
-                  <div className="space-y-2 text-xs sm:text-sm text-black">
-                    <p>Total de Registros: {consolidatedStats.totalRecords}</p>
-                    <p>CFOPs Incluídos: {consolidatedStats.cfopsCount}</p>
-                  </div>
-
-                  <div className="mt-6 text-xs sm:text-sm text-black space-y-1">
-                    <p>
-                      Valor Total: {formatCurrency(consolidatedStats.totalValorOperacao)} | ICMS Total: {formatCurrency(consolidatedStats.totalValorIcms)}
-                    </p>
-                    {consolidatedStats.originsList.length > 0 && (
-                      <p className="text-[11px] sm:text-xs text-slate-700">
-                        Origens Analíticas Incluídas: {consolidatedStats.originsList.join(', ')}
-                      </p>
-                    )}
-                    <p className="text-[11px] sm:text-xs text-slate-700">{CFOP_SUMMARY_SCOPE}</p>
-                  </div>
-                </div>
-              )}
-
-              {/* CFOP PAGES (One per CFOP, starting with centered title and crisp black bordered table) */}
-              {relevantCfops.map((item, idx) => {
-                const pageNumber = idx + 1;
-                const isVisible = previewPageIndex === -1 || previewPageIndex === pageNumber;
-                if (!isVisible) return null;
-
-                return (
-                  <div
-                    key={item.cfop}
-                    className="w-full max-w-4xl bg-white shadow-md border border-slate-300 rounded p-6 sm:p-10 text-slate-950 font-sans page-break"
-                  >
-                    {/* Header above table */}
-                    <div className="text-center font-bold text-sm sm:text-base text-black mb-4">
-                      CFOP {item.cfop} - {item.records.length} registros
-                    </div>
-
-                    {/* Table with solid black borders matching the PDF screenshot */}
-                    <div className="overflow-x-auto">
-                      <table className="w-full border-collapse border border-black text-[11px] sm:text-xs">
-                        <thead>
-                          <tr className="border border-black font-bold text-black bg-white">
-                            <th className="border border-black px-3 py-1.5 text-left font-bold w-20">CFOP</th>
-                            <th className="border border-black px-3 py-1.5 text-center font-bold w-20">Origem</th>
-                            <th className="border border-black px-3 py-1.5 text-left font-bold">Nota Fiscal</th>
-                            <th className="border border-black px-3 py-1.5 text-right font-bold">Valor Operação</th>
-                            <th className="border border-black px-3 py-1.5 text-right font-bold">Base ICMS</th>
-                            <th className="border border-black px-3 py-1.5 text-center font-bold w-20">Alíquota</th>
-                            <th className="border border-black px-3 py-1.5 text-right font-bold">Valor ICMS</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {item.records.map((rec, rIdx) => (
-                            <tr key={rIdx} className="border border-black text-black">
-                              <td className="border border-black px-3 py-1 text-left font-mono">{item.cfop}</td>
-                              <td className="border border-black px-3 py-1 text-center font-mono font-semibold">{getRecordOriginLabel(rec)}</td>
-                              <td className="border border-black px-3 py-1 text-left font-mono">{formatDocNumber(rec.parentDoc)}</td>
-                              <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.valorOperacao)}</td>
-                              <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.baseIcms)}</td>
-                              <td className="border border-black px-3 py-1 text-center font-mono">{Number(rec.aliquota || 0).toFixed(1)}%</td>
-                              <td className="border border-black px-3 py-1 text-right font-mono">{formatCurrency(rec.valorIcms)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                        <tfoot>
-                          <tr className="border border-black font-bold text-black bg-white">
-                            <td colSpan={3} className="border border-black px-3 py-1.5 text-left font-bold uppercase">
-                              TOTAIS
-                            </td>
-                            <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
-                              {formatCurrency(item.totalOperacao)}
-                            </td>
-                            <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
-                              {formatCurrency(item.baseIcms)}
-                            </td>
-                            <td className="border border-black px-3 py-1.5 text-center font-bold font-mono"></td>
-                            <td className="border border-black px-3 py-1.5 text-right font-bold font-mono">
-                              {formatCurrency(item.valorIcms)}
-                            </td>
-                          </tr>
-                        </tfoot>
-                      </table>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            /* GENERAL DEMONSTRATIVO REPORT CONTAINER (Portrait) */
-            <div id="printable-report" className="w-full max-w-3xl bg-white shadow-md border border-slate-300 rounded p-8 text-slate-900 font-sans">
-              <div className="border-b-2 border-slate-900 pb-4 mb-6">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h1 className="text-xl font-bold tracking-tight text-slate-900 uppercase">
-                      Relatório Demonstrativo de Apuração Fiscal
-                    </h1>
-                    <p className="text-xs text-slate-600">
-                      SPED EFD ICMS/IPI — Resumo Consolidado de Operações e CFOPs
-                    </p>
-                  </div>
-                  <div className="text-right text-xs text-slate-500">
-                    <div>Emissão: {new Date().toLocaleDateString('pt-BR')}</div>
-                    <div className="font-mono">Sistema: SPED Fiscal Editor Pro</div>
-                  </div>
-                </div>
-
-                <div className="mt-4 p-3 bg-slate-50 rounded-lg border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">RAZÃO SOCIAL:</span>
-                    <strong className="text-slate-900">{metadata.razaoSocial}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">CNPJ / CPF:</span>
-                    <strong className="font-mono text-slate-900">
-                      {formatCnpjCpf(metadata.cnpj) || formatCnpjCpf(metadata.cpf) || 'N/A'}
-                    </strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">INSCRIÇÃO ESTADUAL:</span>
-                    <strong className="font-mono text-slate-900">{metadata.ie || 'ISENTO'}</strong>
-                  </div>
-                  <div>
-                    <span className="text-slate-500 block text-[10px]">PERÍODO DE APURAÇÃO:</span>
-                    <strong className="font-mono text-slate-900">
-                      {formatDateSped(metadata.periodoInicio)} a {formatDateSped(metadata.periodoFim)}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-
-              {/* Macro stats */}
-              <div className="mb-6">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
-                  1. Resumo Consolidado do Período
-                </h2>
-                <p className="text-[10px] text-slate-600 mb-2">{CFOP_SUMMARY_SCOPE}</p>
-                <div className="grid grid-cols-4 gap-3 text-xs">
-                  <div className="p-3 border border-slate-200 rounded-lg">
-                    <span className="text-slate-500 block text-[10px]">TOTAL DE ENTRADAS</span>
-                    <strong className="text-base text-slate-900 font-mono">{formatCurrencyBRL(totals.totalEntradas)}</strong>
-                    <span className="text-[10px] text-blue-700 block mt-1">
-                      ICMS: {formatCurrencyBRL(totals.valorIcmsEntradas)}
-                    </span>
-                  </div>
-                  <div className="p-3 border border-slate-200 rounded-lg">
-                    <span className="text-slate-500 block text-[10px]">TOTAL DE SAÍDAS</span>
-                    <strong className="text-base text-slate-900 font-mono">{formatCurrencyBRL(totals.totalSaidas)}</strong>
-                    <span className="text-[10px] text-emerald-700 block mt-1">
-                      ICMS: {formatCurrencyBRL(totals.valorIcmsSaidas)}
-                    </span>
-                  </div>
-                  <div className="p-3 border border-slate-200 rounded-lg">
-                    <span className="text-slate-500 block text-[10px]">BALANÇO COMERCIAL</span>
-                    <strong className="text-base font-mono text-slate-900">
-                      {formatCurrencyBRL(totals.totalSaidas - totals.totalEntradas)}
-                    </strong>
-                  </div>
-                  <div className="p-3 border border-slate-200 rounded-lg">
-                    <span className="text-slate-500 block text-[10px]">DIFERENÇA DE ICMS POR CFOP</span>
-                    <strong className="text-base font-mono text-slate-900">
-                      {formatCurrencyBRL(totals.valorIcmsSaidas - totals.valorIcmsEntradas)}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-
-              {/* Entradas table */}
-              <div className="mb-6">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
-                  2. Entradas por CFOP
-                </h2>
-                <table className="min-w-full divide-y divide-slate-200 text-xs border border-slate-200">
-                  <thead className="bg-slate-50 font-bold text-[10px] uppercase">
-                    <tr>
-                      <th className="px-2.5 py-1.5 text-left">CFOP</th>
-                      <th className="px-2.5 py-1.5 text-center">Origem</th>
-                      <th className="px-2.5 py-1.5 text-right">Qtd</th>
-                      <th className="px-2.5 py-1.5 text-right">Total Operação</th>
-                      <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
-                      <th className="px-2.5 py-1.5 text-right">Valor ICMS</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                    {entradas.length > 0 ? entradas.map(i => (
-                      <tr key={i.cfop}>
-                        <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
-                        <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
-                        <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
-                        <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
-                        <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
-                        <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
-                      </tr>
-                    )) : (
-                      <tr>
-                        <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de entrada registrada.</td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Saídas table */}
-              <div className="mb-2">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700 mb-2">
-                  3. Saídas por CFOP
-                </h2>
-                <table className="min-w-full divide-y divide-slate-200 text-xs border border-slate-200">
-                  <thead className="bg-slate-50 font-bold text-[10px] uppercase">
-                    <tr>
-                      <th className="px-2.5 py-1.5 text-left">CFOP</th>
-                      <th className="px-2.5 py-1.5 text-center">Origem</th>
-                      <th className="px-2.5 py-1.5 text-right">Qtd</th>
-                      <th className="px-2.5 py-1.5 text-right">Total Operação</th>
-                      <th className="px-2.5 py-1.5 text-right">Base ICMS</th>
-                      <th className="px-2.5 py-1.5 text-right">Valor ICMS</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono text-[11px]">
-                    {saidas.length > 0 ? saidas.map(i => (
-                      <tr key={i.cfop}>
-                        <td className="px-2.5 py-1 font-bold">{i.cfop}</td>
-                        <td className="px-2.5 py-1 text-center text-indigo-700 font-semibold">{getCfopOriginsLabel(i)}</td>
-                        <td className="px-2.5 py-1 text-right text-slate-600">{i.count}</td>
-                        <td className="px-2.5 py-1 text-right">{formatCurrencyBRL(i.totalOperacao)}</td>
-                        <td className="px-2.5 py-1 text-right text-slate-600">{formatCurrencyBRL(i.baseIcms)}</td>
-                        <td className="px-2.5 py-1 text-right text-emerald-800">{formatCurrencyBRL(i.valorIcms)}</td>
-                      </tr>
-                    )) : (
-                      <tr>
-                        <td colSpan={6} className="px-2.5 py-2 text-center text-slate-400">Nenhuma operação de saída registrada.</td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
+          {renderReport(previewPageIndex)}
         </div>
       </div>
     </FiscalDialog>

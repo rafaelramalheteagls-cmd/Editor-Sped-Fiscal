@@ -5,14 +5,17 @@
  */
 
 import { SpedLine, ValidationIssue } from '../types';
+import { c100Documents, centsText, inspectC100Money } from './c100MonetarySafety';
 import { parseFloatSped, formatFloatSped, formatCurrencyBRL, findUnusedSpedItems } from './spedParser';
-import { validateCnpj, validateCpf, validateChaveNfe, parseSpedDate } from './spedValidationRules';
+import { validateCnpj, validateCpf, validateChaveNfe, isSpedAccessKeyShape, normalizeCnpj, parseSpedDate } from './spedValidationRules';
 import { validateInscricaoEstadual, getUfFromCodMun } from './inscricaoEstadual';
-import { isValidCest, isValidOfficialCest } from './cestCatalog';
 import { PVA_RULES_CATALOG, getPvaRule } from './pvaRulesCatalog';
-import { getUsedParticipants, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, get0150MunicipalityFromHeader, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
-import { SPED_LAYOUT, SPED_FIELD_LIMITS } from './spedLayout';
+import { getUsedParticipants, getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, suggest0150Municipality, getD100ParticipantRelinks, matchesSimplesIcmsRateWarning } from './spedFiscalSync';
+import { canShortenSpedText } from './spedExporter';
+import { getSpedFieldNames, SPED_FIELD_LIMITS } from './spedLayout';
 import { validatePvaLayout } from './pvaLayoutValidator';
+import { get0150LookupCnpj } from './cnpjMunicipio';
+import { checkItemCest, checkParticipantMunicipality, getCestReferencePeriod, isBrazilianParticipant } from './cadastroFiscal';
 import { CFOP_ENERGIA, KEYWORDS_ENERGIA_PARTICIPANTES, KEYWORDS_AGUA_PARTICIPANTES } from './utilityBillsConverter';
 
 export function validateSped(lines: SpedLine[]): ValidationIssue[] {
@@ -52,6 +55,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
   }
 
+  const layoutVersion = regMap.get('0000')?.[0]?.fields[0];
   // 2.1. Validação Geral de Tamanho Máximo de Campos (Regra Oficial PVA: "Tamanho do campo inválido")
   // e Detecção de Caracteres Corrompidos / Mojibake
   for (const line of lines) {
@@ -67,7 +71,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
     const limits = SPED_FIELD_LIMITS[line.reg];
     if (limits) {
-      const fieldNames = SPED_LAYOUT[line.reg] || [];
+      const fieldNames = getSpedFieldNames(line.reg, layoutVersion);
       for (let idx = 0; idx < line.fields.length; idx++) {
         const fieldName = fieldNames[idx] || `CAMPO_${idx + 1}`;
         const val = line.fields[idx] || '';
@@ -88,8 +92,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
               found: val.length,
               fieldName,
             },
-            canFix: true,
-            fixAction: 'fix_field_lengths',
+            ...(canShortenSpedText(line.reg, fieldName) ? { canFix: true, fixAction: 'fix_field_lengths' as const } : {}),
             relatedLines: [line.lineNumber],
           });
         }
@@ -293,22 +296,33 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       });
     }
 
-    // Regra Oficial PVA: Campo obrigatório para contribuintes domiciliados no Brasil
-    const isBrasil = !codPais || codPais === '' || codPais === '1058';
-    if (isBrasil && !/^\d{7}$/.test(codMun)) {
-      const canFix = Boolean(get0150MunicipalityFromHeader(r0150, r0000));
+    // 0150: obrigatoriedade/formato e conferência na edição local da DTB são diagnósticos distintos.
+    const isBrasil = isBrazilianParticipant(codPais);
+    const municipalityStatus = checkParticipantMunicipality(codPais, codMun);
+    if (municipalityStatus !== 'ok') {
+      const suggestion = suggest0150Municipality(r0150, r0000);
+      const suggestionText = suggestion
+        ? ` Sugestão IBGE: ${suggestion.code} (${suggestion.name}/${suggestion.uf}), ${suggestion.source === 'address' ? 'pelo endereço' : 'pelo cadastro do declarante'}.`
+        : '';
+      const guidance = {
+        missing: 'Campo 08 (COD_MUN) obrigatório para participante domiciliado no Brasil.',
+        format: 'Informe um código de município IBGE de sete dígitos; 9999999 é reservado ao exterior.',
+        foreign: 'Para participante no exterior, COD_MUN deve ficar em branco ou conter 9999999.',
+        'not-in-reference': `COD_MUN "${codMun}" não localizado na DTB 2025 do IBGE; confira o cadastro e a tabela do período.`,
+      }[municipalityStatus];
       issues.push({
         id: `0150_MUN_${r0150.lineNumber}`,
-        severity: 'ERRO',
-        code: 'REG-0150-MUN',
+        severity: municipalityStatus === 'not-in-reference' ? 'ADVERTENCIA' : 'ERRO',
+        code: municipalityStatus === 'not-in-reference' ? 'REG-0150-MUN-IBGE' : 'REG-0150-MUN',
         pvaRuleId: 'REGRA_0150_COD_MUN_BRASIL',
-        pvaGuidance: 'Campo obrigatório para contribuintes domiciliados no Brasil.',
+        pvaGuidance: guidance,
         record: '0150',
         line: r0150.lineNumber,
         field: 'COD_MUN',
-        message: `Campo 08 (COD_MUN) obrigatório para contribuintes domiciliados no Brasil no participante [${codPart} - ${nome}].`,
-        canFix,
-        fixAction: canFix ? 'fix_missing_0150_municipios' : undefined,
+        message: `${guidance} Participante [${codPart} - ${nome}].${suggestionText}`,
+        canFix: Boolean(suggestion),
+        canLookupCnpjMunicipality: !suggestion && Boolean(get0150LookupCnpj(r0150)),
+        fixAction: suggestion ? 'fix_missing_0150_municipios' : undefined,
       });
     }
 
@@ -349,6 +363,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   const whitespaceItemLines: number[] = [];
   const VALID_TIPOS_ITEM = ['00', '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '99'];
 
+  const cestPeriod = getCestReferencePeriod(dtIniDecl, dtFinDecl);
+  let reportedCestWithoutReference = false;
   for (const r0200 of r0200List) {
     const codItem = (r0200.fields[0] || '').trim();
     const descrItem = r0200.fields[1] || '';
@@ -380,32 +396,43 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       whitespaceItemLines.push(r0200.lineNumber);
     }
 
-    // Regra Oficial PVA: "O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST."
-    // O preenchimento do CEST é opcional para produtos sem ST. Se informado, DEVE existir na tabela oficial.
-    if (cest) {
-      const cleanCest = cest.replace(/\D/g, '');
-      const isInvalid = !isValidOfficialCest(cleanCest);
-      if (isInvalid) {
+    const ncm = (r0200.fields[6] || '').trim();
+    const cestStatus = checkItemCest(cest, ncm, cestPeriod);
+    if (cestStatus === 'no-reference') {
+      if (!reportedCestWithoutReference) {
+        reportedCestWithoutReference = true;
         issues.push({
-          id: `0200_CEST_${r0200.lineNumber}`,
-          severity: 'ERRO',
-          code: 'REGRA_0200_CEST_INVALIDO',
-          pvaRuleId: 'REGRA_0200_CEST_INVALIDO',
-          pvaGuidance: 'O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Caso a mercadoria não esteja sujeita à substituição tributária (ST), o campo deve ser deixado em branco.',
+          id: 'CEST_REFERENCE_PERIOD',
+          severity: 'ADVERTENCIA',
+          code: 'REG-0200-CEST-PERIODO',
           record: '0200',
-          line: r0200.lineNumber,
           field: '13 - CEST',
-          message: `O valor informado deve existir na Tabela de Código Especificador da Substituição Tributária - CEST. Item [${codItem} - ${descrItem}]: CEST "${cest}".`,
-          difference: {
-            expected: 'Código oficial válido do Convênio ICMS 142/2018 ou campo vazio',
-            found: cest,
-            fieldName: 'CEST',
-          },
-          canFix: true,
-          fixAction: 'fix_invalid_0200_cest',
-          relatedLines: [r0200.lineNumber],
+          message: 'O período informado não está coberto pela referência CEST local (01/01/2026 a 21/12/2026). Consulte a tabela aplicável e valide no PVA.',
         });
       }
+    } else if (cestStatus !== 'ok') {
+      const mismatch = cestStatus === 'ncm-mismatch';
+      const changeInPeriod = cestStatus === 'change-in-period';
+      const guidance = {
+        format: `CEST "${cest}" deve conter exatamente sete dígitos no TXT.`,
+        'not-in-reference': `CEST "${cest}" não consta na referência do Convênio ICMS 142/18 aplicável ao período consultado.`,
+        'change-in-period': `CEST "${cest}" passou a vigorar dentro do período. Confira a data da operação.`,
+        'ncm-mismatch': `CEST "${cest}" e NCM "${ncm}" não correspondem na referência consultada. Confira a classificação e a descrição do produto.`,
+      }[cestStatus];
+      issues.push({
+        id: `0200_CEST_${r0200.lineNumber}`,
+        severity: mismatch || changeInPeriod ? 'ADVERTENCIA' : 'ERRO',
+        code: mismatch ? 'REG-0200-CEST-NCM' : changeInPeriod ? 'REG-0200-CEST-VIGENCIA' : 'REGRA_0200_CEST_INVALIDO',
+        title: mismatch ? 'Conferir correspondência CEST × NCM' : undefined,
+        pvaRuleId: mismatch || changeInPeriod ? undefined : 'REGRA_0200_CEST_INVALIDO',
+        pvaGuidance: guidance,
+        record: '0200',
+        line: r0200.lineNumber,
+        field: '13 - CEST',
+        message: `${guidance} Item [${codItem} - ${descrItem}].`,
+        canFix: false,
+        relatedLines: [r0200.lineNumber],
+      });
     }
   }
 
@@ -464,11 +491,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // ========================================================================
   // 6. VALIDAÇÃO OFICIAL PVA - BLOCO C (DOCUMENTOS FISCAIS DE MERCADORIAS)
   // ========================================================================
-  let currentC100Line: SpedLine | null = null;
-  let currentC170s: SpedLine[] = [];
-  let currentC190s: SpedLine[] = [];
 
-  const validateInvoiceWithPvaRules = (c100: SpedLine, c170List: SpedLine[], c190List: SpedLine[]) => {
+  const validateInvoiceWithPvaRules = (c100: SpedLine, c170List: SpedLine[], c190List: SpedLine[], children: SpedLine[]) => {
     const docNum = c100.fields[6] || `Linha ${c100.lineNumber}`;
     const indOper = c100.fields[0] || '';
     const codMod = c100.fields[3] || '';
@@ -486,8 +510,21 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     // Ignora notas canceladas ou inutilizadas para regras de somatórios
     if (['02', '03', '04', '05'].includes(codSit)) return;
 
+    const money = inspectC100Money(c100, c170List, c190List, children);
+    if (money.reason) {
+      const display = (cents?: number) => cents === undefined ? 'ausente/inválido' : centsText(cents);
+      const total = (rows: SpedLine[], cents?: number) => rows.length ? display(cents) : 'sem registros';
+      issues.push({
+        id: `C100_MONEY_REVIEW_${c100.lineNumber}`, code: 'REG-C100-REVISAO-MONETARIA', severity: 'ADVERTENCIA',
+        record: 'C100', field: 'VL_DOC / VL_MERC / VL_ITEM / VL_OPR', line: c100.lineNumber,
+        title: 'Conferir valores da nota no XML',
+        message: `NF #${docNum}: ${money.reason} C100 VL_DOC: ${display(money.doc)}; VL_MERC: ${display(money.goods)}; soma C170 VL_ITEM: ${total(c170List, money.gross)}; soma C190 VL_OPR: ${total(c190List, money.operations)}. Confira o XML ou o documento fiscal original; os valores não foram escolhidos automaticamente.`,
+        canFix: false, relatedLines: [c100.lineNumber, ...c170List.map(l => l.lineNumber), ...c190List.map(l => l.lineNumber)],
+      });
+    }
+
     // Chave de acesso SEFAZ
-    if (chvNfe && chvNfe.length === 44) {
+    if (chvNfe) {
       if (!validateChaveNfe(chvNfe)) {
         issues.push({
           id: `C100_CHV_${c100.lineNumber}`,
@@ -506,7 +543,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     // REGRA_VL_MERC_C170 (PVA): C100.VL_MERC >= Σ(C170.VL_ITEM)
     if (c170List.length > 0 && !(codMod === '55' && c100.fields[1] === '0')) {
       const sumVlItem = c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[5]), 0);
-      if (vlMerc - sumVlItem < -0.05) {
+      if (Math.round(sumVlItem * 100) - Math.round(vlMerc * 100) > 5) {
         const rule = getPvaRule('REGRA_VL_MERC_C170');
         issues.push({
           id: `PVA_REGRA_VL_MERC_C170_${c100.lineNumber}`,
@@ -519,14 +556,14 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_MERC_C170',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlItem, found: vlMerc, fieldName: 'VL_MERC' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VALIDA_DESC_DOC_ITEM (PVA): C100.VL_DESC == Σ(C170.VL_DESC)
       const sumVlDesc = c170List.reduce((acc, l) => acc + parseFloatSped(l.fields[6]), 0);
-      if (Math.abs(vlDesc - sumVlDesc) > 0.05) {
+      if (Math.abs(Math.round(vlDesc * 100) - Math.round(sumVlDesc * 100)) > 5) {
         const rule = getPvaRule('REGRA_VALIDA_DESC_DOC_ITEM');
         issues.push({
           id: `PVA_REGRA_VALIDA_DESC_DOC_ITEM_${c100.lineNumber}`,
@@ -539,8 +576,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VALIDA_DESC_DOC_ITEM',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlDesc, found: vlDesc, fieldName: 'VL_DESC' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
@@ -604,8 +641,6 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c170.lineNumber,
             field: 'VL_ICMS',
             message: `Item #${itemNum} da NF #${docNum} com CST 060 (ST cobrada anteriormente) não pode ter destaque de ICMS.`,
-            canFix: true,
-            fixAction: 'fix_c100_structure',
           });
         }
       }
@@ -635,8 +670,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             message: `Duplicidade de ocorrência da chave CST_ICMS (${cst}), CFOP (${cfop}), ALIQ_ICMS (${aliq}) na NF #${docNum}.`,
             pvaRuleId: 'REGRA_C190_DUPLICIDADE_CHAVE',
             pvaGuidance: rule?.guidance || 'No mesmo documento fiscal (C100), não podem existir dois registros C190 com a mesma combinação de CST, CFOP e Alíquota de ICMS.',
-            canFix: true,
-            fixAction: 'consolidate_c190_duplicates',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'consolidate_c190_duplicates',
             relatedLines: [firstOccur.lineNumber, c190.lineNumber],
           });
         } else {
@@ -652,7 +687,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
       const sumVlIpi = c190List.reduce((acc, l) => acc + parseFloatSped(l.fields[9]), 0);
 
       // Total da operação C190 vs VL_DOC (REGRA_C190_SOMA_VL_OPR)
-      if (Math.abs(sumVlOpr - vlDoc) > 0.05) {
+      if (money.operations !== undefined && money.doc !== undefined && money.operations !== money.doc) {
         const rule = getPvaRule('REGRA_C190_SOMA_VL_OPR');
         issues.push({
           id: `C100_DIFF_DOC_${c100.lineNumber}`,
@@ -664,15 +699,15 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           message: `Soma de VL_OPR nos registros C190 (${formatCurrencyBRL(sumVlOpr)}) difere de VL_DOC no C100 (${formatCurrencyBRL(vlDoc)}) na NF #${docNum}.`,
           pvaRuleId: 'REGRA_C190_SOMA_VL_OPR',
           pvaGuidance: rule?.guidance,
-          canFix: true,
-          fixAction: 'fix_c190_vl_opr_balance',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'fix_c190_vl_opr_balance',
           difference: { expected: vlDoc, found: sumVlOpr, fieldName: 'VL_OPR' },
           relatedLines: [c100.lineNumber, ...c190List.map(l => l.lineNumber)],
         });
       }
 
       // REGRA_VL_BC_ICMS_ANALIT (PVA): C100.VL_BC_ICMS == Σ(C190.VL_BC_ICMS)
-      if (Math.abs(sumBcIcms - vlBcIcms) > 0.05) {
+      if (Math.abs(Math.round(sumBcIcms * 100) - Math.round(vlBcIcms * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_BC_ICMS_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_BC_ICMS_ANALIT_${c100.lineNumber}`,
@@ -685,13 +720,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_BC_ICMS_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumBcIcms, found: vlBcIcms, fieldName: 'VL_BC_ICMS' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_ICMS_ANALIT (PVA): C100.VL_ICMS == Σ(C190.VL_ICMS)
-      if (Math.abs(sumVlIcms - vlIcms) > 0.05) {
+      if (Math.abs(Math.round(sumVlIcms * 100) - Math.round(vlIcms * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_ICMS_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_ICMS_ANALIT_${c100.lineNumber}`,
@@ -704,13 +739,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_ICMS_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIcms, found: vlIcms, fieldName: 'VL_ICMS' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_BC_ICMS_ST_ANALIT (PVA)
-      if (Math.abs(sumBcIcmsSt - vlBcIcmsSt) > 0.05) {
+      if (Math.abs(Math.round(sumBcIcmsSt * 100) - Math.round(vlBcIcmsSt * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_BC_ICMS_ST_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_BC_ICMS_ST_ANALIT_${c100.lineNumber}`,
@@ -723,13 +758,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_BC_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumBcIcmsSt, found: vlBcIcmsSt, fieldName: 'VL_BC_ICMS_ST' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_ICMS_ST_ANALIT (PVA)
-      if (Math.abs(sumVlIcmsSt - vlIcmsSt) > 0.05) {
+      if (Math.abs(Math.round(sumVlIcmsSt * 100) - Math.round(vlIcmsSt * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_ICMS_ST_ANALIT');
         issues.push({
           id: `PVA_REGRA_VL_ICMS_ST_ANALIT_${c100.lineNumber}`,
@@ -742,13 +777,13 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_ICMS_ST_ANALIT',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIcmsSt, found: vlIcmsSt, fieldName: 'VL_ICMS_ST' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
       // REGRA_VL_IPI_C190 (PVA)
-      if (Math.abs(sumVlIpi - vlIpi) > 0.05) {
+      if (Math.abs(Math.round(sumVlIpi * 100) - Math.round(vlIpi * 100)) > 5) {
         const rule = getPvaRule('REGRA_VL_IPI_C190');
         issues.push({
           id: `PVA_REGRA_VL_IPI_C190_${c100.lineNumber}`,
@@ -761,8 +796,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
           pvaRuleId: 'REGRA_VL_IPI_C190',
           pvaGuidance: rule?.guidance,
           difference: { expected: sumVlIpi, found: vlIpi, fieldName: 'VL_IPI' },
-          canFix: true,
-          fixAction: 'sync_c100_totals',
+          canFix: !money.reason,
+          fixAction: money.reason ? undefined : 'sync_c100_totals',
         });
       }
 
@@ -805,8 +840,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c170.lineNumber,
             field: '14 - ALIQ_ICMS',
             message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Item [${numItem}] com CST ${cst}.`,
-            canFix: true,
-            fixAction: 'normalize_simples_cst102',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'normalize_simples_cst102',
           });
         }
       }
@@ -828,8 +863,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
             line: c190.lineNumber,
             field: '04 - ALIQ_ICMS',
             message: `Contribuintes optantes pelo Simples Nacional devem desconsiderar essa advertência. Se o campo IND_OPER do registro C100 for igual a 0(zero) e se os dois últimos caracteres do CST_ICMS forem 02 ou 15, o campo ALIQ_ICMS deve ser maior que 0 (zero). Registro C190 com CST ${cst}.`,
-            canFix: true,
-            fixAction: 'normalize_simples_cst102',
+            canFix: !money.reason,
+            fixAction: money.reason ? undefined : 'normalize_simples_cst102',
           });
         }
       }
@@ -873,32 +908,8 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.reg === 'C100') {
-      if (currentC100Line) {
-        validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-      }
-      currentC100Line = line;
-      currentC170s = [];
-      currentC190s = [];
-    } else if (line.reg === 'C170') {
-      currentC170s.push(line);
-    } else if (line.reg === 'C190') {
-      currentC190s.push(line);
-    } else if (['C500', 'D100', 'D500', 'D700', 'D750', 'E001', 'C001'].includes(line.reg)) {
-      if (currentC100Line) {
-        validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-        currentC100Line = null;
-        currentC170s = [];
-        currentC190s = [];
-      }
-    }
-  }
-
-  if (currentC100Line) {
-    validateInvoiceWithPvaRules(currentC100Line, currentC170s, currentC190s);
-  }
+  for (const { header, items, analytics, children } of c100Documents(lines))
+    validateInvoiceWithPvaRules(header, items, analytics, children);
 
   // 6.4.1. Validação de Sequência Hierárquica no Bloco C (PVA: C001 -> C100 -> C300/C400 -> C500 -> C600..C800 -> C990)
   let foundC500InBlockC = false;
@@ -970,10 +981,10 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
     }
 
     // Regra Oficial PVA: O CNPJ/CPF da chave do documento eletrônico não confere com o CNPJ/CPF do participante informado.
-    if (/^\d{44}$/.test(chvCte) && rD100.fields[1]?.trim() === '1') {
+    if (isSpedAccessKeyShape(chvCte) && rD100.fields[1]?.trim() === '1') {
       const cnpjChave = chvCte.substring(6, 20);
       const partInfo = participantMap.get(codPart);
-      const cnpjPart = partInfo?.cnpj?.replace(/[^\d]/g, '') || '';
+      const cnpjPart = normalizeCnpj(partInfo?.cnpj ?? '') || (/^\d{11}$/.test(partInfo?.cpf ?? '') ? partInfo!.cpf!.padStart(14, '0') : '');
 
       if (cnpjChave !== cnpjPart) {
         const canFix = participantRelinks.has(rD100.id);
@@ -1256,6 +1267,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   // 7. VALIDAÇÃO OFICIAL PVA - BLOCO E (APURAÇÃO DO ICMS OPERAÇÕES PRÓPRIAS)
   // ========================================================================
   const rE100List = regMap.get('E100') || [];
+  const unsupportedAssessment = getUnsupportedFiscalLayoutNotice(lines);
   const rE110List = regMap.get('E110') || [];
   const rE111List = regMap.get('E111') || [];
   const rE116List = regMap.get('E116') || [];
@@ -1350,7 +1362,7 @@ export function validateSped(lines: SpedLine[]): ValidationIssue[] {
   }
 
   // Validação dos registros E110
-  for (const rE110 of rE110List) {
+  for (const rE110 of unsupportedAssessment ? [] : rE110List) {
     const vlTotDebitos = parseFloatSped(rE110.fields[0]);
     const vlAjDebitos = parseFloatSped(rE110.fields[1]);
     const vlTotAjDebitos = parseFloatSped(rE110.fields[2]);

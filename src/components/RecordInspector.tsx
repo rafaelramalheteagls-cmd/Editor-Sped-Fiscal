@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
-import { SPED_FIELD_LIMITS, SPED_LAYOUT } from '../lib/spedLayout';
+import { SPED_FIELD_LIMITS, getSpedFieldNames } from '../lib/spedLayout';
 import { getCstInfo } from '../lib/cstDatabase';
 import { getSpedFieldStructureError } from '../lib/spedParser';
 import type { SpedLine } from '../types';
@@ -7,17 +7,18 @@ import type { SpedLine } from '../types';
 interface RecordInspectorProps {
   line: SpedLine;
   fieldIndex?: number;
+  layoutVersion?: string;
   onSave: (id: number, fieldIndex: number, value: string) => void;
   onDeselect: () => void;
 }
 
-export function RecordInspector({ line, fieldIndex, onSave, onDeselect }: RecordInspectorProps) {
+export function RecordInspector({ line, fieldIndex, layoutVersion, onSave, onDeselect }: RecordInspectorProps) {
   const [editing, setEditing] = useState(fieldIndex);
   const [draft, setDraft] = useState(fieldIndex === undefined ? '' : (line.fields[fieldIndex] ?? ''));
   const [pasteError, setPasteError] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
   const errorId = useId();
-  const layout = SPED_LAYOUT[line.reg] ?? [];
+  const layout = getSpedFieldNames(line.reg, layoutVersion);
   const fieldCount = Math.max(line.fields.length, layout.length);
   const editingField = editing === undefined ? '' : layout[editing] ?? 'Campo ' + (editing + 1);
   const limit = SPED_FIELD_LIMITS[line.reg]?.[editingField];

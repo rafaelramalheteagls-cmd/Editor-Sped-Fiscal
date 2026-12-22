@@ -1,5 +1,5 @@
 /**
- * Validador de leiaute baseado no catálogo do PVA (leiaute 020).
+ * Validador de leiaute baseado no catálogo estrutural versionado (020 e 021).
  *
  * Confere o que o PVA verifica antes das regras de soma: registros conhecidos, quantidade de campos,
  * hierarquia e ordem, ocorrências, registros obrigatórios, IND_MOV, duplicidade pela chave do registro,
@@ -10,35 +10,9 @@
  */
 
 import type { SpedLine, ValidationIssue } from '../types';
-import layout from './pvaLayout.json';
-import { validateCnpj, validateCpf } from './spedValidationRules';
-import { SPED_FIELD_LIMITS } from './spedLayout';
-
-interface LayoutField {
-  id: string;
-  label: string;
-  type: 'N' | 'C' | 'D';
-  size?: number;
-  exact?: boolean;
-  decimals?: number;
-  required?: true | 'entrada' | 'saida';
-  values?: string[];
-  source?: string;
-  rules?: string[];
-}
-
-interface LayoutRecord {
-  id: string;
-  label: string;
-  order: number;
-  level: number;
-  parent: string | null;
-  occurrence: number;
-  required: boolean;
-  key: string[];
-  conditional: boolean;
-  fields: LayoutField[];
-}
+import { getPvaRecords, SUPPORTED_LAYOUTS, BENEFICIO_CONDITIONAL, type LayoutRecord } from './pvaCatalog';
+import { isSpedAccessKeyShape, validateCnpj, validateCpf } from './spedValidationRules';
+import { SPED_FIELD_LIMITS, getSpedFieldNames } from './spedLayout';
 
 interface Node {
   def: LayoutRecord;
@@ -49,11 +23,10 @@ interface Node {
   keys?: Map<string, Map<string, number>>;
 }
 
-const RECORDS = new Map((layout.records as unknown as LayoutRecord[]).map(record => [record.id, record]));
-export const PVA_LAYOUT_VERSIONS: string[] = layout.versions;
+export const PVA_LAYOUT_VERSIONS = [...SUPPORTED_LAYOUTS];
 
 const CHILDREN = new Map<string, LayoutRecord[]>();
-for (const record of RECORDS.values()) {
+for (const record of getPvaRecords('020')!.values()) {
   const parent = record.parent ?? (record.level === 1 ? '0000' : null);
   if (!parent) continue;
   CHILDREN.set(parent, [...(CHILDREN.get(parent) ?? []), record]);
@@ -130,7 +103,8 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
   if (!opening) return issues;
 
   const codVer = opening.fields[0]?.trim() ?? '';
-  if (!PVA_LAYOUT_VERSIONS.includes(codVer)) {
+  const RECORDS = getPvaRecords(codVer);
+  if (!RECORDS) {
     issues.push({
       id: 'LEIAUTE_VERSAO',
       severity: 'INFO',
@@ -143,6 +117,15 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
     return issues;
   }
 
+  if (codVer === '021') {
+    issues.push({ id: 'LEIAUTE_021_ESCOPO', severity: 'INFO', code: 'LEIAUTE-ESCOPO', record: '0000',
+      field: 'COD_VER', line: opening.lineNumber, message: 'Leiaute 021: conferência estrutural pela NT 2026.001 e pelo Guia Prático 3.2.5. A conferência do editor não substitui as regras de apuração e a validação no PVA oficial.' });
+    const final = dateKey(opening.fields[3] ?? '');
+    if (final && (final < 20270101 || final > 20271231)) {
+      issues.push({ id: 'LEIAUTE_021_VIGENCIA', severity: 'ERRO', code: 'LEIAUTE-VIGENCIA', record: '0000',
+        field: 'COD_VER', line: opening.lineNumber, message: 'O leiaute 021 se aplica a períodos encerrados entre 01/01/2027 e 31/12/2027 (NT 2026.001).' });
+    }
+  }
   const counters = new Map<string, number>();
   const add = (issue: Omit<ValidationIssue, 'id' | 'severity'> & { severity?: ValidationIssue['severity'] }) => {
     const kind = `${issue.code}|${issue.pvaRuleId ?? ''}|${issue.record}|${issue.field ?? ''}`;
@@ -194,6 +177,15 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
       continue;
     }
 
+    // Guia 3.2.5: no leiaute 021 as notas de crédito com situação 09/10 invertem o fluxo usual.
+    if (codVer === '021' && def.id === 'C100' && ['09', '10'].includes(fieldValue(def, line, 'COD_SIT') ?? '')) {
+      const emitter = fieldValue(def, line, 'IND_EMIT');
+      const operation = fieldValue(def, line, 'IND_OPER');
+      if ((emitter === '0' || emitter === '1') && operation !== emitter) {
+        add({ code: 'LEIAUTE-REGRA', record: def.id, field: 'IND_OPER', line: line.lineNumber,
+          message: 'Para COD_SIT 09/10, nota própria é entrada e nota de terceiro é saída (Guia Prático 3.2.5, C100).' });
+      }
+    }
     // Quantidade de campos: se não confere, os campos seguintes ficam deslocados e não são conferidos um a um.
     const fieldCountOk = line.fields.length === def.fields.length;
     if (!fieldCountOk) {
@@ -279,7 +271,10 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
         const required = field.required === true
           || (field.required === 'entrada' && operation === '0')
           || (field.required === 'saida' && operation === '1');
-        if (required && enforceRequired) {
+        const beneficioRequired = codVer === '021' && field.id === 'IND_BENEFICIO' &&
+          (field.required === true || (BENEFICIO_CONDITIONAL.has(def.id)
+            && /^[A-Z]{2}[0-8]/.test(fieldValue(def, line, 'COD_AJ') ?? '')));
+        if ((required && enforceRequired) || beneficioRequired) {
           add({ ...at, code: 'LEIAUTE-OBRIGATORIO', message: `Campo obrigatório não informado: ${name} do registro ${def.id}.` });
         }
         continue;
@@ -306,7 +301,7 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
       }
 
       if (field.size && !field.decimals) {
-        const limitedElsewhere = SPED_FIELD_LIMITS[def.id]?.[field.id] !== undefined;
+        const limitedElsewhere = SPED_FIELD_LIMITS[def.id]?.[getSpedFieldNames(def.id, codVer)[index]] !== undefined;
         if (field.exact && value.length !== field.size && !(limitedElsewhere && value.length > field.size)) {
           add({ ...at, code: 'LEIAUTE-TAMANHO', message: `${name} deve ter exatamente ${field.size} caracteres; tem ${value.length}: "${value}".` });
         } else if (!field.exact && value.length > field.size && !limitedElsewhere) {
@@ -369,7 +364,7 @@ export function validatePvaLayout(lines: SpedLine[]): ValidationIssue[] {
     if (def.id === 'C100') {
       const key = fieldValue(def, line, 'CHV_NFE') ?? '';
       const model = fieldValue(def, line, 'COD_MOD');
-      if (/^\d{44}$/.test(key) && (model === '55' || model === '65') && key.slice(20, 22) === model) {
+      if (isSpedAccessKeyShape(key) && (model === '55' || model === '65') && key.slice(20, 22) === model) {
         const keyIssuer = key.slice(6, 20);
         const emission = fieldValue(def, line, 'IND_EMIT');
         const at = { record: def.id, field: 'CHV_NFE', line: line.lineNumber };

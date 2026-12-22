@@ -56,3 +56,10 @@ test('a exportação em Windows-1252 não altera o texto', () => {
   const bytes = encodeSpedToWindows1252(source);
   assert.equal(new TextDecoder('windows-1252').decode(bytes), '|0150|Devolu  o|AÃ§O|\r\n');
 });
+
+test('relata reparos na linha física correta com separadores mistos e preserva cada separador', () => {
+  const before = 'PRIMEIRA\rSEGUNDA\r\nConciliaÃ§Ã£o\nQUARTA';
+  const result = repairSpedText(before);
+  assert.equal(result.text, 'PRIMEIRA\rSEGUNDA\r\nConciliação\nQUARTA');
+  assert.deepEqual(result.repairs, [{line: 3, before: 'ConciliaÃ§Ã£o', after: 'Conciliação'}]);
+});

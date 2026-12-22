@@ -3,13 +3,69 @@
  * e integrador nos registros do Bloco D do SPED Fiscal.
  */
 
-import { CteData, CteIcmsMode, SpedLine } from '../types';
+import { CteAuthorization, CteData, CteIcmsMode, SpedLine } from '../types';
 import { formatFloatSped } from './spedParser';
+import { getPvaRecords, SPED_DESCENDANTS } from './pvaCatalog';
 import { SPED_LAYOUT } from './spedLayout';
-import { parseSpedDate } from './spedValidationRules';
-import { hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, syncE110WithAnaliticos } from './spedFiscalSync';
+import { normalizeCnpj, parseSpedDate } from './spedValidationRules';
+import { getUnsupportedFiscalLayoutNotice, hasMultipleIcmsAssessments, MULTIPLE_ICMS_ASSESSMENTS_NOTICE, syncE110WithAnaliticos } from './spedFiscalSync';
 
 const d100KeyIndex = SPED_LAYOUT.D100.indexOf('CHV_CTE');
+
+// Letters are confined to the CNPJ base; the series, model, number and DV stay numeric.
+function assertSupportedCte(key: string, type: string, xmlModel?: string) {
+  if (!/^\d{6}[A-Z0-9]{12}\d{26}$/.test(key)) {
+    throw new Error('A chave de acesso do CT-e deve ter 44 posições; apenas a base do CNPJ admite letras.');
+  }
+  if (key.slice(20, 22) !== '57' || (xmlModel !== undefined && xmlModel !== '57')) {
+    throw new Error('A importação suporta somente o modelo 57 (CT-e).');
+  }
+  if (type !== '0') {
+    throw new Error('A importação suporta somente CT-e normal (tpCTe=0). Tipo ausente, complementar, de anulação ou substituto não pode ser lançado como normal.');
+  }
+}
+
+const CTE_NS = 'http://www.portalfiscal.inf.br/cte';
+
+function child(parent: Element | undefined, name: string): Element | undefined {
+  const matches = Array.from(parent?.children ?? [])
+    .filter(element => element.namespaceURI === CTE_NS && element.localName === name);
+  if (matches.length > 1) throw new Error(`XML ambíguo: o elemento ${name} aparece mais de uma vez em ${parent?.localName}.`);
+  return matches[0];
+}
+function requiredChild(parent: Element, name: string): Element {
+  const found = child(parent, name);
+  if (!found) throw new Error(`XML processado incompleto: falta ${name} em ${parent.localName}.`);
+  return found;
+}
+function getTagValue(tag: string, context?: Element): string {
+  const element = child(context, tag);
+  if (element?.childElementCount) throw new Error(`XML inválido: o campo ${tag} não é um valor simples.`);
+  return element?.textContent?.trim() ?? '';
+}
+
+// MOC CT-e 4.00 §§4.2.3, 4.5.6 e 7.5. Somente coerência local dos campos.
+function assertLocalAuthorization(key: string, auth?: CteAuthorization) {
+  if (!auth) throw new Error('Para importar, é obrigatório o XML processado com protocolo de autorização.');
+  if (auth.documentEnvironment === '2' || auth.protocolEnvironment === '2') {
+    throw new Error('CT-e ou protocolo de homologação (tpAmb=2): não pode ser integrado como documento fiscal.');
+  }
+  if (auth.documentEnvironment !== '1' || auth.protocolEnvironment !== '1') {
+    throw new Error('O CT-e e o protocolo devem indicar ambiente de produção (tpAmb=1).');
+  }
+  if (auth.status !== '100') throw new Error(`O protocolo não indica autorização de uso do CT-e (cStat=${auth.status || 'ausente'}; esperado 100).`);
+  if (auth.protocolKey !== key) throw new Error('A chave de acesso do protocolo (chCTe) não confere com a chave do CT-e.');
+  if (!/^\d{15}$/.test(auth.protocolNumber) || /^0+$/.test(auth.protocolNumber)) {
+    throw new Error('O número de protocolo de autorização (nProt) está ausente ou inválido.');
+  }
+}
+
+function carrierForKey(key: string, rawCnpj: string): string {
+  const cnpj = normalizeCnpj(rawCnpj);
+  if (!cnpj) throw new Error('O CNPJ da transportadora no CT-e deve ter 14 posições válidas.');
+  if (cnpj !== key.slice(6, 20)) throw new Error('O CNPJ da transportadora não confere com a chave de acesso do CT-e.');
+  return cnpj;
+}
 
 /**
  * Faz o parsing de string XML do CT-e 3.00 ou 4.00
@@ -23,20 +79,51 @@ export function parseCteXml(xmlText: string): CteData {
     throw new Error('Arquivo XML inválido ou corrompido.');
   }
 
-  const child = (parent: Element | undefined, name: string) =>
-    Array.from(parent?.children ?? []).find(element => element.localName === name);
-  const getTagValue = (tagName: string, context?: Element): string => child(context, tagName)?.textContent?.trim() ?? '';
-  const taxIdOf = (element?: Element) => getTagValue('CNPJ', element) || getTagValue('CPF', element);
-
-  const infCte = xmlDoc.getElementsByTagNameNS('*', 'infCte')[0];
-  let chvCte = '';
-  if (infCte && infCte.getAttribute('Id')) {
-    chvCte = (infCte.getAttribute('Id') || '').replace(/^CTe/, '').trim();
+  const root = xmlDoc.documentElement;
+  if (root.localName !== 'cteProc' || root.namespaceURI !== CTE_NS) {
+    throw new Error('Selecione o XML processado do CT-e (cteProc), com o protocolo de autorização. XML avulso, consulta ou evento não pode ser integrado.');
   }
-  if (!/^\d{44}$/.test(chvCte)) throw new Error('O XML não contém uma chave de acesso de CT-e com 44 dígitos.');
-
-  const ide = child(infCte, 'ide');
-  const emit = child(infCte, 'emit');
+  const document = requiredChild(root, 'CTe');
+  const protocol = requiredChild(root, 'protCTe');
+  if (root.children.length !== 2) throw new Error('O XML processado deve conter apenas um CT-e e seu protocolo; não integre lotes ou eventos como CT-e normal.');
+  const infCte = requiredChild(document, 'infCte');
+  const infProt = requiredChild(protocol, 'infProt');
+  const version = root.getAttribute('versao');
+  if (!version || version !== infCte.getAttribute('versao') || version !== protocol.getAttribute('versao')) {
+    throw new Error('As versões do CT-e, do XML processado e do protocolo estão ausentes ou não conferem.');
+  }
+  const id = infCte.getAttribute('Id') ?? '';
+  if (!id.startsWith('CTe')) throw new Error('O identificador infCte.Id deve conter CTe seguido da chave de acesso.');
+  const chvCte = id.slice(3);
+  const ide = requiredChild(infCte, 'ide');
+  const tpCTe = getTagValue('tpCTe', ide);
+  assertSupportedCte(chvCte, tpCTe, getTagValue('mod', ide));
+  const authorization = {
+    documentEnvironment: getTagValue('tpAmb', ide),
+    protocolEnvironment: getTagValue('tpAmb', infProt),
+    status: getTagValue('cStat', infProt),
+    protocolKey: getTagValue('chCTe', infProt),
+    protocolNumber: getTagValue('nProt', infProt),
+  };
+  assertLocalAuthorization(chvCte, authorization);
+  // MOC CT-e 4.00 §4.2.3 PR04: Id é facultativo; com assinatura do
+  // protocolo, o prefixo é ID. Sem assinatura, alguns autorizadores preenchem
+  // CTe + nProt. Aceite somente identificadores que correspondam ao nProt.
+  // A presença de Signature não autentica a assinatura digital.
+  const protocolId = infProt.getAttribute('Id');
+  const protocolHasSignature = protocol.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#', 'Signature').length > 0;
+  const officialId = 'ID' + authorization.protocolNumber;
+  const compatibleUnsignedId = 'CTe' + authorization.protocolNumber;
+  if (protocolHasSignature ? protocolId !== officialId
+    : protocolId !== null && protocolId !== officialId && protocolId !== compatibleUnsignedId) {
+    throw new Error('O identificador infProt.Id não confere com o número de protocolo (nProt) ou com a estrutura de assinatura do protocolo.');
+  }
+  if (!getTagValue('verAplic', infProt) || !getTagValue('dhRecbto', infProt) || !getTagValue('xMotivo', infProt)) {
+    throw new Error('Protocolo incompleto: confira a identificação da aplicação, a data de processamento e o motivo (verAplic, dhRecbto e xMotivo).');
+  }
+  const taxIdOf = (element?: Element) => getTagValue('CNPJ', element) || getTagValue('CPF', element);
+  const emit = requiredChild(infCte, 'emit');
+  const emitCnpj = carrierForKey(chvCte, getTagValue('CNPJ', emit));
   const dest = child(infCte, 'dest');
   const vPrestEl = child(infCte, 'vPrest');
   const toma3 = child(ide, 'toma3');
@@ -60,11 +147,11 @@ export function parseCteXml(xmlText: string): CteData {
     throw new Error('O XML não contém um valor válido para a prestação do CT-e.');
   }
 
-  const icmsXml = Array.from(infCte.getElementsByTagName('*')).find(element => element.localName === 'ICMS' && element.parentElement?.localName === 'imp');
+  const icmsXml = child(child(infCte, 'imp'), 'ICMS');
   const groups = Array.from(icmsXml?.children ?? []);
-  const group = groups.length === 1 ? groups[0] : undefined;
+  const group = groups.length === 1 && groups[0].namespaceURI === CTE_NS ? groups[0] : undefined;
   const icmsField = (name: string): string =>
-    Array.from(group?.children ?? []).find(element => element.localName === name)?.textContent?.trim() ?? '';
+    getTagValue(name, group);
   const taxNumber = (name: string): number | undefined => {
     const value = icmsField(name);
     const parsed = Number(value);
@@ -78,7 +165,6 @@ export function parseCteXml(xmlText: string): CteData {
     tax: taxNumber('vICMS'),
   } : undefined;
 
-  const emitCnpj = taxIdOf(emit);
   const emitIe = getTagValue('IE', emit);
   const emitNome = getTagValue('xNome', emit);
   const enderEmit = child(emit, 'enderEmit');
@@ -102,6 +188,9 @@ export function parseCteXml(xmlText: string): CteData {
   const destNome = getTagValue('xNome', dest);
 
   return {
+    demonstration: getTagValue('verAplic', infProt) === 'EDITOR_SPED_EXEMPLO',
+    authorization,
+    tpCTe,
     chvCte,
     nCT,
     serie,
@@ -158,6 +247,8 @@ function validateCteForSped(lines: SpedLine[], cte: CteData, serviceDate: string
 }
 
 export function getCteIcmsAssessmentNotice(lines: SpedLine[]): string | undefined {
+  const layoutNotice = getUnsupportedFiscalLayoutNotice(lines);
+  if (layoutNotice) return layoutNotice;
   if (!lines.some(line => line.reg === 'E110')) return 'O SPED está sem registro E110. Confira a apuração do ICMS após integrar o CT-e.';
   if (hasMultipleIcmsAssessments(lines)) return MULTIPLE_ICMS_ASSESSMENTS_NOTICE;
 }
@@ -175,9 +266,15 @@ export function integrateCteIntoSped(
   cte: CteData,
   icmsMode?: CteIcmsMode,
   serviceDate = cte.dhEmi,
+  targetIsExample = false,
 ): { updatedLines: SpedLine[]; message: string } {
+  if (cte.demonstration && !targetIsExample) {
+    throw new Error('O CT-e fictício só pode ser integrado ao SPED de exemplo carregado pelo próprio editor.');
+  }
   const accessKey = cte.chvCte.trim();
-  if (!/^\d{44}$/.test(accessKey)) throw new Error('A chave de acesso do CT-e deve ter 44 dígitos.');
+  assertSupportedCte(accessKey, cte.tpCTe);
+  assertLocalAuthorization(accessKey, cte.authorization);
+  const carrierCnpj = carrierForKey(accessKey, cte.emit.cnpj);
   const existing = lines.find(line => line.reg === 'D100'
     && line.fields[d100KeyIndex]?.replace(/[\s.-]/g, '') === accessKey);
   if (existing) throw new Error('Este CT-e já consta no SPED no registro D100 da linha ' + existing.lineNumber + '.');
@@ -196,9 +293,6 @@ export function integrateCteIntoSped(
   const newLines = [...lines];
   let nextId = lines.reduce((max, line) => Math.max(max, line.id), 0) + 1;
 
-  const carrierCnpj = cte.emit.cnpj.replace(/[\s./-]/g, '');
-  if (!/^\d{14}$/.test(carrierCnpj)) throw new Error('O CNPJ da transportadora no CT-e deve ter 14 dígitos.');
-
   const participants = lines.filter(line => line.reg === '0150');
   const usedCodes = new Map<string, number>();
   for (const participant of participants) {
@@ -207,7 +301,7 @@ export function integrateCteIntoSped(
   }
   const existing0150 = participants.find(line =>
     line.fields[0]?.trim() && usedCodes.get(line.fields[0].trim()) === 1
-    && line.fields[3]?.replace(/[\s./-]/g, '') === carrierCnpj
+    && normalizeCnpj(line.fields[3] ?? '') === carrierCnpj
   );
 
   let finalCodPart = existing0150?.fields[0] || `TR_${carrierCnpj.slice(-8)}`;
@@ -217,7 +311,7 @@ export function integrateCteIntoSped(
     for (let suffix = 2; usedCodes.has(finalCodPart); suffix++) {
       finalCodPart = `${fullCode}_${suffix}`;
     }
-    // Inserir registro 0150 antes de 0190/0200/0990
+    // Não separar 0150/0175 nem colocar o cadastro depois de outras famílias do bloco 0.
     const fields0150 = [
       finalCodPart,
       cte.emit.xNome,
@@ -233,7 +327,10 @@ export function integrateCteIntoSped(
       cte.emit.xBairro,
     ];
 
-    const insertIdx = newLines.findIndex(l => ['0190', '0200', '0990', 'C001'].includes(l.reg));
+    const catalog = getPvaRecords('020')!; // A ordem de registros é comum ao 020 e ao 021.
+    const order0150 = catalog.get('0150')!.order;
+    const insertIdx = newLines.findIndex(l => !l.reg.startsWith('0')
+      || ((catalog.get(l.reg)?.order ?? -1) > order0150 && !SPED_DESCENDANTS.get('0150')!.has(l.reg)));
     const targetIdx = insertIdx !== -1 ? insertIdx : newLines.length;
 
     const new0150: SpedLine = {
@@ -293,7 +390,7 @@ export function integrateCteIntoSped(
     accessKey,
     dtDoc,
     dtAp,
-    '0',
+    cte.tpCTe,
     '',
     formatFloatSped(cte.vPrest),
     '0,00',
@@ -335,7 +432,15 @@ export function integrateCteIntoSped(
     parentDoc: cte.nCT,
   };
 
-  // Se Bloco D existe, insere antes de D990
+  // Um bloco incompleto/fragmentado não tem fronteira segura para a nova família.
+  const dRows = newLines.filter(line => line.reg.startsWith('D'));
+  const dEndIdx = newLines.findIndex(line => line.reg === 'D990');
+  if (dRows.length && (dRows[0].reg !== 'D001' || dRows[dRows.length - 1].reg !== 'D990'
+    || dRows.length !== dEndIdx - d001Idx + 1
+    || dRows.slice(1, -1).some(line => line.reg === 'D001' || line.reg === 'D990'))) {
+    throw new Error('Bloco D incompleto ou dividido. Confira a abertura D001 e o encerramento D990 antes de integrar.');
+  }
+
   if (d001Idx !== -1) {
     // Altera D001 para indMov = '0' (com dados)
     newLines[d001Idx] = {
@@ -344,12 +449,29 @@ export function integrateCteIntoSped(
       raw: '|D001|0|',
     };
 
-    const d990Idx = newLines.findIndex(l => l.reg === 'D990');
-    const targetDIdx = d990Idx !== -1 ? d990Idx : d001Idx + 1;
+    // Insere após todos os D100 existentes, inclusive seus netos D197 etc.,
+    // mas antes da primeira família seguinte (D300, D350, D400, D500...).
+    const descendants = SPED_DESCENDANTS.get('D100')!;
+    const catalog = getPvaRecords('020')!;
+    let targetDIdx = dEndIdx;
+    let seenD100 = false;
+    for (let i = d001Idx + 1; i < dEndIdx; i++) {
+      const reg = newLines[i].reg;
+      if (!catalog.has(reg)) throw new Error(`Registro ${reg} desconhecido: não foi possível confirmar a ordem do bloco D.`);
+      if (reg === 'D100' || descendants.has(reg)) {
+        if (i > targetDIdx || (reg !== 'D100' && !seenD100)) {
+          throw new Error('Família D100 fora de ordem ou sem registro pai. Confira o bloco D antes de integrar.');
+        }
+        seenD100 = true;
+      } else if (targetDIdx === dEndIdx) {
+        if (catalog.get(reg)?.parent !== 'D001') throw new Error(`Registro ${reg} sem documento pai no bloco D.`);
+        targetDIdx = i;
+      }
+    }
     newLines.splice(targetDIdx, 0, newD100, newD190);
   } else {
-    // Inserir Bloco D antes de E001 ou 9001
-    const e001Idx = newLines.findIndex(l => ['E001', 'H001', '9001'].includes(l.reg));
+    // Se não existir bloco D, insere antes dos blocos E, G, H, K, 1 ou 9.
+    const e001Idx = newLines.findIndex(l => /^[EGHK19]/.test(l.reg));
     const targetIdx = e001Idx !== -1 ? e001Idx : newLines.length;
 
     const newD001: SpedLine = {

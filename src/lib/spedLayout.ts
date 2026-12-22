@@ -3,6 +3,8 @@
  * Mapeamento de campos, blocos e hierarquia pai/filho
  */
 
+import { getPvaRecords, SPED_DESCENDANTS } from './pvaCatalog';
+
 export const SPED_LAYOUT: Record<string, string[]> = {
   '0000': ['COD_VER', 'COD_FIN', 'DT_INI', 'DT_FIN', 'NOME', 'CNPJ', 'CPF', 'UF', 'IE', 'COD_MUN', 'IM', 'SUFRAMA', 'IND_PERFIL', 'IND_ATIV'],
   '0001': ['IND_MOV'],
@@ -30,7 +32,7 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   'C105': ['OPER', 'UF'],
   'C110': ['COD_INF', 'TXT_COMPL'],
   'C111': ['NUM_PROC', 'IND_PROC'],
-  'C112': ['COD_DA', 'UF', 'NUM_DA', 'VL_DA', 'DT_VCTO', 'DT_PGTO'],
+  'C112': ['COD_DA', 'UF', 'NUM_DA', 'COD_AUT', 'VL_DA', 'DT_VCTO', 'DT_PGTO'],
   'C113': ['IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'SER', 'SUB', 'NUM_DOC', 'DT_DOC', 'CHV_DOCe'],
   'C114': ['COD_MOD', 'ECF_FAB', 'ECF_CX', 'NUM_DOC', 'DT_DOC'],
   'C115': ['IND_CARGA', 'CNPJ_COL', 'IE_COL', 'CPF_COL', 'COD_MUN_COL', 'CNPJ_ENTG', 'IE_ENTG', 'CPF_ENTG', 'COD_MUN_ENTG'],
@@ -77,7 +79,7 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   'D197': ['COD_AJ', 'DESCR_COMPL_AJ', 'COD_ITEM', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_OUTROS'],
   'D500': ['IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'SUB', 'NUM_DOC', 'DT_DOC', 'DT_A_P', 'VL_DOC', 'VL_DESC', 'VL_SERV', 'VL_SERV_NT', 'VL_TERC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS', 'COD_INF', 'VL_PIS', 'VL_COFINS', 'COD_DA', 'TP_ASSINANTE'],
   'D510': ['NUM_ITEM', 'COD_ITEM', 'COD_CLASS', 'QTD', 'UNID', 'VL_ITEM', 'VL_DESC', 'CST_ICMS', 'CFOP', 'VL_BC_ICMS', 'ALIQ_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'ALIQ_ICMS_ST', 'VL_ICMS_ST', 'VL_PIS', 'VL_COFINS', 'COD_CTA'],
-  'D590': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_RED_BC', 'COD_OBS'],
+  'D590': ['CST_ICMS', 'CFOP', 'ALIQ_ICMS', 'VL_OPR', 'VL_BC_ICMS', 'VL_ICMS', 'VL_BC_ICMS_ST', 'VL_ICMS_ST', 'VL_RED_BC', 'COD_OBS'],
   'D700': [
     'IND_OPER', 'IND_EMIT', 'COD_PART', 'COD_MOD', 'COD_SIT', 'SER', 'NUM_DOC', 'DT_DOC', 'DT_E_S',
     'VL_DOC', 'VL_DESC', 'VL_SERV', 'VL_SERV_NT', 'VL_TERC', 'VL_DA', 'VL_BC_ICMS', 'VL_ICMS',
@@ -124,7 +126,7 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   'K260': ['COD_OP_OS', 'COD_ITEM', 'DT_SAIDA', 'QTD_SAIDA', 'DT_RET', 'QTD_RET'],
   'K265': ['COD_ITEM', 'QTD_CONS', 'QTD_RET'],
   'K270': ['DT_INI_AP', 'DT_FIN_AP', 'COD_OP_OS', 'COD_ITEM', 'QTD_COR_POS', 'QTD_COR_NEG', 'ORIGEM'],
-  'K275': ['COD_ITEM', 'QTD_COR_POS', 'QTD_COR_NEG', 'ORIGEM'],
+  'K275': ['COD_ITEM', 'QTD_COR_POS', 'QTD_COR_NEG', 'COD_INS_SUBST'],
   'K280': ['DT_EST', 'COD_ITEM', 'QTD_COR_POS', 'QTD_COR_NEG', 'IND_EST', 'COD_PART'],
   'K990': ['QTD_LIN_K'],
 
@@ -140,25 +142,30 @@ export const SPED_LAYOUT: Record<string, string[]> = {
   '9999': ['QTD_LIN'],
 };
 
-export const CHILD_RECORDS_MAP: Record<string, string[]> = {
-  '0150': ['0175'],
-  '0200': ['0205', '0206', '0210', '0220', '0221'],
-  '0300': ['0305'],
-  'C100': ['C101', 'C105', 'C110', 'C111', 'C112', 'C113', 'C114', 'C115', 'C116', 'C120', 'C130', 'C140', 'C141', 'C160', 'C165', 'C170', 'C171', 'C172', 'C173', 'C174', 'C175', 'C176', 'C177', 'C178', 'C179', 'C190', 'C195', 'C197'],
-  'C170': ['C171', 'C172', 'C173', 'C174', 'C175', 'C176', 'C177', 'C178', 'C179'],
-  'C195': ['C197'],
-  'C500': ['C510', 'C590'],
-  'D100': ['D101', 'D110', 'D120', 'D130', 'D190', 'D195', 'D197'],
-  'D500': ['D510', 'D590'],
-  'D700': ['D730', 'D731', 'D735', 'D737'],
-  'D730': ['D731'],
-  'D735': ['D737'],
-  'D750': ['D760', 'D761'],
-  'E110': ['E111', 'E112', 'E113', 'E116'],
-  'E210': ['E220', 'E230', 'E240', 'E250'],
-  'H005': ['H010', 'H020'],
-  'K010': ['K200', 'K220', 'K230', 'K235', 'K250', 'K255', 'K260', 'K265', 'K270', 'K275', 'K280'],
-};
+/** Fields physically present in this version, independent of the aliases used by legacy calculations. */
+const namesByCatalogRecord = new WeakMap<object, string[]>();
+export function getSpedFieldNames(reg: string, version?: string): string[] {
+  const record = getPvaRecords(version)?.get(reg);
+  if (!record) return SPED_LAYOUT[reg] ?? [];
+  let names = namesByCatalogRecord.get(record);
+  if (!names) {
+    // The PVA descriptor uses a handful of internal IDs; preserve the Guia's spelling
+    // (and the editor's size policies) without taking positions from its legacy map.
+    const spelling = new Map((SPED_LAYOUT[reg] ?? []).map(name => [name.toUpperCase(), name]));
+    names = record.fields.map(field => {
+      if (['0005', '0100', '0150'].includes(reg) && field.id === 'ENDERECO') return 'END';
+      return spelling.get(field.id.toUpperCase()) ?? field.id;
+    });
+    namesByCatalogRecord.set(record, names);
+  }
+  return names;
+}
+
+// Document views expect the entire subtree, including grandchildren such as C191.
+export const CHILD_RECORDS_MAP: Record<string, string[]> = Object.fromEntries(
+  ['0150', '0200', '0300', 'C100', 'C170', 'C195', 'C500', 'D100', 'D500', 'D700', 'D730',
+    'D735', 'D750', 'E110', 'E210', 'H005', 'K010'].map(id => [id, [...SPED_DESCENDANTS.get(id) ?? []]]),
+);
 
 export const SPED_RECORD_DESCRIPTIONS: Record<string, string> = {
   '0000': 'Abertura do Arquivo Digital e Identificação da Entidade',
@@ -303,8 +310,8 @@ export const SPED_BLOCK_DESCRIPTIONS: Record<string, string> = {
  */
 export const SPED_FIELD_LIMITS: Record<string, Record<string, number>> = {
   '0000': { NOME: 100, IE: 14, IM: 255, SUFRAMA: 9, COD_MUN: 7, UF: 2 },
-  '0005': { FANTASIA: 60, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 14, FAX: 14, EMAIL: 255 },
-  '0100': { NOME: 100, CPF: 11, CRC: 15, CNPJ: 14, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 14, FAX: 14, EMAIL: 255, COD_MUN: 7 },
+  '0005': { FANTASIA: 60, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 11, FAX: 11, EMAIL: 255 },
+  '0100': { NOME: 100, CPF: 11, CRC: 15, CNPJ: 14, CEP: 8, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60, FONE: 11, FAX: 11, EMAIL: 255, COD_MUN: 7 },
   '0150': { COD_PART: 60, NOME: 100, COD_PAIS: 5, CNPJ: 14, CPF: 11, IE: 14, COD_MUN: 7, SUFRAMA: 9, END: 60, NUM: 10, COMPL: 60, BAIRRO: 60 },
   '0190': { UNID: 6, DESCR: 255 },
   '0200': { COD_ITEM: 60, DESCR_ITEM: 255, COD_BARRA: 14, COD_ANT_ITEM: 60, UNID_INV: 6, TIPO_ITEM: 2, COD_NCM: 8, EX_IPI: 3, COD_GEN: 2, COD_LST: 5, CEST: 7 },
@@ -317,7 +324,7 @@ export const SPED_FIELD_LIMITS: Record<string, Record<string, number>> = {
   '0600': { COD_CCUS: 60, CCUS: 60 },
   'C100': { COD_PART: 60, COD_MOD: 2, COD_SIT: 2, SER: 3, NUM_DOC: 9, CHV_NFE: 44 },
   'C110': { COD_INF: 6, TXT_COMPL: 255 },
-  'C113': { COD_PART: 60, COD_MOD: 2, SER: 3, NUM_DOC: 9, CHV_DOCe: 44 },
+  'C113': { COD_PART: 60, COD_MOD: 2, SER: 4, NUM_DOC: 9, CHV_DOCe: 44 },
   'C170': { NUM_ITEM: 3, COD_ITEM: 60, DESCR_COMPL: 255, UNID: 6, CST_ICMS: 3, CFOP: 4, COD_NAT: 10, CST_IPI: 2, COD_ENQ: 3, CST_PIS: 2, CST_COFINS: 2, COD_CTA: 60 },
   'C190': { CST_ICMS: 3, CFOP: 4, COD_OBS: 6 },
   'C195': { COD_OBS: 6, TXT_COMPL: 255 },

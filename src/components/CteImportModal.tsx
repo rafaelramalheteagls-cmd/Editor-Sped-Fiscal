@@ -16,6 +16,7 @@ import { formatCurrencyBRL, formatCnpjCpf, formatFloatSped } from '../lib/spedPa
 
 interface CteImportModalProps {
   isOpen: boolean;
+  targetIsExample: boolean;
   onClose: () => void;
   assessmentNotice?: string;
   onImportCte: (cte: CteData, icmsMode: CteIcmsMode | undefined, serviceDate: string) => void;
@@ -23,6 +24,7 @@ interface CteImportModalProps {
 
 export const CteImportModal: React.FC<CteImportModalProps> = ({
   isOpen,
+  targetIsExample,
   onClose,
   assessmentNotice,
   onImportCte,
@@ -38,7 +40,7 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
 
   if (!isOpen) return null;
 
-  const loadXml = async (name: string, read: () => Promise<string>) => {
+  const loadXml = async (name: string, read: () => Promise<string>, sample = false) => {
     const request = ++requestId.current;
     setLoading(true);
     setParsedCte(null);
@@ -49,7 +51,7 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
       const xml = await read();
       if (request === requestId.current) {
         const cte = parseCteXml(xml);
-        setParsedCte(cte);
+        setParsedCte(sample ? { ...cte, demonstration: true } : cte);
         setServiceDate(cte.dhEmi.slice(0, 10));
       }
     } catch (error) {
@@ -68,7 +70,7 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
     const response = await fetch('/samples/sample_cte.xml');
     if (!response.ok) throw new Error('Não foi possível carregar o exemplo de CT-e.');
     return response.text();
-  });
+  }, true);
   const close = () => {
     requestId.current++;
     setParsedCte(null);
@@ -80,7 +82,7 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
   };
 
   const handleConfirmImport = () => {
-    if (!parsedCte || !serviceDate || (parsedCte.icms && !icmsMode)) return;
+    if (!parsedCte || (parsedCte.demonstration && !targetIsExample) || !serviceDate || (parsedCte.icms && !icmsMode)) return;
     try {
       onImportCte(parsedCte, icmsMode, serviceDate);
       close();
@@ -167,6 +169,10 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
                 </button>
               </div>
 
+              {parsedCte.demonstration && <p className="fiscal-warning">Exemplo fictício, sem autorização real da SEFAZ.
+                {!targetIsExample && ' Integração bloqueada neste arquivo. Para testar, use Abrir → Carregar exemplo.'}</p>}
+              <p className="fiscal-muted">Conferência local: o XML indica produção e cStat 100. O editor não autentica a assinatura nem consulta a situação atual na SEFAZ.</p>
+
               {/* Data Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-800/70 p-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs">
                 <div>
@@ -251,7 +257,7 @@ export const CteImportModal: React.FC<CteImportModalProps> = ({
           </button>
           <button
             onClick={handleConfirmImport}
-            disabled={!parsedCte || !serviceDate || (Boolean(parsedCte.icms) && !icmsMode)}
+            disabled={!parsedCte || (parsedCte.demonstration && !targetIsExample) || !serviceDate || (Boolean(parsedCte.icms) && !icmsMode)}
             className="fiscal-button fiscal-primary"
           >
             <span>Integrar ao SPED Fiscal</span>

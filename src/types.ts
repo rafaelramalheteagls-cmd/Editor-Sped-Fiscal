@@ -83,6 +83,7 @@ export interface ValidationIssue {
     fieldName?: string;
   };
   canFix?: boolean;
+  canLookupCnpjMunicipality?: boolean;
   fixAction?: 
     | 'clean_0200' 
     | 'fix_whitespace_0200' 
@@ -101,7 +102,6 @@ export interface ValidationIssue {
     | 'fix_field_lengths'
     | 'heal_mojibake_encoding'
     | 'fix_invalid_0150_ie'
-    | 'fix_invalid_0200_cest'
     | 'convert_utility_to_c500'
     | 'fix_all_pva_errors';
   relatedLines?: number[];
@@ -115,7 +115,19 @@ export interface HistoryEntry {
 
 export type CteIcmsMode = 'XML' | 'ZERO';
 
+/** Declarações lidas do XML, não uma autenticação ou consulta à SEFAZ. */
+export interface CteAuthorization {
+  documentEnvironment: string;
+  protocolEnvironment: string;
+  status: string;
+  protocolKey: string;
+  protocolNumber: string;
+}
+
 export interface CteData {
+  demonstration?: boolean;
+  authorization: CteAuthorization;
+  tpCTe: string;
   chvCte: string;
   nCT: string;
   serie: string;

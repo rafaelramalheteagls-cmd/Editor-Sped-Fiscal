@@ -45,6 +45,7 @@ export interface OutboundMatchedInvoice {
   c190Items: OutboundC190Preview[];
   c170Count: number;
   alreadyZeroed: boolean;
+  blockedReason?: string;
   willMergeC190: boolean;
   alsoHasNfce65: boolean;
 }
@@ -174,6 +175,27 @@ function extractC100DocNumber(line: SpedLine): string {
   return '';
 }
 
+/** Zerar alíquotas pode juntar dois pais C190. Não atribua o FCP de um ao outro
+ * nem descarte observações fiscais diferentes apenas porque a nova chave coincide. */
+function blockedZeroReason(children: SpedLine[]): string | undefined {
+  const groups = new Map<string, { count: number; fcp: boolean; notes: Set<string> }>();
+  const key = (line: SpedLine) => [line.fields[0]?.trim(), line.fields[1]?.trim()].join('|');
+  for (const [i, line] of children.entries()) {
+    if (line.reg === 'C191' && children[i - 1]?.reg !== 'C190')
+      return 'C191 sem um único C190 imediatamente anterior; confira o FCP.';
+    if (line.reg !== 'C190') continue;
+    const group = groups.get(key(line)) ?? { count: 0, fcp: false, notes: new Set<string>() };
+    group.count++;
+    group.fcp ||= children[i + 1]?.reg === 'C191';
+    if (line.fields[10]?.trim()) group.notes.add(line.fields[10].trim());
+    groups.set(key(line), group);
+  }
+  for (const group of groups.values()) {
+    if (group.count > 1 && group.fcp) return 'O zeramento uniria C190 com FCP (C191). Confira manualmente.';
+    if (group.notes.size > 1) return 'O zeramento uniria C190 com observações fiscais distintas.';
+  }
+}
+
 /**
  * Gera a pré-visualização completa do impacto do zeramento antes da aplicação.
  */
@@ -300,6 +322,7 @@ export function previewOutboundIcmsZero(
             c190Items,
             c170Count: c170Lines.length,
             alreadyZeroed,
+            blockedReason: blockedZeroReason(childLines),
             willMergeC190,
             alsoHasNfce65: false,
           });
@@ -346,7 +369,7 @@ export function previewOutboundIcmsZero(
 
   const selectedMatched = matchedInvoices.filter(inv => effectiveSelectedIds.has(inv.c100Id));
   const actionableIds = new Set(
-    selectedMatched.filter(inv => !inv.alreadyZeroed).map(inv => inv.c100Id)
+    selectedMatched.filter(inv => !inv.alreadyZeroed && !inv.blockedReason).map(inv => inv.c100Id)
   );
 
   const e110Before = readE110Snapshot(lines);
@@ -425,6 +448,11 @@ export function applyOutboundIcmsZero(
         i++;
       }
 
+      if (blockedZeroReason(childLines)) {
+        resultLines.push(c100);
+        for (const child of childLines) resultLines.push(child);
+        continue;
+      }
       const c100BcBefore = parseFloatSped(c100.fields[19]);
       const c100VlBefore = parseFloatSped(c100.fields[20]);
 
@@ -433,24 +461,17 @@ export function applyOutboundIcmsZero(
       c100Fields[19] = formatFloatSped(0);
       c100Fields[20] = formatFloatSped(0);
 
-      let noteModified =
-        c100BcBefore !== 0 ||
-        c100VlBefore !== 0 ||
-        c100.fields[19] !== c100Fields[19] ||
-        c100.fields[20] !== c100Fields[20];
+      let noteModified = c100BcBefore !== 0 || c100VlBefore !== 0;
 
       let noteC190BcSum = 0;
       let noteC190VlSum = 0;
 
-      // Separa os filhos respeitando a ordem canônica: antes de C190 -> C190 -> após C190 (C195/C197)
-      const beforeC190: SpedLine[] = [];
+      // Edite no lugar lógico do TXT: a posição é o que vincula o C191 ao C190.
+      const replacements = new Map<number, SpedLine>();
+      const removed = new Set<number>();
       const zeroedC190s: SpedLine[] = [];
-      const afterC190: SpedLine[] = [];
-      let pastC190 = false;
-
       for (const child of childLines) {
         if (child.reg === 'C190') {
-          pastC190 = true;
           const aliqBefore = parseFloatSped(child.fields[2]);
           const bcBefore = parseFloatSped(child.fields[4]);
           const vlBefore = parseFloatSped(child.fields[5]);
@@ -465,14 +486,7 @@ export function applyOutboundIcmsZero(
           const bcZero = formatFloatSped(0);
           const vlZero = formatFloatSped(0);
 
-          if (
-            aliqBefore !== 0 ||
-            bcBefore !== 0 ||
-            vlBefore !== 0 ||
-            f[2] !== aliqZero ||
-            f[4] !== bcZero ||
-            f[5] !== vlZero
-          ) {
+          if (aliqBefore !== 0 || bcBefore !== 0 || vlBefore !== 0) {
             noteModified = true;
             c190Updated++;
           }
@@ -507,16 +521,16 @@ export function applyOutboundIcmsZero(
             fields: f,
             raw: `|C170|${f.join('|')}|`,
           };
-          if (!pastC190) beforeC190.push(updatedC170);
-          else afterC190.push(updatedC170);
-        } else {
-          if (!pastC190) beforeC190.push(child);
-          else afterC190.push(child);
+          if (bcBefore || aliqBefore || vlBefore) replacements.set(child.id, updatedC170);
         }
       }
 
       // Consolida eventuais C190 que ficaram com mesma chave (CST, CFOP, 0,00) nesta nota
-      const consolidatedC190s: SpedLine[] = [];
+      if (!noteModified) {
+        resultLines.push(c100);
+        for (const child of childLines) resultLines.push(child);
+        continue;
+      }
       const c190GroupMap = new Map<string, SpedLine>();
 
       for (const c190 of zeroedC190s) {
@@ -527,8 +541,9 @@ export function applyOutboundIcmsZero(
 
         if (!c190GroupMap.has(key)) {
           c190GroupMap.set(key, c190);
-          consolidatedC190s.push(c190);
+          replacements.set(c190.id, c190);
         } else {
+          removed.add(c190.id);
           c190Merged++;
           noteModified = true;
           const existing = c190GroupMap.get(key)!;
@@ -563,7 +578,7 @@ export function applyOutboundIcmsZero(
         fields: c100Fields,
         raw: `|C100|${c100Fields.join('|')}|`,
       });
-      resultLines.push(...beforeC190, ...consolidatedC190s, ...afterC190);
+      for (const child of childLines) if (!removed.has(child.id)) resultLines.push(replacements.get(child.id) ?? child);
     } else {
       resultLines.push(line);
       i++;
@@ -571,8 +586,8 @@ export function applyOutboundIcmsZero(
   }
 
   // Recalcula o registro E110 (Apuração do ICMS) e todos os totalizadores de bloco/arquivo
-  const syncedE110 = syncE110WithAnaliticos(resultLines);
-  const finalLines = recalculateAllSpedTotalizers(syncedE110);
+  const syncedE110 = totalIcmsZeroed > 0 ? syncE110WithAnaliticos(resultLines) : resultLines;
+  const finalLines = invoicesUpdated ? recalculateAllSpedTotalizers(syncedE110) : lines;
   const e110After = readE110Snapshot(finalLines);
 
   return {

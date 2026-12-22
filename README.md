@@ -41,7 +41,7 @@ Serve o `dist/` via nginx em `http://localhost:3000`.
 - **Totalizadores automáticos** — ao editar qualquer linha, os encerramentos de bloco (0990, C990, D990, E990, H990) e os registros 9900/9990/9999 são recalculados.
 - **Análise por CFOP** — entradas e saídas agregadas com valor de operação, base de ICMS e ICMS.
 - **Validação** — inconsistências classificadas em erro / advertência / info, com atalho para a linha problemática; correções rápidas (espaços no 0200, produtos 0200 sem movimentação, ordem de C170/C190 em relação a C195/C197).
-- **Importação de CT-e** — conferência do tomador e da data de aquisição ou prestação antes de integrar D100/D190. Quando há uma única apuração, a importação de ICMS atualiza o E110. Em outros casos, o aplicativo indica a conferência manual.
+- **Importação de CT-e** — confere se o XML processado informa produção, protocolo de autorização da mesma chave e CNPJ do emitente compatível. Confere também o tomador e a data de aquisição ou prestação antes de integrar D100/D190. Quando há uma única apuração, a importação de ICMS atualiza o E110. Em outros casos, o aplicativo indica a conferência manual.
 - **Ajuste de inventário** — recálculo de H010 a partir de saldo e custo.
 - **Ajuste de CST/ICMS por nota**.
 - **Busca global** em todos os registros.
@@ -78,6 +78,10 @@ public/
 ## Limitações
 
 - O validador cobre um subconjunto das regras do PVA; **não substitui** o PVA oficial nem garante aceitação do arquivo pela SEFAZ.
+- A conferência do CT-e é local: verifica os dados declarados no XML. Não valida assinatura digital, não consulta a SEFAZ e não confirma a situação atual do documento (por exemplo, cancelamento posterior). Veja o [Manual de Orientação do CT-e](https://www.cte.fazenda.gov.br/PORTAL/listaConteudo.aspx?tipoConteudo=YIi+H8VETH0%3D).
+- Se uma linha não vazia não puder ser lida como registro, a abertura é recusada. Confira a linha indicada no arquivo original; o SPED que já estava aberto é mantido.
+- As correções de valores de C100 e C190 não escolhem uma fonte quando o cabeçalho, os itens e os analíticos são incompatíveis. Confira a nota e o XML original antes de editar.
+- No ajuste de inventário, informe o total no formato brasileiro, por exemplo `700,00` ou `1.700,00`. Revise o total exibido antes de aplicar.
 - Não há persistência: recarregar a página perde as edições. Exporte o TXT antes.
 - Escopo atual: EFD ICMS/IPI (blocos 0, C, D, E, H, 9). EFD-Contribuições, ECD e outros não são tratados.
 

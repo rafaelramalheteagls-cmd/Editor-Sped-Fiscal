@@ -1,3 +1,4 @@
+import { productionCteFixture } from './fixtures/cte-import.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, test } from 'node:test';
@@ -14,7 +15,7 @@ after(() => vite.close());
 const sample = await readFile(new URL('../public/samples/sample_sped.txt', import.meta.url), 'utf8');
 const {
   parseSpedContent, parseSpedFileForEditing, getDependentSpedLines, getSpedFieldStructureError, getSpedMetadata,
-  findUnusedSpedItems, insertSpedRecord,
+  findUnusedSpedItems, insertSpedRecord, allocateSpedCents,
 } =
   await vite.ssrLoadModule('/src/lib/spedParser.ts');
 const { recalculateAllSpedTotalizers } = await vite.ssrLoadModule('/src/lib/spedExporter.ts');
@@ -31,7 +32,8 @@ const { parseAccountingPdf } = await vite.ssrLoadModule('/src/lib/pdfAccountingP
 const { previewOutboundIcmsZero, applyOutboundIcmsZero } = await vite.ssrLoadModule('/src/lib/outboundIcmsZeroer.ts');
 const { convertUtilityInvoices } = await vite.ssrLoadModule('/src/lib/utilityBillsConverter.ts');
 
-const bonusSample = sample.replace(/(\|C170\|[^\r\n]*?)\|1102\|/g, '$1|1910|');
+const bonusSample = sample.replace(/(\|C170\|[^\r\n]*?)\|1102\|/g, '$1|1910|')
+  .replace(/(\|C190\|[^|]*?)\|1102\|/g, '$1|1910|');
 const bonusOptions = { indOper: '0', scope: 'ALL', zeroContabilSelected: true, contabilCstMode: 'SET_040' };
 
 test('desmarcar todos os itens da bonificação resulta em zero alterações', () => {
@@ -118,7 +120,7 @@ test('campos aceitam texto comum e rejeitam delimitador e quebras de linha', () 
 test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    chvCte: '35260411111111000191570010000071001000000001',
+    tpCTe: '0', ...productionCteFixture('35260411111111000191570010000071001000000001'),
     nCT: '7100', serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500,
     tomador: { documento: '00000000000191' },
     cMunIni: '3550308', cMunFim: '3550308',
@@ -129,10 +131,10 @@ test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   const beforeRetry = structuredClone(reopened);
   assert.throws(() => integrateCteIntoSped(reopened, cte), /já consta no SPED/);
   assert.deepEqual(reopened, beforeRetry);
-  assert.throws(() => integrateCteIntoSped(lines, { ...cte, chvCte: '' }), /44 dígitos/);
+  assert.throws(() => integrateCteIntoSped(lines, { ...cte, chvCte: '' }), /44 posições/);
 });
 
-test('a conciliação confirma emitente e número sem depender da série e sem reutilizar documento ambíguo', () => {
+test('a conciliação considera as séries explícitas e não reutiliza documento ambíguo', () => {
   const { lines, metadata } = parseSpedContent(sample);
   const invoice = lines.find(line => line.reg === 'C100');
   const issuer = '11111111000191';
@@ -149,11 +151,14 @@ test('a conciliação confirma emitente e número sem depender da série e sem r
   }, source).documents.filter(doc => doc.pdfEntries.length > 0);
 
   const result = compare([entry, { ...entry, serie: '99', valorContabil: 1000 }]);
-  assert.equal(result.length, 1);
-  const matched = result[0];
+  assert.equal(result.length, 2);
+  const matched = result.find(doc => doc.serie === '001');
   assert.equal(matched.spedDoc.lineId, invoice.id);
-  assert.equal(matched.pdfTotalContabil, 1500);
-  assert.ok(matched.suggestedFixes.length > 0);
+  assert.equal(matched.pdfTotalContabil, 500);
+  const conflicting = result.find(doc => doc.serie === '99');
+  assert.equal(conflicting.status, 'UNCONFIRMED_IDENTITY');
+  assert.equal(conflicting.spedDoc, undefined);
+  assert.deepEqual(conflicting.suggestedFixes, []);
 
   const otherNumero = String(Number(invoice.fields[6]) + 999);
   const unmatched = compare([{ ...entry, numero: otherNumero, numeroNormalizado: otherNumero }])[0];
@@ -182,12 +187,17 @@ test('a conciliação confirma emitente e número sem depender da série e sem r
 test('o lote mantém a nota correta após uma consolidação mudar o número da linha', () => {
   const { lines: original } = parseSpedContent(sample);
   const firstAnalytic = original.find(line => line.reg === 'C190');
-  const { lines } = parseSpedContent(sample.replace(firstAnalytic.raw, firstAnalytic.raw + '\n' + firstAnalytic.raw));
+  const split = [...firstAnalytic.fields];
+  for (const i of [3, 4, 5, 6, 7, 8, 9]) {
+    split[i] = (Number((split[i] || '0').replace(',', '.')) / 2).toFixed(2).replace('.', ',');
+  }
+  const half = '|C190|' + split.join('|') + '|';
+  const { lines } = parseSpedContent(sample.replace(firstAnalytic.raw, half + '\n' + half));
   const [first, second] = lines.filter(line => line.reg === 'C100');
   const itemFor = (source, parent) => source.find(line => line.reg === 'C170' && line.parentId === parent.id);
   const fixFor = (invoice, toCfop) => ({
     numero: invoice.fields[6],
-    spedDoc: { reg: 'C100', lineNumber: invoice.lineNumber, lineId: invoice.id },
+    spedDoc: { reg: 'C100', lineNumber: invoice.lineNumber, lineId: invoice.id, sourceHeaderRaw: invoice.raw },
     suggestedFixes: [{
       type: 'FIX_CFOP', label: 'Ajuste fictício',
       cfopMappings: [{ fromCfop: itemFor(lines, invoice).fields[9], toCfop }],
@@ -224,17 +234,17 @@ test('a apuração com dois períodos preserva cada E110 e emite aviso de confer
 test('CT-e vincula transportadoras com o mesmo sufixo a seus CNPJs completos', () => {
   const { lines } = parseSpedContent(sample);
   const a = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA A', ie: '', cMun: '3550308' },
   };
   const b = {
-    ...a, chvCte: '35260434123456000191570010000071011000000002', nCT: '7101',
+    ...a, ...productionCteFixture('35260434123456000191570010000071011000000002'), nCT: '7101',
     emit: { ...a.emit, cnpj: '34123456000191', xNome: 'TRANSPORTADORA B' },
   };
   const bAgain = {
-    ...b, chvCte: '35260434123456000191570010000071021000000003', nCT: '7102',
+    ...b, ...productionCteFixture('35260434123456000191570010000071021000000003'), nCT: '7102',
     emit: { ...b.emit, cnpj: '34.123.456/0001-91' },
   };
   const integrated = [a, b, bAgain].reduce((current, cte) => integrateCteIntoSped(current, cte).updatedLines, lines);
@@ -294,6 +304,7 @@ test('conciliação de ICMS só aplica valores atribuíveis a analíticos e iten
   const participant = lines.find(line => line.reg === '0150' && line.fields[0] === first.fields[2]).raw;
   const headerFields = [...first.fields];
   headerFields[7] = headerFields[7].slice(0, 6) + issuer + headerFields[7].slice(20);
+  headerFields[10] = '500,00'; // Compatível com os dois analíticos abaixo.
   const cfop = analytic.fields[1];
   const itemFields = [...item.fields];
   itemFields[9] = cfop;
@@ -315,7 +326,7 @@ test('conciliação de ICMS só aplica valores atribuíveis a analíticos e iten
   };
   const compare = entries => reconcileAccountingPdfWithSped({
     entries, header: { modelType: 'P1A_ENTRADAS', cnpjNormalizado: metadata.cnpj, mesAno: '04/2026' },
-    cfopSummary: [], ufSummary: [], cfopTotals: { valorContabil: 500, impostoCreditado: 90 },
+    detailTotalsCheck: 'MATCH', cfopSummary: [], ufSummary: [], cfopTotals: { valorContabil: 500, impostoCreditado: 90 },
   }, source).documents[0];
 
   const ambiguous = compare([entry]);
@@ -432,7 +443,11 @@ test('o assistente preserva uma alíquota de 0% e preenche apenas quando altera 
   fields[8] = '000';
   fields[9] = '1102';
   fields[11] = fields[12] = fields[13] = '0,00';
-  const build = () => lines.map(line => line === first ? { ...first, fields, raw: '|C170|' + fields.join('|') + '|' } : line);
+  // Isolate the intended single item instead of mixing its new amount with the original invoice total.
+  const headFields = [...invoice.fields]; headFields[10] = headFields[14] = '100,00';
+  headFields[19] = headFields[20] = '0,00';
+  const build = () => [{...invoice,fields:headFields,raw:'|C100|'+headFields.join('|')+'|'},
+    { ...first, fields, raw: '|C170|' + fields.join('|') + '|' }];
   const options = { indOper: '0', scope: 'SELECTED_INVOICE', selectedInvoiceId: invoice.id, adjustCfopSt: true };
   assert.deepEqual(applyFiscalSync(build(), options).updatedLines.find(line => line.id === first.id).fields.slice(11, 14),
     ['0,00', '0,00', '0,00']);
@@ -479,7 +494,9 @@ test('a prévia detalha o ajuste direto no C190 e preserva os valores analítico
   const regular = { id: 501, lineNumber: 2, reg: 'C190', fields, raw: '|C190|' + fields.join('|') + '|' };
   const protectedFields = ['500', '1407', '', '100,00', '', '', '', '', '', '', 'OBS2'];
   const protectedRow = { ...regular, id: 502, lineNumber: 3, fields: protectedFields, raw: '|C190|' + protectedFields.join('|') + '|' };
-  const result = applyFiscalSync([{ ...invoice, lineNumber: 1 }, regular, protectedRow], {
+  const headFields = [...invoice.fields]; headFields[10] = headFields[14] = '200,00';
+  headFields.splice(19,5,'0,00','0,00','11,00','1,00','12,00');
+  const result = applyFiscalSync([{ ...invoice, fields:headFields, raw:'|C100|'+headFields.join('|')+'|', lineNumber: 1 }, regular, protectedRow], {
     scope: 'ALL', indOper: '0', adjustCfopSt: true, fillMissingOwnIcms: true, defaultAliq00: 18,
   });
   const changed = result.modifiedInvoices[0].modifiedItems[0];
@@ -495,20 +512,30 @@ test('um ajuste em outro item da nota preserva o analítico 500 e o ICMS do ativ
   const invoice = lines.find(line => line.reg === 'C100');
   const item = lines.find(line => line.reg === 'C170' && line.parentId === invoice.id);
   const fields = [...invoice.fields];
-  fields[10] = '300,00';
+  fields[10] = fields[14] = '300,00';
+  fields.splice(19,5,'100,00','18,00','20,00','0,00','0,00');
   const newItem = (id, classification, cfop, base, rate, tax) => {
     const itemFields = [...item.fields];
-    itemFields.splice(5, 2, '100,00', '0,00');
+    itemFields.splice(5, 2, id === 502 ? '110,00' : id === 501 ? '90,00' : '100,00', '0,00');
     itemFields.splice(8, 6, classification, cfop, '', base, rate, tax);
     return { ...item, id, fields: itemFields, raw: '|C170|' + itemFields.join('|') + '|' };
   };
   const protectedItem = newItem(502, '500', '1407', '', '', '');
+  protectedItem.fields[14] = '20,00';
+  protectedItem.raw = '|C170|' + protectedItem.fields.join('|') + '|';
   const assetItem = newItem(503, '000', '1551', '100,00', '18,00', '18,00');
-  const protectedAnalyticFields = ['500', '1407', '', '110,00', '', '', '20,00', '2,00', '', '', 'OBS'];
+  const protectedAnalyticFields = ['500', '1407', '', '110,00', '', '', '20,00', '0,00', '', '', 'OBS'];
   const protectedAnalytic = { id: 504, lineNumber: 5, reg: 'C190', fields: protectedAnalyticFields,
     parentId: invoice.id, raw: '|C190|' + protectedAnalyticFields.join('|') + '|' };
   const source = [{ ...invoice, fields }, newItem(501, '000', '1403', '', '', ''), protectedItem, assetItem, protectedAnalytic];
-  const result = applyFiscalSync(source, { scope: 'ALL', indOper: '0', adjustCfopSt: true, zeroUsoConsumo: true, usoConsumoCstMode: 'SET_090' });
+  const options = { scope: 'ALL', indOper: '0', adjustCfopSt: true, zeroUsoConsumo: true, usoConsumoCstMode: 'SET_090' };
+  // Original isoladamente tinha só 110 em analíticos para uma nota de 300. Não repartimos a diferença.
+  assert.equal(applyFiscalSync(source, options).updatedLines, source);
+  const makeAnalytic = (id, cfop, rate, amount) => {
+    const f = ['000', cfop, rate, amount, cfop === '1551' ? '100,00' : '0,00', cfop === '1551' ? '18,00' : '0,00', '0,00', '0,00', '0,00', '0,00', ''];
+    return { ...protectedAnalytic, id, fields: f, raw: '|C190|' + f.join('|') + '|' };
+  };
+  const result = applyFiscalSync([...source, makeAnalytic(505, '1403', '', '90,00'), makeAnalytic(506, '1551', '18,00', '100,00')], options);
   assert.deepEqual(result.modifiedInvoices[0].modifiedItems.map(detail => detail.lineId), [501]);
   for (const record of [protectedItem, assetItem, protectedAnalytic]) {
     assert.equal(result.updatedLines.find(line => line.id === record.id).raw, record.raw);
@@ -543,10 +570,17 @@ test('a correção de alíquota aplica 900 ou 090 em C170 e C190 de entrada sem 
     const fields = [cst, cfop, '0,00', value, '0,00', '0,00', '0,00', '0,00', '0,00', '0,00', ''];
     return { id, lineNumber: id, reg: 'C190', fields, raw: '|C190|' + fields.join('|') + '|' };
   };
-  const records = [entry, makeItem(511, '102', '0,00'), makeItem(512, '215', '0,00'), makeItem(513, '102', '1,00'),
+  const unconfirmed = [entry, makeItem(511, '102', '0,00'), makeItem(512, '215', '0,00'), makeItem(513, '102', '1,00'),
     makeAnalytic(521, '090', '30,00'), makeAnalytic(522, '900', '40,00'), makeAnalytic(523, '202', '10,00'),
     makeAnalytic(524, '115', '20,00'), makeAnalytic(525, '000', '15,00'), makeAnalytic(526, '000', '15,00'),
     outbound, makeItem(601, '102', '0,00'), makeAnalytic(602, '202', '10,00')];
+  assert.equal(normalizeSimplesCst102(unconfirmed, '090').fixedCount, 0);
+  const records = unconfirmed.map(line => {
+    const fields = [...line.fields];
+    if (line.id === entry.id) { fields[10] = fields[14] = '130,00'; fields[19] = fields[20] = '0,00'; }
+    else if ([511,512,513].includes(line.id)) { fields[5] = ({511:'30,00',512:'40,00',513:'60,00'})[line.id]; fields[11]=fields[13]='0,00'; }
+    return { ...line, fields, raw: '|' + line.reg + '|' + fields.join('|') + '|' };
+  });
   const original = structuredClone(records);
   for (const [code, amount] of [['090', '60,00'], ['900', '70,00']]) {
     const result = normalizeSimplesCst102(records, code);
@@ -564,7 +598,9 @@ test('a correção de alíquota aplica 900 ou 090 em C170 e C190 de entrada sem 
   const batchWithoutChoice = fixAllPvaReportErrors(structuredClone(records), null);
   assert.equal(batchWithoutChoice.stats.normalizedCst102, 0);
   assert.equal(batchWithoutChoice.updatedLines.find(line => line.id === 511).fields[8], '102');
-  const batch090 = fixAllPvaReportErrors(structuredClone(records), '090');
+  // O lote não classifica nem funde documentos com totais incompatíveis.
+  assert.equal(fixAllPvaReportErrors(unconfirmed, '090').stats.normalizedCst102, 0);
+  const batch090 = fixAllPvaReportErrors(records, '090');
   assert.equal(batch090.stats.normalizedCst102, 4);
   assert.equal(batch090.updatedLines.find(line => line.id === 511).fields[8], '090');
   assert.match(batch090.summary, /ajustado\(s\) para 090/);
@@ -598,7 +634,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
   const lines = syncE110WithAnaliticos(parseSpedContent(sample).lines);
   const originalE110 = lines.find(line => line.reg === 'E110');
   const cte = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 850, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },
@@ -634,7 +670,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
 test('a importação de CT-e exige o tomador do SPED e a data de aquisição na competência', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-03-31T12:00:00-03:00', cfop: '5353', vPrest: 100,
     cMunIni: '3550308', cMunFim: '3550308',
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },
@@ -695,7 +731,8 @@ test('a limpeza do 0150 retira apenas históricos do participante excluído', ()
   assert.deepEqual(cleaned.filter(line => line.reg === '0175').map(line => line.fields[2]), ['HISTORICO EM USO']);
 });
 
-test('o rateio do C190 fecha dois centavos em quatro analíticos sem valor negativo', () => {
+test('o alocador fecha centavos, mas o corretor fiscal não reparte quatro analíticos sem itens comprobatórios', () => {
+  assert.deepEqual(allocateSpedCents(0.02, [1, 1, 1, 1]), [1, 0, 1, 0]);
   const { lines } = parseSpedContent(sample);
   const parent = lines.find(line => line.reg === 'C100');
   const fields = [...parent.fields];
@@ -705,8 +742,9 @@ test('o rateio do C190 fecha dois centavos em quatro analíticos sem valor negat
     ...Array.from({ length: 4 }, (_, index) => `|C190|00${index}|1102|0,00|1,00|0,00|0,00|0,00|0,00|0,00|0,00||`),
   ].join('\n')).lines;
   const fixed = fixC190VlOprBalance(source);
-  assert.equal(fixed.fixedCount, 1);
-  assert.deepEqual(fixed.updatedLines.slice(1).map(line => line.fields[3]), ['0,01', '0,00', '0,01', '0,00']);
+  assert.equal(fixed.fixedCount, 0);
+  assert.equal(fixed.blockedCount, 1);
+  assert.equal(fixed.updatedLines, source);
 });
 
 test('totais impressos no PDF bloqueiam ajustes quando divergem dos lançamentos extraídos', async () => {
@@ -724,6 +762,9 @@ test('totais impressos no PDF bloqueiam ajustes quando divergem dos lançamentos
     ]) doc.text(value, x, 180);
     doc.addPage();
     doc.text('RESUMO MENSAL DE OPERACOES E PRESTACOES POR CODIGO FISCAL', 90, 45);
+    for (const [x, value] of [[25, '1102 - COMPRA'], [400, '500,00'], [475, reportedBase], [550, '90,00']]) {
+      doc.text(value, x, 195);
+    }
     for (const [x, value] of [[25, 'TOTAL GERAL'], [400, '500,00'], [475, reportedBase], [550, '90,00']]) {
       doc.text(value, x, 220);
     }
@@ -818,10 +859,8 @@ test('NF-e de emissão própria pode ser conciliada pelo participante no leiaute
   assert.equal(compare([entry], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
   assert.equal(compare([{ ...entry, serie: '2' }], 'LANDSCAPE_P1A').kpis.missingInSpedCount, 1);
   const matchedDifferentSeries = compare([{ ...entry, serie: '2' }]);
-  assert.equal(matchedDifferentSeries.documents.length, 1);
-  assert.equal(matchedDifferentSeries.documents[0].status, 'MATCH');
-  assert.equal(matchedDifferentSeries.documents[0].matchedByOwnIssueParticipant, true);
-  assert.deepEqual(matchedDifferentSeries.documents[0].suggestedFixes, []);
+  assert.equal(matchedDifferentSeries.kpis.matchCount, 0);
+  assert.ok(matchedDifferentSeries.documents.every(d => d.status === 'UNCONFIRMED_IDENTITY' && !d.suggestedFixes.length));
   assert.equal(compare([{ ...entry, dataDocto: '03/04/2026' }]).kpis.missingInSpedCount, 1);
   assert.equal(compare([{ ...entry, cnpjNormalizado: '12345678000195' }]).kpis.missingInSpedCount, 1);
   const verifiedKey = fields[7];
@@ -859,6 +898,8 @@ test('diferença entre o cabeçalho e o analítico do SPED tem classificação p
   const external = compare({ ...entry, icmsCreditado: 17 });
   assert.equal(external.documents[0].status, 'VALUE_MISMATCH');
   assert.equal(external.kpis.valueMismatchCount, 1);
+  assert.equal(external.documents[0].internalSpedDifference, true);
+  assert.deepEqual(external.documents[0].suggestedFixes, []);
   assert.ok(external.documents[0].discrepancies.some(message => message.includes('Diferença dentro do SPED')));
 });
 
@@ -987,7 +1028,7 @@ test('o registro de saídas Modelo P2/A lê lançamentos, resumo CFOP e demonstr
   assert.equal(reconciliation.kpis.divergentCount, 0);
 });
 
-test('notas canceladas ou zeradas não geram divergência na conciliação', () => {
+test('canceladas confirmadas não geram divergência, documentos zerados sem vínculo permanecem visíveis', () => {
   const { lines, metadata } = parseSpedContent(sample);
   const opening = lines.find(line => line.reg === '0000').raw;
   const sampleC100 = lines.find(line => line.reg === 'C100');
@@ -1038,7 +1079,7 @@ test('notas canceladas ou zeradas não geram divergência na conciliação', () 
       zeroPdfEntry('0000338482'),
       zeroPdfEntry('0000338490'),
       zeroPdfEntry('0000379500', { especie: 'NVC-E', serie: '0' }),
-      // Cancelada/inutilizada presente apenas no PDF (ex.: omitida do SPED), incluindo faixa sem número único
+      // Ausente no SPED: valor zero, por si só, não comprova cancelamento ou inutilização.
       zeroPdfEntry('0000338521'),
       zeroPdfEntry('338600-338605', { numeroNormalizado: '338600-338605', cnpjNormalizado: '' }),
     ],
@@ -1048,12 +1089,12 @@ test('notas canceladas ou zeradas não geram divergência na conciliação', () 
     cfopTotals: { valorContabil: 0, impostoCreditado: 0 },
   }, spedLines);
 
-  assert.equal(cancelledOnlyResult.kpis.divergentCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.divergentCount, 2);
   assert.equal(cancelledOnlyResult.kpis.cancelledMismatchCount, 0);
-  assert.equal(cancelledOnlyResult.kpis.missingInSpedCount, 0);
-  assert.equal(cancelledOnlyResult.kpis.unconfirmedIdentityCount, 0);
+  assert.equal(cancelledOnlyResult.kpis.missingInSpedCount, 1);
+  assert.equal(cancelledOnlyResult.kpis.unconfirmedIdentityCount, 1);
   assert.equal(cancelledOnlyResult.kpis.matchCount, 3);
-  assert.equal(cancelledOnlyResult.documents.every(d => d.status === 'MATCH'), true);
+  assert.ok(cancelledOnlyResult.documents.every(d => d.suggestedFixes.length === 0));
 
   // Quando o PDF traz valor monetário positivo para nota marcada como cancelada no SPED, mantém CANCELLED_MISMATCH
   const activePdfVsCancelledSped = reconcileAccountingPdfWithSped({
