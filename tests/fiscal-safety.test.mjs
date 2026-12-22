@@ -1,3 +1,4 @@
+import { productionCteFixture } from './fixtures/cte-import.mjs';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, test } from 'node:test';
@@ -119,7 +120,7 @@ test('campos aceitam texto comum e rejeitam delimitador e quebras de linha', () 
 test('a mesma chave de CT-e é bloqueada antes de integrar novamente', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    tpCTe: '0', chvCte: '35260411111111000191570010000071001000000001',
+    tpCTe: '0', ...productionCteFixture('35260411111111000191570010000071001000000001'),
     nCT: '7100', serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500,
     tomador: { documento: '00000000000191' },
     cMunIni: '3550308', cMunFim: '3550308',
@@ -233,17 +234,17 @@ test('a apuração com dois períodos preserva cada E110 e emite aviso de confer
 test('CT-e vincula transportadoras com o mesmo sufixo a seus CNPJs completos', () => {
   const { lines } = parseSpedContent(sample);
   const a = {
-    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 500, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA A', ie: '', cMun: '3550308' },
   };
   const b = {
-    ...a, chvCte: '35260434123456000191570010000071011000000002', nCT: '7101',
+    ...a, ...productionCteFixture('35260434123456000191570010000071011000000002'), nCT: '7101',
     emit: { ...a.emit, cnpj: '34123456000191', xNome: 'TRANSPORTADORA B' },
   };
   const bAgain = {
-    ...b, chvCte: '35260434123456000191570010000071021000000003', nCT: '7102',
+    ...b, ...productionCteFixture('35260434123456000191570010000071021000000003'), nCT: '7102',
     emit: { ...b.emit, cnpj: '34.123.456/0001-91' },
   };
   const integrated = [a, b, bAgain].reduce((current, cte) => integrateCteIntoSped(current, cte).updatedLines, lines);
@@ -633,7 +634,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
   const lines = syncE110WithAnaliticos(parseSpedContent(sample).lines);
   const originalE110 = lines.find(line => line.reg === 'E110');
   const cte = {
-    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-04-12', cfop: '5353', vPrest: 850, cMunIni: '3550308', cMunFim: '3550308',
     tomador: { documento: '00000000000191' },
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },
@@ -669,7 +670,7 @@ test('integração de CT-e com ICMS exige escolha e respeita a origem dos valore
 test('a importação de CT-e exige o tomador do SPED e a data de aquisição na competência', () => {
   const { lines } = parseSpedContent(sample);
   const cte = {
-    tpCTe: '0', chvCte: '35260412123456000191570010000071001000000001', nCT: '7100',
+    tpCTe: '0', ...productionCteFixture('35260412123456000191570010000071001000000001'), nCT: '7100',
     serie: '1', dhEmi: '2026-03-31T12:00:00-03:00', cfop: '5353', vPrest: 100,
     cMunIni: '3550308', cMunFim: '3550308',
     emit: { cnpj: '12123456000191', xNome: 'TRANSPORTADORA FICTÍCIA', ie: '', cMun: '3550308' },

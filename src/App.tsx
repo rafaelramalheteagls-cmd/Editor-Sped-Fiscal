@@ -91,7 +91,7 @@ type AppSection = keyof typeof APP_SECTIONS;
 
 export const App: React.FC = () => {
   const [lines, setLines] = useState<SpedLine[]>([]);
-  const [fileSource, setFileSource] = useState<Pick<SpedMetadata, 'fileName' | 'fileSize'> | null>(null);
+  const [fileSource, setFileSource] = useState<(Pick<SpedMetadata, 'fileName' | 'fileSize'> & { bundledExample: boolean }) | null>(null);
   const [savedLines, setSavedLines] = useState<SpedLine[] | null>(null);
   const metadata = useMemo(() => fileSource ? getSpedMetadata(lines, fileSource) : null, [fileSource, lines]);
   const fiscalLayoutNotice = useMemo(() => {
@@ -279,7 +279,7 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [handleUndo, handleRedo]);
 
-  const replaceSped = useCallback(({ lines, metadata }: ReturnType<typeof parseSpedFileForEditing>) => {
+  const replaceSped = useCallback(({ lines, metadata }: ReturnType<typeof parseSpedFileForEditing>, bundledExample = false) => {
     if (unsavedChanges.current && !window.confirm('Há alterações sem exportar. Deseja descartá-las e abrir outro SPED?')) {
       return false;
     }
@@ -302,7 +302,7 @@ export const App: React.FC = () => {
     setDeletion(null);
     setLines(lines);
     setSavedLines(lines);
-    setFileSource({ fileName: metadata.fileName, fileSize: metadata.fileSize });
+    setFileSource({ fileName: metadata.fileName, fileSize: metadata.fileSize, bundledExample });
     setUndoStack([]);
     setRedoStack([]);
     setCurrentReg('C100');
@@ -319,7 +319,7 @@ export const App: React.FC = () => {
       const text = await res.text();
       if (request !== spedLoadRequest.current) return;
       const parsed = parseSpedFileForEditing(text, 'SPED_Fiscal_Exemplo_04-2026.txt');
-      if (!replaceSped(parsed)) return;
+      if (!replaceSped(parsed, true)) return;
       showToast(`Arquivo SPED demonstrativo carregado (${parsed.lines.length} registros)!`, 'success');
     } catch (error) {
       if (request === spedLoadRequest.current)
@@ -809,7 +809,7 @@ export const App: React.FC = () => {
   const handleImportCte = (cte: CteData, icmsMode: CteIcmsMode | undefined, serviceDate: string) => {
     if (fiscalLayoutNotice) throw new Error(fiscalLayoutNotice);
     if (!fileSource) throw new Error('Abra um arquivo SPED antes de integrar o CT-e.');
-    const result = integrateCteIntoSped(lines, cte, icmsMode, serviceDate);
+    const result = integrateCteIntoSped(lines, cte, icmsMode, serviceDate, fileSource.bundledExample);
     commitLines(result.updatedLines, result.message);
     setCurrentReg('D100');
     setEditorMode('grid');
@@ -1139,6 +1139,7 @@ export const App: React.FC = () => {
         key={'cte:' + currentSpedSession}
         isOpen={isCteModalOpen}
         onClose={() => setIsCteModalOpen(false)}
+        targetIsExample={fileSource?.bundledExample === true}
         onImportCte={handleImportCte}
         assessmentNotice={isCteModalOpen ? getCteIcmsAssessmentNotice(lines) : undefined}
       />

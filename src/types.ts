@@ -115,7 +115,18 @@ export interface HistoryEntry {
 
 export type CteIcmsMode = 'XML' | 'ZERO';
 
+/** Declarações lidas do XML, não uma autenticação ou consulta à SEFAZ. */
+export interface CteAuthorization {
+  documentEnvironment: string;
+  protocolEnvironment: string;
+  status: string;
+  protocolKey: string;
+  protocolNumber: string;
+}
+
 export interface CteData {
+  demonstration?: boolean;
+  authorization: CteAuthorization;
   tpCTe: string;
   chvCte: string;
   nCT: string;

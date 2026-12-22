@@ -1,3 +1,4 @@
+import { productionCteFixture } from './fixtures/cte-import.mjs';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { createServer } from 'vite';
@@ -200,7 +201,7 @@ test('CT-e: tipo ou modelo não suportado não materializa registros; CNPJ alfan
   assert.equal(normalizeTaxDocument('12.ABC.345/01DE-3Z'), '');
   assert.notEqual(normalizeTaxDocument('12A00000000191'), normalizeTaxDocument('12B00000000191'));
   const key = '352604' + issuer + '570010000012341000000004';
-  const cte = { tpCTe: '0', chvCte: key, nCT: '1234', serie: '1', dhEmi: '2026-04-02',
+  const cte = { tpCTe: '0', ...productionCteFixture(key), nCT: '1234', serie: '1', dhEmi: '2026-04-02',
     cfop: '2353', vPrest: 100, cMunIni: '3550308', cMunFim: '3550308', tomador: { documento: company },
     emit: { cnpj: issuer, xNome: 'TRANSPORTADORA FICTICIA', cMun: '3550308' } };
   const lines = source([]);

@@ -1,19 +1,20 @@
+<!-- Dados sintéticos: simulação local de XML processado (sem assinatura, autorização real ou valor fiscal). -->
 <cteProc versao="4.00" xmlns="http://www.portalfiscal.inf.br/cte">
   <CTe xmlns="http://www.portalfiscal.inf.br/cte">
-    <infCte Id="CTe35260400000000000191570010000090011000000018" versao="4.00">
+    <infCte Id="CTe35260488888888000191570010000090021000000018" versao="4.00">
       <ide>
         <cUF>35</cUF>
-        <cCT>10000000</cCT>
+        <cCT>00000001</cCT>
         <CFOP>2353</CFOP>
         <natOp>PRESTACAO DE SERVICO DE TRANSPORTE A ESTABELECIMENTO COMERCIAL</natOp>
         <mod>57</mod>
         <serie>1</serie>
-        <nCT>9001</nCT>
+        <nCT>9002</nCT>
         <dhEmi>2026-04-06T10:30:00-03:00</dhEmi>
         <tpImp>1</tpImp>
         <tpEmis>1</tpEmis>
         <cDV>8</cDV>
-        <tpAmb>2</tpAmb>
+        <tpAmb>1</tpAmb>
         <tpCTe>0</tpCTe>
         <procEmi>0</procEmi>
         <verProc>1.0</verProc>
@@ -46,7 +47,7 @@
         <xObs>DOCUMENTO EMITIDO PARA FINS DE TESTE E DEMONSTRACAO FISCAL</xObs>
       </compl>
       <emit>
-        <CNPJ>88888888000188</CNPJ>
+        <CNPJ>88888888000191</CNPJ>
         <IE>888999000</IE>
         <xNome>EXPRESSO LOGISTICA E CARGAS LTDA</xNome>
         <xFant>EXPRESSO LOGISTICA</xFant>
@@ -140,15 +141,14 @@
     </infCte>
   </CTe>
   <protCTe versao="4.00">
-    <infProt Id="CTe35260400000000000191570010000090011000000018">
-      <tpAmb>2</tpAmb>
-      <verAplic>HOMOLOGACAO_1.0</verAplic>
-      <chCTe>35260400000000000191570010000090011000000018</chCTe>
+    <infProt>
+      <tpAmb>1</tpAmb>
+      <verAplic>EDITOR_SPED_EXEMPLO</verAplic>
+      <chCTe>35260488888888000191570010000090021000000018</chCTe>
       <dhRecbto>2026-04-06T10:31:00-03:00</dhRecbto>
       <nProt>135260000000001</nProt>
-      <digVal>F1CT1C10DEM0VAL1D4T10N=</digVal>
       <cStat>100</cStat>
-      <xMotivo>Autorizado o uso do CT-e (Ambiente Homologacao)</xMotivo>
+      <xMotivo>EXEMPLO FICTICIO - AUTORIZACAO SIMULADA LOCALMENTE, SEM VALOR FISCAL</xMotivo>
     </infProt>
   </protCTe>
 </cteProc>
